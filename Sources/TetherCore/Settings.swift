@@ -768,6 +768,10 @@ public final class SettingsStore {
     public static let shared = SettingsStore()
     private static let defaultsKey = "TetherSettings.v1"
 
+    /// Optional observer invoked after `settings` actually changes (used by `AppModel` to run
+    /// settings side effects once centrally instead of once per open SwiftUI window).
+    @ObservationIgnored public var onDidChange: (() -> Void)?
+
     public var settings: AppSettings {
         didSet {
             guard settings != oldValue else { return }
@@ -776,6 +780,7 @@ public final class SettingsStore {
             }
             let pinned = SecuritySettings(settings)
             if pinned != SecuritySettings(oldValue) { SecuritySettings.pin(pinned) }
+            onDidChange?()
         }
     }
 
@@ -790,8 +795,9 @@ public final class SettingsStore {
     public let hadSavedSettings: Bool
 
     public init() {
-        hadSavedSettings = defaults.data(forKey: Self.defaultsKey) != nil
-        if let data = defaults.data(forKey: Self.defaultsKey),
+        let savedData = defaults.data(forKey: Self.defaultsKey)
+        hadSavedSettings = savedData != nil
+        if let data = savedData,
            var decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
             decoded.migrate()
             settings = decoded
@@ -819,10 +825,10 @@ public final class SettingsStore {
             // preferences say, but list what differs from the defaults so the user can check it.
             unpinnedNonDefaults = SecuritySettings(AppSettings()).differences(from: SecuritySettings(settings))
             SecuritySettings.pin(SecuritySettings(settings))
-        case .unreadable:
-            // The user declined the keychain prompt for an old-style copy: they know what they set,
-            // so keep the preferences without a warning and store a copy that never asks again.
-            SecuritySettings.pin(SecuritySettings(settings))
+        case .unavailable, .unreadable:
+            // Keep the existing pin intact when it could not be verified. A later launch
+            // can read it again once the keychain becomes available.
+            break
         }
     }
 

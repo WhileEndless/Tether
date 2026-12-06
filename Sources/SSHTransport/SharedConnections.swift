@@ -131,18 +131,32 @@ public actor SharedConnections {
     private var lastWords: [String: [String]] = [:]
     private var trimming = false
 
+    /// Serial background queue for reading/truncating ControlMaster `-v` log files so disk I/O
+    /// never stalls the global `SharedConnections` actor.
+    private static let logQueue = DispatchQueue(label: "tether.ssh-logs", qos: .utility)
+
     /// A connection's own last words: what its log holds now after what was kept from before.
-    private func lastWords(of socket: String) -> [String] {
-        var words = lastWords[socket] ?? []
-        if let handle = logs[socket] {
-            try? handle.seek(toOffset: 0)
-            if let data = try? handle.readToEnd() {
-                words += String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
-                    .filter { !$0.hasPrefix("debug") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    private nonisolated static func readLogWords(_ handle: FileHandle?, prior: [String], truncate: Bool) async -> [String] {
+        guard let handle else { return Array(prior.suffix(8)) }
+        return await withCheckedContinuation { cont in
+            logQueue.async {
+                var words = prior
+                try? handle.seek(toOffset: 0)
+                if let data = try? handle.readToEnd(), !data.isEmpty {
+                    words += String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
+                        .filter { !$0.hasPrefix("debug") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                }
+                if truncate { try? handle.truncate(atOffset: 0) }
+                else { _ = try? handle.seekToEnd() }
+                cont.resume(returning: Array(words.suffix(8)))
             }
-            _ = try? handle.seekToEnd()
         }
-        return Array(words.suffix(8))
+    }
+
+    private func lastWords(of socket: String) async -> [String] {
+        let prior = lastWords[socket] ?? []
+        let handle = logs[socket]
+        return await Self.readLogWords(handle, prior: prior, truncate: false)
     }
     /// When each connection this run signed in was opened (wall clock: sleep included), for the log.
     private var openedAt: [String: Date] = [:]
@@ -878,7 +892,7 @@ public actor SharedConnections {
         let lived = openedAt.removeValue(forKey: socket).map { " after " + Self.seconds(Date().timeIntervalSince($0)) } ?? ""
         // Why, in ssh's own words when it said any ("Timeout, server not responding", "Connection
         // reset", "Received disconnect …").
-        let words = lastWords(of: socket)
+        let words = await lastWords(of: socket)
         lastWords[socket] = nil
         ConnectionLog.shared.notice("The connection ended" + lived, host: target.key,
                                     detail: words.isEmpty ? "ssh said nothing about why" : words.joined(separator: "\n"))
@@ -892,17 +906,22 @@ public actor SharedConnections {
         Task {
             while true {
                 try? await Task.sleep(for: .seconds(300))
-                guard self.trimLogs() else { break }
+                guard await self.trimLogs() else { break }
             }
         }
     }
 
-    private func trimLogs() -> Bool {
-        for (socket, handle) in logs {
+    private func trimLogs() async -> Bool {
+        let snapshot = logs
+        for (socket, handle) in snapshot {
             if Self.isSocket(socket) {
-                lastWords[socket] = lastWords(of: socket)
-                try? handle.truncate(atOffset: 0)
-            } else { try? handle.close(); logs[socket] = nil }
+                let prior = lastWords[socket] ?? []
+                let updated = await Self.readLogWords(handle, prior: prior, truncate: true)
+                if logs[socket] === handle { lastWords[socket] = updated }
+            } else {
+                logs[socket] = nil
+                Self.logQueue.async { try? handle.close() }
+            }
         }
         if logs.isEmpty { trimming = false }
         return !logs.isEmpty
@@ -1018,7 +1037,11 @@ public actor SharedConnections {
                 let left = deadAfter - (Self.uptime - started)
                 if left <= 0 { verdict = false; break }
                 try? await Task.sleep(for: .seconds(min(5, deadAfter / 3, left)))
-                verdict = await Self.probe(socket, ssh: ssh, timeout: min(10, max(1, deadAfter - (Self.uptime - started))))
+                guard await canJudge() else { break }
+                if await signsOfLife(socket, since) { verdict = true; break }
+                let remaining = deadAfter - (Self.uptime - started)
+                if remaining <= 0.1 { verdict = false; break }
+                verdict = await Self.probe(socket, ssh: ssh, timeout: min(10, max(1, remaining)))
             }
             await self?.linkJudged(socket, verdict, ssh: ssh, deadAfter: deadAfter, took: Self.uptime - started, why: why)
             return verdict
@@ -1215,6 +1238,7 @@ final class MasterLauncher: @unchecked Sendable {
     private var answered = false
     private var wasAsking = false
     private var answersSeen = 0
+    private var readHandle: FileHandle?
     /// Why Tether ended it, if it did.
     private var _stop: Stop?
     /// Silence allowed before any question: a server stuck in the key exchange.
@@ -1298,7 +1322,11 @@ final class MasterLauncher: @unchecked Sendable {
         Self.signingIn.withLock { _ = $0.removeValue(forKey: ObjectIdentifier(self)) }
         timer.cancel()
         readLog(onLine)
-        lock.withLock { process = nil }
+        lock.withLock {
+            process = nil
+            try? readHandle?.close()
+            readHandle = nil
+        }
         // The connection keeps writing to this file for as long as it lives: the name goes, and a
         // handle stays so it can be emptied now and then (ssh appends, so it writes on at the start).
         let handle = status == 0 ? FileHandle(forUpdatingAtPath: logPath) : nil
@@ -1349,8 +1377,15 @@ final class MasterLauncher: @unchecked Sendable {
 
     private func readLog(_ onLine: (@Sendable (String) -> Void)?) {
         lock.lock(); defer { lock.unlock() }
-        guard let h = FileHandle(forReadingAtPath: logPath) else { return }
-        defer { try? h.close() }
+        let h: FileHandle
+        if let existing = readHandle {
+            h = existing
+        } else if let opened = FileHandle(forReadingAtPath: logPath) {
+            readHandle = opened
+            h = opened
+        } else {
+            return
+        }
         try? h.seek(toOffset: offset)
         guard let data = try? h.readToEnd(), !data.isEmpty else { return }
         offset += UInt64(data.count)

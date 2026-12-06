@@ -78,11 +78,9 @@ pwd
 if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then
   find . -mindepth 1 -maxdepth 1 -printf '%y\t%m\t%u\t%g\t%s\t%T@\t%l\t%f\n' 2>/dev/null
 elif stat -c %s . >/dev/null 2>&1; then
-  for f in .* *; do case "$f" in .|..) continue;; esac; [ -e "$f" ] || [ -L "$f" ] || continue
-    stat -c "%F${T}%a${T}%U${T}%G${T}%s${T}%Y${T}${T}%n" -- "$f"; done
+  find . -mindepth 1 -maxdepth 1 -exec stat -c "%F${T}%a${T}%U${T}%G${T}%s${T}%Y${T}${T}%n" -- {} + 2>/dev/null
 else
-  for f in .* *; do case "$f" in .|..) continue;; esac; [ -e "$f" ] || [ -L "$f" ] || continue
-    stat -f "%HT${T}%Lp${T}%Su${T}%Sg${T}%z${T}%m${T}%Y${T}%N" -- "$f"; done
+  find . -mindepth 1 -maxdepth 1 -exec stat -f "%HT${T}%Lp${T}%Su${T}%Sg${T}%z${T}%m${T}%Y${T}%N" {} + 2>/dev/null
 fi
 """#
 
@@ -371,8 +369,17 @@ mv -- "$1" "$2"
     }
 
     public func delete(_ path: String) async throws {
-        guard path != "/" && !path.isEmpty else { throw RemoteError("Refusing to delete the root directory.") }
-        _ = try await executor.output(RemoteScript(#"rm -rf -- "$1""#, windows: WindowsFileScripts.delete), arguments: [path], timeout: 120, purpose: "files")
+        try await delete([path])
+    }
+
+    /// Deletes one or more paths in a single remote command (never allowing the root directory).
+    public func delete(_ paths: [String]) async throws {
+        guard !paths.isEmpty else { return }
+        for path in paths {
+            guard path != "/" && !path.isEmpty else { throw RemoteError("Refusing to delete the root directory.") }
+        }
+        _ = try await executor.output(RemoteScript(#"rm -rf -- "$@""#, windows: WindowsFileScripts.delete),
+                                      arguments: paths, timeout: 120, purpose: "files")
     }
 
     /// Extra details for the inspector: `file` type description and directory size.

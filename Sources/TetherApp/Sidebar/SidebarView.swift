@@ -470,7 +470,7 @@ struct HostChildren: View {
         guard !target.isLocal else { return [] }
         let open = Set(model.sessions.sessions(for: target.key).map(\.descriptor.remoteSessionName))
         let key = target.key
-        return RemoteSessionEntry.listOrder(model.monitor(for: target).remoteSessions.filter { !open.contains($0.name) }) {
+        return RemoteSessionEntry.listOrder((model.existingMonitor(for: target)?.remoteSessions ?? []).filter { !open.contains($0.name) }) {
             model.sessions.leftSession(on: key, named: $0.name) != nil
         }
     }
@@ -645,7 +645,15 @@ struct PaneSummary: View {
     /// Existing terminal output is a local, zero-cost signal for agents without a structured
     /// lifecycle feed (notably Codex). It is never terminal-text inspection.
     var liveOutputActive = false
-    private var isWorking: Bool { pane.agent?.isWorking == true || (pane.agent?.status == nil && liveOutputActive) }
+    /// Authoritative live agent activity from the open tab (e.g. OSC 7501), when available.
+    var liveActivity: AgentActivity? = nil
+    private var effectiveActivity: AgentActivity? {
+        if let liveActivity, liveActivity != .active { return liveActivity }
+        return pane.agent?.activity
+    }
+    private var isWorking: Bool {
+        AgentActivity.isWorking(reported: effectiveActivity, outputActive: liveOutputActive)
+    }
 
     var body: some View {
         HStack(spacing: 3) {
@@ -664,11 +672,9 @@ struct PaneSummary: View {
     }
 
     private var agentState: String {
-        guard let agent = pane.agent else { return "" }
-        // Codex has no passive busy record. Reuse the terminal's existing output signal instead
-        // of adding another host probe.
-        if agent.status == nil { return liveOutputActive ? "working" : "active" }
-        return switch agent.activity {
+        guard let activity = effectiveActivity else { return "" }
+        if activity == .active { return liveOutputActive ? "working" : "active" }
+        return switch activity {
         case .active: "active"
         case .working: "working"
         case .waiting(let why): why
@@ -1220,7 +1226,7 @@ struct SessionRow: View {
                 // A coding agent in the tab: its session name, under the title.
                 if look.extras, let pane = agentPane {
                     PaneSummary(pane: pane, showPath: false, stateOnly: session.agentTitle != nil,
-                                liveOutputActive: session.outputActive)
+                                liveOutputActive: session.outputActive, liveActivity: session.agent?.activity)
                 }
             }
             Spacer(minLength: 4)
@@ -1253,7 +1259,7 @@ extension SessionRow {
     /// The tab's active pane, when the last look at the host's tmux sessions found a coding agent in it.
     private var agentPane: RemoteSessionPane? {
         guard !session.phase.isDead, session.persistence == .tmux else { return nil }
-        let entry = model.monitor(for: session.descriptor.target).remoteSessions
+        let entry = model.existingMonitor(for: session.descriptor.target)?.remoteSessions
             .first { $0.kind == .tmux && $0.name == session.descriptor.remoteSessionName }
         guard let pane = entry?.activePane, pane.agent != nil else { return nil }
         return pane

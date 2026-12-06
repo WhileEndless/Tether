@@ -25,7 +25,7 @@ struct HostStatusStrip: View {
     var body: some View {
         let monitor = model.monitor(for: session.descriptor.target)
         Group {
-            if let s = monitor.snapshot {
+            if let s = monitor.stripSummary {
                 // The row is an overlay of a flexible, empty container: the container's width is
                 // measured, and the row can never change it (no layout feedback loop).
                 Color.clear
@@ -56,60 +56,64 @@ struct HostStatusStrip: View {
         .background(.bar)
         .onAppear { monitor.retain(interval: model.settings.monitorRefreshInterval, detail: false) }
         .onDisappear { monitor.release(detail: false) }
-        .task(id: session.phase.isOnline) {
-            // Learn about other tmux sessions on the server once we are connected, then keep the
-            // list (and what runs in each session) fresh while the window is visible.
-            if session.phase.isOnline {
-                // Several restored tabs can become online together.  The host inventory is shared
-                // by them, so one recent look is enough; opening the Sessions panel still asks for
-                // a fresh list explicitly.
-                await monitor.refreshRemoteSessions(maxAge: 10)
-                model.checkKeyLogin(session.descriptor.target)
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(15))
-                    guard !Task.isCancelled else { break }
-                    if !monitor.paused { await monitor.refreshRemoteSessions(maxAge: 15) }
-                }
+        .task(id: "\(session.phase.isOnline)-\(monitor.paused)") {
+            // Learn about other tmux sessions on remote servers once connected, then refresh
+            // gently while visible (opening the Sessions panel asks fresh immediately, and
+            // `startAgentWatch` handles active coding-agent tabs). Local sessions are not listed
+            // in the sidebar's server-session section, so skip `.local`.
+            guard session.phase.isOnline, !monitor.paused, !session.descriptor.target.isLocal else { return }
+            await monitor.refreshRemoteSessions(maxAge: 15)
+            model.checkKeyLogin(session.descriptor.target)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, !monitor.paused else { break }
+                await monitor.refreshRemoteSessions(maxAge: 55)
             }
         }
     }
 
-    private func row(_ s: SystemSnapshot, _ monitor: RemoteMonitor, _ density: Density) -> some View {
+    private func row(_ s: RemoteMonitor.StripSummary, _ monitor: RemoteMonitor, _ density: Density) -> some View {
         HStack(spacing: density == .full ? 14 : 10) {
-            meter("CPU", "CPU", s.cpuUsage, tab: .processes, density,
+            if monitor.stale {
+                Label {
+                    if let last = monitor.lastUpdate { Text("Last sample \(last.formatted(date: .omitted, time: .standard))") }
+                    else { Text("Waiting for host") }
+                } icon: { Image(systemName: "clock") }
+            }
+            meter("CPU", "CPU", s.cpuPercent.map { Double($0) / 100.0 }, tab: .processes, density,
                   help: "CPU use of the whole server" + (s.cpuCount > 0 ? " (\(s.cpuCount) cores)" : "") + ". Click for its processes.")
-            meter("Memory", "RAM", s.memFraction, tab: .overview, density,
-                  help: "Memory (RAM) in use on the server: \(s.memUsed.byteString) of \(s.memTotal.byteString).")
+            meter("Memory", "RAM", Double(s.memPercent) / 100.0, tab: .overview, density,
+                  help: "Memory (RAM) in use on the server: \(s.memUsedBytes.byteString) of \(s.memTotalBytes.byteString).")
             if density != .minimal {
-                if let root = s.disks.first(where: { $0.mount == "/" }) ?? s.disks.first {
-                    meter("Disk", "Disk", root.fraction, tab: .overview, density,
-                          help: "Disk \(root.mount) in use, \((root.availableKB * 1024).byteString) free.")
+                if let mount = s.diskMount, let pct = s.diskPercent {
+                    meter("Disk", "Disk", Double(pct) / 100.0, tab: .overview, density,
+                          help: "Disk \(mount) in use, \((s.diskFreeBytes ?? 0).byteString) free.")
                 }
-                if let load = s.load.first {
+                if let load1 = s.load1Text {
                     Button { open(.overview) } label: {
-                        item("Load", "chart.line.uptrend.xyaxis", String(format: "%.2f", load))
+                        item("Load", "chart.line.uptrend.xyaxis", load1)
                     }
-                    .help("Load average over 1, 5 and 15 minutes: " + s.load.prefix(3).map { String(format: "%.2f", $0) }.joined(separator: " ")
+                    .help("Load average over 1, 5 and 15 minutes: " + (s.loadAllText ?? load1)
                           + (s.cpuCount > 0 ? " (\(s.cpuCount) cores: above \(s.cpuCount) means work is waiting)" : ""))
                 }
-                if let net = s.networkRates {
+                if let rx = s.rxRate, let tx = s.txRate {
                     Button { open(.connections) } label: {
                         HStack(spacing: 4) {
                             if density == .full { Text("Net").foregroundStyle(.secondary) }
                             Image(systemName: "arrow.down").foregroundStyle(.blue)
-                            Text(net.rx.rateString)
+                            Text(rx.rateString)
                             Image(systemName: "arrow.up").foregroundStyle(.orange)
-                            Text(net.tx.rateString)
+                            Text(tx.rateString)
                         }
                         .fixedSize()
                     }
-                    .help("Network traffic of the whole server: download ↓ \(net.rx.rateString), upload ↑ \(net.tx.rateString). Click for traffic by process.")
+                    .help("Network traffic of the whole server: download ↓ \(rx.rateString), upload ↑ \(tx.rateString). Click for traffic by process.")
                 }
                 ForEach(s.gpus) { g in
                     let name = "GPU\(s.gpus.count > 1 ? " \(g.index)" : "")"
-                    meter(name, name, g.utilization, tab: .gpu, density,
-                          extra: density == .full ? g.temperature.map { " \(Int($0))°" } : nil,
-                          help: "\(name) use (\(g.name))" + (g.temperature.map { ", \(Int($0)) °C" } ?? "") + ".")
+                    meter(name, name, g.utilizationPercent.map { Double($0) / 100.0 }, tab: .gpu, density,
+                          extra: density == .full ? g.temperatureC.map { " \($0)°" } : nil,
+                          help: "\(name) use (\(g.name))" + (g.temperatureC.map { ", \($0) °C" } ?? "") + ".")
                 }
             }
             Spacer(minLength: 8)
@@ -157,18 +161,19 @@ struct HostStatusStrip: View {
 
     @ViewBuilder
     private func latency(_ monitor: RemoteMonitor, _ density: Density) -> some View {
-        let stats = model.latency(for: session.descriptor.target) ?? (session.latency.samples.isEmpty ? nil : session.latency)
+        let stats = session.latency.samples.isEmpty ? model.latency(for: session.descriptor.target) : session.latency
         if let median = stats?.median ?? monitor.commandLatency {
-            let quality = stats?.quality ?? .good
+            let quality = stats?.quality ?? .unknown
             Button { open(.overview) } label: {
                 HStack(spacing: 4) {
                     Circle().fill(LatencyBadge(stats: stats).color(quality)).frame(width: 7, height: 7)
-                    if density != .minimal { Text(density == .full ? "Latency" : "Ping").foregroundStyle(.secondary) }
+                    if stats?.median == nil { Text("Command").foregroundStyle(.secondary) }
+                    else if density != .minimal { Text(density == .full ? "Latency" : "Ping").foregroundStyle(.secondary) }
                     Text(LatencyStats.format(median))
                 }
                 .fixedSize()
             }
-            .help("Latency: how long a round trip to the server takes, \(LatencyStats.format(median)) · \(quality.rawValue)"
+            .help(stats?.median == nil ? "Last command response, including server processing." : "Latency: how long a round trip to the server takes, \(LatencyStats.format(median)) · \(quality.rawValue)"
                   + (stats?.jitter.map { " · jitter ±\(LatencyStats.format($0))" } ?? ""))
         }
     }

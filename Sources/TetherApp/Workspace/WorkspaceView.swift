@@ -204,13 +204,16 @@ struct SessionBanner: View {
             switch session.phase {
             case .online:
                 // Typed while away and waited long: sent only when the user says so.
+                if session.heldInputOverflow {
+                    Text("Input buffer full. The last input was not queued.").font(.caption).foregroundStyle(.orange)
+                }
                 if session.heldInputNeedsConfirmation {
                     GlassPill {
                         HStack(spacing: 10) {
                             Image(systemName: "keyboard").foregroundStyle(.orange)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Send what you typed while away?").fontWeight(.semibold)
-                                Text("\(session.heldInput.count) characters, typed while the connection was lost")
+                                Text("\(session.heldInput.count) bytes, typed while the connection was lost")
                                     .font(.caption).foregroundStyle(.secondary)
                                 Text(session.heldInputPreview())
                                     .font(.caption.monospaced()).lineLimit(1).truncationMode(.head)
@@ -285,7 +288,7 @@ struct SessionBanner: View {
                                     .help(err)
                             }
                             if !session.heldInput.isEmpty {
-                                Text("\(session.heldInput.count) characters typed — sent when the session is back (Ctrl-C drops them)")
+                                Text("\(session.heldInput.count) bytes held for reconnection (Ctrl-C drops them)")
                                     .font(.caption2).foregroundStyle(.orange)
                             }
                         }

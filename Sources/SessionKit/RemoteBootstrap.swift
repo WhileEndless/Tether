@@ -54,25 +54,39 @@ public enum RemoteBootstrap {
                 + "case \"$S:$E\" in 0:*|*'no server running'*|*'error connecting to'*'No such file'*) mark gone ;; "
                 + "*) mark \"unreachable;why=tmux: $(printf %s \"$E\" | tr ';\\n\\007\\033' '    ' | cut -c1-160)\" ;; esac; exit 0; fi; "
                 + "mark \"mode=tmux;v=$V\"; "
+                // Re-attach: `has-session` already passed above, so skip creating a new session.
+                + "if [ \"$A\" = 1 ]; then "
+                + "tmux set-option -t \"=$N:\" allow-passthrough on >/dev/null 2>&1; "
+                + "tmux set-option -p -t \"=$N:\" allow-passthrough on >/dev/null 2>&1; "
+                + "tmux set-option -t \"=$N:\" extended-keys on >/dev/null 2>&1; "
+                + "tmux set-option -t \"=$N:\" extended-keys-format csi-u >/dev/null 2>&1; "
+                + "case \"$N\" in tether-*) tmux set-option -t \"=$N:\" destroy-unattached off >/dev/null 2>&1 ;; esac; "
+                + "exec tmux -CC attach-session -t \"=$N\"; fi; "
+                // A new session gets its history limit before its real window exists (tmux applies the
+                // limit when a pane is created): start with a lightweight placeholder (`sleep 30` so no
+                // throwaway login shell/.zshrc runs), set the options on this session only, open the
+                // real window, drop the placeholder.
+                + "if ! tmux has-session -t \"=$N\" 2>/dev/null && [ \"${L:-0}\" -gt 0 ] 2>/dev/null "
+                + "&& tmux new-session -d -s \"$N\" -n tether-init -x \"$W\" -y \"$H\" \"sleep 30\" 2>/dev/null; then "
+                + "tmux set-option -t \"=$N:\" history-limit \"$L\" >/dev/null 2>&1; "
+                + "tmux set-option -t \"=$N:\" allow-passthrough on >/dev/null 2>&1; "
+                + "tmux set-option -t \"=$N:\" extended-keys on >/dev/null 2>&1; "
+                + "tmux set-option -t \"=$N:\" extended-keys-format csi-u >/dev/null 2>&1; "
+                + "case \"$N\" in tether-*) tmux set-option -t \"=$N:\" destroy-unattached off >/dev/null 2>&1 ;; esac; "
+                + "if [ -n \"$D\" ]; then tmux new-window -t \"=$N:\" -c \"$D\" 2>/dev/null; else tmux new-window -t \"=$N:\" 2>/dev/null; fi "
+                + "&& tmux kill-window -t \"=$N:tether-init\" 2>/dev/null; "
                 // Codex forwards /copy through tmux as DCS passthrough containing OSC 52. tmux
                 // defaults this pane option to off, which silently discards the sequence before
                 // the control-mode client (and its clipboard handler) can receive it. `on` keeps
                 // the scope to the visible pane; neither other panes nor background sessions can
                 // use the client clipboard.
                 + "tmux set-option -p -t \"=$N:\" allow-passthrough on >/dev/null 2>&1; "
-                // Tether's own sessions are never ended by tmux when Tether lets go of them (a
-                // `destroy-unattached on` in the user's tmux.conf): set on that session only.
-                + "case \"$N\" in tether-*) tmux set-option -t \"=$N:\" destroy-unattached off >/dev/null 2>&1 ;; esac; "
-                // A new session gets its history limit before its window exists (tmux applies the
-                // limit when a pane is created): start with a placeholder window, set the option on
-                // this session only, open the real window, drop the placeholder.
-                + "if ! tmux has-session -t \"=$N\" 2>/dev/null && [ \"${L:-0}\" -gt 0 ] 2>/dev/null "
-                + "&& tmux new-session -d -s \"$N\" -n tether-init -x \"$W\" -y \"$H\" 2>/dev/null; then "
-                + "tmux set-option -t \"=$N:\" history-limit \"$L\" >/dev/null 2>&1; "
-                + "tmux set-option -t \"=$N:\" destroy-unattached off >/dev/null 2>&1; "
-                + "if [ -n \"$D\" ]; then tmux new-window -t \"=$N:\" -c \"$D\" 2>/dev/null; else tmux new-window -t \"=$N:\" 2>/dev/null; fi "
-                + "&& tmux kill-window -t \"=$N:tether-init\" 2>/dev/null; "
                 + "exec tmux -CC attach-session -t \"=$N\"; fi; "
+                + "tmux set-option -t \"=$N:\" allow-passthrough on >/dev/null 2>&1; "
+                + "tmux set-option -p -t \"=$N:\" allow-passthrough on >/dev/null 2>&1; "
+                + "tmux set-option -t \"=$N:\" extended-keys on >/dev/null 2>&1; "
+                + "tmux set-option -t \"=$N:\" extended-keys-format csi-u >/dev/null 2>&1; "
+                + "case \"$N\" in tether-*) tmux set-option -t \"=$N:\" destroy-unattached off >/dev/null 2>&1 ;; esac; "
                 + "if [ -n \"$D\" ]; then exec tmux -CC new-session -A -s \"$N\" -x \"$W\" -y \"$H\" -c \"$D\"; fi; "
                 + "exec tmux -CC new-session -A -s \"$N\" -x \"$W\" -y \"$H\"; "
                 + "fi; fi; fi",

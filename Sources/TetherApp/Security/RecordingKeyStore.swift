@@ -67,7 +67,8 @@ enum RecordingKeyStore {
     static func unwrap(password: String) -> SymmetricKey? {
         guard let w = wrapped(), let kek = derive(password, salt: w.salt, rounds: w.rounds),
               let box = try? AES.GCM.SealedBox(combined: w.box),
-              let raw = try? AES.GCM.open(box, using: kek) else { return nil }
+              var raw = try? AES.GCM.open(box, using: kek) else { return nil }
+        defer { raw.resetBytes(in: 0..<raw.count) }
         // Opened from the backup file (the keychain was reset): put the keychain copy back.
         if Keychain.read(service: service, account: wrappedAccount) == nil, let data = try? JSONEncoder().encode(w) {
             Keychain.write(data, service: service, account: wrappedAccount, label: "Tether password-protected recording key")
@@ -93,6 +94,11 @@ enum RecordingKeyStore {
     /// Keeps (or removes) the keychain copy that lets Touch ID unlock alongside the Tether password.
     static func setKeychainCopy(_ keep: Bool, of key: SymmetricKey) {
         if keep { store(key) } else { Keychain.delete(service: service, account: plainAccount) }
+    }
+
+    /// Metadata-only check (does not read the secret bytes) before asking Touch ID.
+    static var hasKeychainCopyOfPasswordKey: Bool {
+        Keychain.exists(service: service, account: plainAccount)
     }
 
     /// The key Touch ID unlocks with a Tether password set: the keychain copy, only if it is the
@@ -142,10 +148,12 @@ enum RecordingKeyStore {
 
     private static func derive(_ password: String, salt: Data, rounds: Int) -> SymmetricKey? {
         var out = Data(count: 32)
-        let pw = Array(password.utf8)
+        defer { out.resetBytes(in: 0..<out.count) }
+        var pw = Array(password.utf8).map { CChar(bitPattern: $0) }
+        defer { pw.withUnsafeMutableBytes { if let base = $0.baseAddress { memset_s(base, $0.count, 0, $0.count) } } }
         let status = out.withUnsafeMutableBytes { o in
             salt.withUnsafeBytes { s in
-                CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), pw.map { CChar(bitPattern: $0) }, pw.count,
+                CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), pw, pw.count,
                                      s.bindMemory(to: UInt8.self).baseAddress, salt.count,
                                      CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), UInt32(rounds),
                                      o.bindMemory(to: UInt8.self).baseAddress, 32)

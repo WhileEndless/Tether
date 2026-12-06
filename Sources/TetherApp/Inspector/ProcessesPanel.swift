@@ -19,17 +19,18 @@ struct ProcessesPanel: View {
     }
 
     var body: some View {
+        let currentRows = rows
         VStack(spacing: 0) {
             HStack {
                 TextField("Filter processes", text: $search).textFieldStyle(.roundedBorder)
                 Button { Task { await monitor.refreshProcesses() } } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless)
                 Button {
-                    let shown = rows
+                    let shown = currentRows
                     ExportPanel.save(title: "Export Processes", baseName: "processes", formats: MonitorExport.Format.table) { MonitorExport.processes(shown, format: $0) }
                 } label: { Image(systemName: "square.and.arrow.up") }
                     .buttonStyle(.borderless)
-                    .disabled(rows.isEmpty)
+                    .disabled(currentRows.isEmpty)
                     .help("Export the processes shown as CSV")
                 Menu {
                     Button("Terminate (TERM)") { askSignal("TERM") }
@@ -46,7 +47,7 @@ struct ProcessesPanel: View {
             }
             .padding(10)
 
-            Table(rows, selection: $selection, sortOrder: $sort) {
+            Table(currentRows, selection: $selection, sortOrder: $sort) {
                 TableColumn("PID", value: \.pid) { Text(verbatim: String($0.pid)).monospacedDigit() }.width(min: 44, ideal: 56)
                 TableColumn("Name", value: \.name) { p in Text(p.name).help(p.command) }.width(min: 80, ideal: 140)
                 TableColumn("CPU %", value: \.cpu) { Text(String(format: "%.1f", $0.cpu)).monospacedDigit() }.width(min: 44, ideal: 54)
@@ -83,7 +84,8 @@ struct ProcessesPanel: View {
         } message: {
             Text(monitor.processes.filter { pendingSignal?.pids.contains($0.pid) ?? false }.map(\.command).prefix(3).joined(separator: "\n"))
         }
-        .task {
+        .task(id: monitor.paused) {
+            guard !monitor.paused else { return }
             while !Task.isCancelled {
                 await monitor.refreshProcesses()
                 try? await Task.sleep(for: .seconds(monitor.panelWait(max(model.settings.monitorRefreshInterval, 3))))

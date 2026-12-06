@@ -575,6 +575,14 @@ import TetherCore
         }
         // Up to the very first line, a few lines per step; each step moves by about that much.
         var previous = top(), largestJump = 0, mostLines = 0
+        func checkMove(from old: Int, to new: Int) {
+            let distance = abs(old - new)
+            if distance > 160, largestJump <= 160 {
+                print("SCROLL discontinuity", old, new, "browsing", view.isBrowsingHistory,
+                      "replaying", view.history?.feeding == true, "loading", view.history?.loading == true)
+            }
+            largestJump = max(largestJump, distance)
+        }
         let upStart = Date()
         for _ in 0..<5000 {
             view.displayedTerminal.scrollUp(lines: 80)
@@ -582,7 +590,7 @@ import TetherCore
             view.requestOlderHistory()
             try await pump(0.01)
             let now = top()
-            largestJump = max(largestJump, abs(previous - now))
+            checkMove(from: previous, to: now)
             previous = now
             mostLines = max(mostLines, view.history?.bufferRows ?? view.bufferLineCount)
             if now == 1 { break }
@@ -606,7 +614,7 @@ import TetherCore
             view.requestNewerHistory()
             try await pump(0.01)
             let now = top()
-            largestJump = max(largestJump, abs(now - previous))
+            checkMove(from: previous, to: now)
             previous = now
         }
         print("SLIDE down took \(Date().timeIntervalSince(downStart)) s, \(steps) steps, \(slides) loads, \(failed) given up, top \(top())")

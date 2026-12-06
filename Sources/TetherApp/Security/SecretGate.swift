@@ -25,16 +25,26 @@ final class SecretGate {
         center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { SecretGate.shared.lock() }
         }
+        center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { SecretGate.shared.lock() }
+        }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { SecretGate.shared.lock() }
         }
     }
 
-    /// "Touch ID", or what macOS will ask for instead.
+    private var cachedMethodName: (value: String, at: TimeInterval)?
+
+    /// "Touch ID", or what macOS will ask for instead. Cached briefly so SwiftUI `body`
+    /// evaluations never perform synchronous `LAContext.canEvaluatePolicy` XPC on every redraw.
     var methodName: String {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cachedMethodName, now - cached.at < 30 { return cached.value }
         let ctx = LAContext()
         _ = ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
-        return ctx.biometryType == .touchID ? "Touch ID" : "your Mac's password"
+        let value = ctx.biometryType == .touchID ? "Touch ID" : "your Mac's password"
+        cachedMethodName = (value, now)
+        return value
     }
 
     var isRequired: Bool { AppModel.shared.settings.requireAuthForSavedPasswords }
@@ -100,6 +110,7 @@ final class SecretGate {
         // Passwords remembered for this run (typed, or read from the keychain after Touch ID) stay:
         // reconnecting after sleep does not ask again. With "forget when locking" they all go.
         model.quickConnectPasswords.removeAll()
+        model.signIns.clearLateSaves()
         if model.settings.forgetSignInPasswordsOnLock {
             model.passwordCache.removeAll(reason: "the screen locked or the Mac slept (Settings ▸ Passwords)")
         }

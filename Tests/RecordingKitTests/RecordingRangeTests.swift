@@ -25,6 +25,19 @@ import Testing
         return (dir, url, all)
     }
 
+    @Test func cappedWindowsPreserveOffsetsInSlicesAndPartialLines() {
+        let source = Data("prefixaaa\nbb\ncccc".utf8).dropFirst(6)
+        func read(_ from: Int, _ to: Int) -> Data {
+            source[(source.startIndex + from)..<(source.startIndex + to)]
+        }
+        let tail = RecordingReader.lines(endingAt: source.count, count: 8, maxBytes: 7, read: read)
+        #expect(tail.start == 7 && tail.data == Data("cccc".utf8))
+        let head = RecordingReader.lines(startingAt: 0, count: 8, total: source.count, maxBytes: 6, read: read)
+        #expect(head.end == 4 && head.data == Data("aaa\n".utf8))
+        let partial = RecordingReader.lines(startingAt: 7, count: 1, total: source.count, maxBytes: 2, read: read)
+        #expect(partial.end == 9 && partial.data == Data("cc".utf8))
+    }
+
     @Test(arguments: [(false, false), (true, false), (false, true), (true, true)])
     func readsByPositionAndByLines(encrypted: Bool, parts: Bool) throws {
         let key = encrypted ? SymmetricKey(size: .bits256) : nil

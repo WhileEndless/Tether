@@ -51,6 +51,7 @@ final class TabBarCenter {
     private struct WeakScroll { weak var view: NSScrollView? }
 
     func register(_ scrollView: NSScrollView) {
+        scrollViews = scrollViews.filter { $0.value.view != nil }
         scrollViews[ObjectIdentifier(scrollView)] = WeakScroll(view: scrollView)
     }
 

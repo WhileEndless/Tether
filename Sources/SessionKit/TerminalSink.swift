@@ -5,6 +5,10 @@ import Foundation
 public protocol TerminalSink: AnyObject {
     /// Displays bytes as if they came from the remote program.
     func feed(_ bytes: ArraySlice<UInt8>)
+    /// Runs at the end of output already accepted. False means the view closed first.
+    func afterPendingOutput(_ action: @escaping (Bool) -> Void)
+    /// Let the PTY reader yield to this view before delivering another piece.
+    var needsOutputCatchUp: Bool { get }
     /// Current size in character cells.
     var cellSize: (cols: Int, rows: Int) { get }
     /// Whether `cellSize` is the view's real size. A terminal that was never laid out (a tab in the
@@ -32,6 +36,8 @@ public protocol TerminalSink: AnyObject {
 }
 
 public extension TerminalSink {
+    func afterPendingOutput(_ action: @escaping (Bool) -> Void) { action(true) }
+    var needsOutputCatchUp: Bool { false }
     func screenTail(maxRows: Int) -> (lines: [String], lastRow: Int)? { nil }
     func screenCursorRow() -> Int? { nil }
     var hasRealSize: Bool { true }

@@ -68,7 +68,8 @@ struct ConnectionsPanel: View {
             .padding(12)
         }
         .refreshable { await monitor.refreshConnections() }
-        .task {
+        .task(id: monitor.paused) {
+            guard !monitor.paused else { return }
             while !Task.isCancelled {
                 await monitor.refreshConnections()
                 await monitor.refreshListeningPorts()

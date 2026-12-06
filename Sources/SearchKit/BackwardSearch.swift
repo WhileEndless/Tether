@@ -66,6 +66,9 @@ extension SearchEngine {
         var end = length
         var first = true
         var count = 0
+        // Keep the start of the previous segment as `follow` for the next segment so reading
+        // `segmentFollow` bytes past `end` never misses and thrashes the 16 MB backward block cache.
+        var nextFollow = Data()
         // The terminal's size where the segment after the current one starts (none known yet).
         var size: (cols: Int, rows: Int)?
         let full = max(segment, 1)
@@ -82,6 +85,7 @@ extension SearchEngine {
                 // Nothing reads (locked): nothing further back will either.
                 if probe.isEmpty { return false }
                 end = max(end - span, 0)
+                nextFollow = Data()
                 first = false
                 continue
             }
@@ -91,9 +95,19 @@ extension SearchEngine {
                 start = max(end - segment, 0)
                 data = read(start, end)
             }
-            let follow = first ? Data() : read(end, min(end + segmentFollow, length))
+            let follow: Data
+            if first {
+                follow = Data()
+            } else if !nextFollow.isEmpty {
+                follow = nextFollow
+            } else {
+                follow = read(end, min(end + segmentFollow, length))
+            }
             let lead = start > 0 ? RecordingReader.lines(endingAt: start, count: segmentFollow, maxBytes: segmentFollow, read: read) : (start: start, data: Data())
-            let bytes = lead.data + data + follow
+            var bytes = Data(capacity: lead.data.count + data.count + follow.count)
+            bytes.append(lead.data)
+            bytes.append(data)
+            bytes.append(follow)
             let markers = Self.sizeMarkers(in: bytes)
             // Laid out at the size the recording says there (the first marker in it, else the one
             // the segment after started with).
@@ -119,8 +133,7 @@ extension SearchEngine {
             }
             var matches: [FoundLine] = []
             for line in lines {
-                let ns = line.text as NSString
-                let ranges = regex.matches(in: line.text, range: NSRange(location: 0, length: ns.length)).map(\.range).filter { $0.length > 0 }
+                let ranges = try BufferSearch.ranges(in: line.text, regex: regex, includingEmpty: false)
                 if !ranges.isEmpty { matches.append(FoundLine(text: line.text, ranges: ranges, start: line.start, end: line.end)) }
             }
             // The newest kept when there are more than `limit`.
@@ -128,6 +141,17 @@ extension SearchEngine {
             count += matches.count
             progress?(Double(length - start) / Double(length))
             if !matches.isEmpty, !found(matches) { return complete }
+            // Preserve the first `segmentFollow` bytes of this segment (starting at `start`) so the
+            // next iteration does not read forward past `start` and evict the 16 MB block cache.
+            if data.count >= segmentFollow {
+                nextFollow = Data(data.prefix(segmentFollow))
+            } else {
+                var f = Data(capacity: min(data.count + follow.count, segmentFollow))
+                f.append(data)
+                let rem = segmentFollow - f.count
+                if rem > 0, !follow.isEmpty { f.append(follow.prefix(rem)) }
+                nextFollow = f
+            }
             end = start
             if !first { segment = min(segment * 2, full) }
             first = false
@@ -148,16 +172,9 @@ extension SearchEngine {
 
     /// Whether `bytes` start on a full-screen program's screen: the first switch in them leaves it.
     static func startsInAlternateScreen(_ bytes: Data) -> Bool {
-        let leave = [Array("\u{1b}[?1049l".utf8), Array("\u{1b}[?1047l".utf8), Array("\u{1b}[?47l".utf8)]
-        let enter = [Array("\u{1b}[?1049h".utf8), Array("\u{1b}[?1047h".utf8), Array("\u{1b}[?47h".utf8)]
-        let b = Array(bytes)
-        var i = 0
-        while let esc = b[i...].firstIndex(of: 0x1b) {
-            let rest = b[esc...]
-            if enter.contains(where: { rest.starts(with: $0) }) { return false }
-            if leave.contains(where: { rest.starts(with: $0) }) { return true }
-            i = esc + 1
+        bytes.withUnsafeBytes { buf in
+            guard let first = ScrollbackRule.alternateScreenSwitches(in: buf).first else { return false }
+            return !first.on
         }
-        return false
     }
 }

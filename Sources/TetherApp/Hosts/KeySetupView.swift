@@ -33,6 +33,9 @@ struct KeySetupView: View {
     @State private var addToAgent = false
     @State private var log: [LogLine] = []
     @State private var succeeded = false
+    @State private var keyNameTaken = false
+    @State private var selectedHasSavedPassphrase = false
+    @State private var lastSuggestedName = ""
 
     private var keyURL: URL { AppPaths.userSSHDirectory.appendingPathComponent(keyName) }
     private var selected: KeySetup.LocalKey? { keys.first { $0.privateKeyURL == selectedKey } }
@@ -42,7 +45,7 @@ struct KeySetupView: View {
         if useExisting { return selected == nil ? "Choose a key." : nil }
         let name = keyName.trimmingCharacters(in: .whitespaces)
         if name.isEmpty || name.contains("/") || name.hasPrefix(".") { return "Enter a file name." }
-        if KeySetup.isTaken(keyURL) { return "A key with this name exists; it is never replaced." }
+        if keyNameTaken { return "A key with this name exists; it is never replaced." }
         if passphrase != confirmation { return "The passphrases do not match." }
         return nil
     }
@@ -87,17 +90,45 @@ struct KeySetupView: View {
         .frame(width: 540, height: 560)
         .animation(.smooth, value: step)
         .onAppear {
-            keys = KeySetup.existingKeys()
-            keyName = KeySetup.suggestedKeyURL(for: request.alias, type: keyType).lastPathComponent
-            selectedKey = keys.first?.privateKeyURL
             remember = model.settings.rememberKeyPassphrases
             addToAgent = model.settings.addNewKeysToAgent
         }
-        .onChange(of: keyType) { old, new in
-            // Follow the type in the suggested name, unless the user typed their own.
-            if keyName == KeySetup.suggestedKeyURL(for: request.alias, type: old).lastPathComponent {
-                keyName = KeySetup.suggestedKeyURL(for: request.alias, type: new).lastPathComponent
+        .task {
+            let alias = request.alias
+            let type = keyType
+            let (loaded, suggested) = await Task.detached(priority: .userInitiated) {
+                (KeySetup.existingKeys(), KeySetup.suggestedKeyURL(for: alias, type: type).lastPathComponent)
+            }.value
+            keys = loaded
+            if keyName.isEmpty {
+                keyName = suggested
+                lastSuggestedName = suggested
             }
+            if selectedKey == nil { selectedKey = loaded.first?.privateKeyURL }
+        }
+        .task(id: keyType) {
+            let alias = request.alias
+            let type = keyType
+            let suggested = await Task.detached(priority: .userInitiated) {
+                KeySetup.suggestedKeyURL(for: alias, type: type).lastPathComponent
+            }.value
+            if keyName == lastSuggestedName || keyName.isEmpty {
+                keyName = suggested
+            }
+            lastSuggestedName = suggested
+        }
+        .task(id: keyName) {
+            let url = keyURL
+            let name = keyName.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !name.contains("/"), !name.hasPrefix(".") else { keyNameTaken = false; return }
+            keyNameTaken = await Task.detached(priority: .userInitiated) { KeySetup.isTaken(url) }.value
+        }
+        .task(id: selectedKey) {
+            guard let key = selected, key.isEncrypted == true else { selectedHasSavedPassphrase = false; return }
+            let item = CredentialKey.passphraseItem(keyPath: key.privateKeyURL.path)
+            selectedHasSavedPassphrase = await Task.detached(priority: .userInitiated) {
+                PasswordVault.hasPassword(for: item)
+            }.value
         }
     }
 
@@ -117,7 +148,7 @@ struct KeySetupView: View {
                             Text("\(k.name) — \(k.type)\(k.isEncrypted == true ? " · passphrase" : "")").tag(URL?.some(k.privateKeyURL))
                         }
                     }
-                    if selected?.isEncrypted == true, !hasSavedPassphrase(selected) {
+                    if selected?.isEncrypted == true, !selectedHasSavedPassphrase {
                         SecureField("Its passphrase", text: $existingPassphrase)
                         Toggle("Remember the passphrase in Tether", isOn: $remember)
                     }

@@ -27,7 +27,7 @@ public final class SessionManager {
 
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let archiveStore = JSONStore<[ArchivedSession]>(filename: "archive.json")
-    @ObservationIgnored private let openStore = JSONStore<[SavedSession]>(filename: "open-sessions.json")
+    @ObservationIgnored private let openStore: JSONStore<[SavedSession]>
     @ObservationIgnored private let connectivity = ConnectivityMonitor()
     /// Tabs closed here whose sessions went on running on their servers (see `LeftSession`).
     @ObservationIgnored let leftOnServer = LeftOnServer()
@@ -45,7 +45,12 @@ public final class SessionManager {
         var recording: String?
     }
 
-    public init(settings: SettingsStore) {
+    public convenience init(settings: SettingsStore) {
+        self.init(settings: settings, openSessionsURL: AppPaths.supportDirectory.appendingPathComponent("open-sessions.json"))
+    }
+
+    init(settings: SettingsStore, openSessionsURL: URL) {
+        openStore = JSONStore(url: openSessionsURL)
         self.settings = settings
         // Set now, at launch (a static is set when first read: that could be hours later).
         _ = TerminalSession.launchedAt
@@ -106,8 +111,11 @@ public final class SessionManager {
         ConnectionLog.shared.info(title, .network,
                                   detail: event == .willSleep ? nil : "Network interfaces: \(ways)" + (connectivity.isOnline ? "" : " (not online yet: waiting for it)"))
         // What ssh_config says can depend on the network (`Match exec`, `Match localnetwork`): worked
-        // out afresh from now on.
-        if event != .willSleep && event != .lost { Task { await SharedConnections.shared.forgetResolutions() } }
+        // out afresh from now on. (For `.changed`, `.didWake`, and `.restored` we await this before
+        // `retryWaiting()` inside the event handler below so retries use fresh resolutions.)
+        if event != .willSleep && event != .lost && event != .changed && event != .didWake && event != .restored {
+            Task { await SharedConnections.shared.forgetResolutions() }
+        }
         HostLinks.shared.networkUp = connectivity.isOnline && !connectivity.isAsleep
         switch event {
         case .willSleep:
@@ -137,20 +145,26 @@ public final class SessionManager {
             guard connectivity.isOnline, !connectivity.isAsleep else { return }
             // Connections made before now are checked before they are used again (at once: a tab
             // reconnecting in the next two seconds must not trust one over the old way out).
-            Task { await SharedConnections.shared.noteNetworkChanged() }
+            let noted = Task {
+                await SharedConnections.shared.forgetResolutions()
+                await SharedConnections.shared.noteNetworkChanged()
+            }
             changeCheck?.cancel()
             changeCheck = Task { [weak self] in
+                await noted.value
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self, self.connectivity.isOnline else { return }
                 await SharedConnections.shared.restartStalledSignIns(startedBefore: SharedConnections.uptime - 2)
-                // The old way out is most likely gone, and every connection over it: decided quickly.
-                await self.closeDeadMasters(deadAfter: min(self.settings.settings.deadAfterSeconds, 10), why: "the way out to the network changed")
-                // A new way out (a VPN up, another network) may reach servers that did not answer:
-                // their waiting tabs try now instead of at their next round.
-                guard !Task.isCancelled, self.connectivity.isOnline else { return }
+                // Let healthy or previously unreachable hosts retry immediately without waiting for
+                // the slowest dead socket on another host; `noteNetworkChanged()` ensures any stale
+                // socket is verified per-host inside `SharedConnections.establish`.
                 HostRetryClock.shared.reset()
                 self.retryWaiting()
                 HostLinks.shared.post(.networkBack)
+                // Also verify and close any remaining dead sockets (e.g. hosts without waiting tabs).
+                await self.closeDeadMasters(deadAfter: min(self.settings.settings.deadAfterSeconds, 10), why: "the way out to the network changed")
+                guard !Task.isCancelled, self.connectivity.isOnline else { return }
+                self.retryWaiting()
             }
         case .didWake, .restored:
             // Waking is reported before Wi-Fi is back: connections judged then would all look dead.
@@ -160,26 +174,23 @@ public final class SessionManager {
             returnTask?.cancel()
             let attempt = UUID()
             returnAttempt = attempt
-            // Every host on its own: tabs re-attach at once (through connections that survived, without
-            // a question), while each connection is checked separately. A host that does not answer
-            // delays only its own tabs — its connection is closed when found dead, and they sign in
-            // again then.
-            let moment = SharedConnections.uptime
-            Task {
-                // After a sleep or a time offline, connections are checked before they are used again.
-                await SharedConnections.shared.noteNetworkChanged()
-                await SharedConnections.shared.restartStalledSignIns(startedBefore: moment)
-            }
-            hold(false)
-            HostRetryClock.shared.reset()
-            retryWaiting()
             // After a long sleep, or on another network, connections over the old way are most likely
             // gone: decided quickly (a live one answers the check at once).
             let sleep = event == .didWake ? connectivity.lastSleep : nil
             let quick = sleep.map { $0.otherNetwork || $0.duration > 300 } ?? false
+            let moment = SharedConnections.uptime
             returnTask = Task { [weak self] in
                 guard let self else { return }
                 defer { if self.returnAttempt == attempt { self.returnTask = nil } }
+                // Mark pre-sleep/offline sockets for verification BEFORE waking waiting tabs so no
+                // tab grabs a dead ControlMaster socket and hangs for 15–90 s.
+                await SharedConnections.shared.forgetResolutions()
+                await SharedConnections.shared.noteNetworkChanged()
+                await SharedConnections.shared.restartStalledSignIns(startedBefore: moment)
+                guard !Task.isCancelled, self.connectivity.isOnline else { return }
+                self.hold(false)
+                HostRetryClock.shared.reset()
+                self.retryWaiting()
                 await self.closeDeadMasters(deadAfter: quick ? min(self.settings.settings.deadAfterSeconds, 10) : nil,
                                             why: event == .didWake ? "the Mac woke up" : "the network came back")
                 // Tabs that tried a connection found dead meanwhile go again at once, not after a
@@ -351,6 +362,8 @@ public final class SessionManager {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         onSessionClosed?(session, killRemote)
         offlineChecks[id] = nil
+        pendingRestores.removeValue(forKey: sessions[index].id)
+        restoringPaused.remove(sessions[index].id)
         sessions.remove(at: index)
         background.remove(id)
         if selectedID == id { selectedID = nil }
@@ -402,10 +415,53 @@ public final class SessionManager {
     /// `atMostEvery`: seconds between two looks for the same tab (events come in bursts).
     public func lookForEndedSessions(host: String?, atMostEvery gap: TimeInterval = 20) {
         let now = Date()
+        var tmuxByHost: [String: [TerminalSession]] = [:]
+        var individual: [TerminalSession] = []
         for s in sessions where (s.closedWhileOffline ? s.offlineCheck != .stillRunning : s.awaitsServerSession)
             && (host.map { HostLinks.sameServer(s.descriptor.target.key, $0) } ?? true) {
             if let last = offlineChecks[s.id], now.timeIntervalSince(last) < gap { continue }
             offlineChecks[s.id] = now
+            if s.persistence == .tmux, !s.descriptor.target.isLocal {
+                tmuxByHost[s.descriptor.target.key, default: []].append(s)
+            } else {
+                individual.append(s)
+            }
+        }
+        // Single tmux tab on a host uses the per-session path; multiple paused tmux tabs on the
+        // same host share one `tmux list-sessions` SSH command to avoid ControlMaster session storms.
+        for (_, group) in tmuxByHost {
+            if group.count == 1 {
+                individual.append(group[0])
+                continue
+            }
+            let target = group[0].descriptor.target
+            let options = SSHOptions(settings: settings.settings)
+            Task { [weak self] in
+                let names = group.map(\.descriptor.remoteSessionName)
+                guard var answers = await TerminalSession.remoteTmuxSessionsStillThere(names: names, target: target, options: options) else {
+                    guard let self else { return }
+                    for s in group { self.applyEndedSessionCheck(s, there: nil) }
+                    return
+                }
+                let missing = group.filter { answers[$0.descriptor.remoteSessionName] == false }
+                if !missing.isEmpty {
+                    try? await Task.sleep(for: .seconds(Self.goneConfirmDelay))
+                    let stillWaiting = missing.filter { $0.closedWhileOffline || $0.awaitsServerSession }
+                    if !stillWaiting.isEmpty {
+                        if let recheck = await TerminalSession.remoteTmuxSessionsStillThere(
+                            names: stillWaiting.map(\.descriptor.remoteSessionName), target: target, options: options
+                        ) {
+                            for (k, v) in recheck { answers[k] = v }
+                        } else {
+                            for s in stillWaiting { answers.removeValue(forKey: s.descriptor.remoteSessionName) }
+                        }
+                    }
+                }
+                guard let self else { return }
+                for s in group { self.applyEndedSessionCheck(s, there: answers[s.descriptor.remoteSessionName]) }
+            }
+        }
+        for s in individual {
             Task { [weak self, weak s] in
                 guard let s else { return }
                 var there = await s.remoteSessionStillThere()
@@ -416,31 +472,35 @@ public final class SessionManager {
                     guard s.closedWhileOffline || s.awaitsServerSession else { return }
                     there = await s.remoteSessionStillThere()
                 }
-                guard let self, self.session(s.id) != nil else { return }
-                // Attached (or on its way) meanwhile: what it found there counts, not this look.
-                guard s.closedWhileOffline || s.awaitsServerSession else { self.offlineChecks[s.id] = nil; return }
-                switch there {
-                case true?:
-                    guard s.closedWhileOffline else { return }
-                    ConnectionLog.shared.notice("A tab closed while its server was unreachable still runs there; asking you", .tab,
-                                                host: s.descriptor.target.key)
-                    s.offlineCheck = .stillRunning
-                    self.onStillRunning?(s)
-                case false?:
-                    ConnectionLog.shared.info(s.closedWhileOffline ? "A tab closed while its server was unreachable has ended there; removed"
-                                                                   : "A tab not attached has ended on the server; closed", .tab,
-                                              host: s.descriptor.target.key)
-                    self.offlineChecks[s.id] = nil
-                    s.remoteSessionEndedWhileAway()
-                    self.leftOnServer.forget(s.descriptor.target.key, s.descriptor.remoteSessionName)
-                    self.close(s.id, killRemote: false)
-                case nil:
-                    // Asking needs a sign-in Tether cannot do by itself (a password): said so. No
-                    // answer at all: it still waits for the server, and is asked again next time.
-                    if s.closedWhileOffline, BackgroundSignIn.shared.reason(s.descriptor.target.key) != nil { s.offlineCheck = .needsSignIn }
-                    self.offlineChecks[s.id] = nil
-                }
+                self?.applyEndedSessionCheck(s, there: there)
             }
+        }
+    }
+
+    private func applyEndedSessionCheck(_ s: TerminalSession, there: Bool?) {
+        guard session(s.id) != nil else { return }
+        // Attached (or on its way) meanwhile: what it found there counts, not this look.
+        guard s.closedWhileOffline || s.awaitsServerSession else { offlineChecks[s.id] = nil; return }
+        switch there {
+        case true?:
+            guard s.closedWhileOffline else { return }
+            ConnectionLog.shared.notice("A tab closed while its server was unreachable still runs there; asking you", .tab,
+                                        host: s.descriptor.target.key)
+            s.offlineCheck = .stillRunning
+            onStillRunning?(s)
+        case false?:
+            ConnectionLog.shared.info(s.closedWhileOffline ? "A tab closed while its server was unreachable has ended there; removed"
+                                                           : "A tab not attached has ended on the server; closed", .tab,
+                                      host: s.descriptor.target.key)
+            offlineChecks[s.id] = nil
+            s.remoteSessionEndedWhileAway()
+            leftOnServer.forget(s.descriptor.target.key, s.descriptor.remoteSessionName)
+            close(s.id, killRemote: false)
+        case nil:
+            // Asking needs a sign-in Tether cannot do by itself (a password): said so. No
+            // answer at all: it still waits for the server, and is asked again next time.
+            if s.closedWhileOffline, BackgroundSignIn.shared.reason(s.descriptor.target.key) != nil { s.offlineCheck = .needsSignIn }
+            offlineChecks[s.id] = nil
         }
     }
     /// Seconds between the two looks that find a session gone (tests use less).
@@ -487,15 +547,20 @@ public final class SessionManager {
         saveOpenSessions()
     }
 
-    /// Asks every ControlMaster socket of this app to exit.
+    /// Asks every ControlMaster socket of this app to exit concurrently.
     public func closeAllMasters() async {
         let options = SSHOptions(settings: settings.settings)
         guard options.useControlMaster else { return }
         let dir = AppPaths.controlSocketDirectory
-        let sockets = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        for name in sockets where name != AppPaths.askPassSocket.lastPathComponent {
-            let path = dir.appendingPathComponent(name).path
-            await SharedConnections.control(.exit, socket: path, ssh: options.sshBinary)
+        let sockets = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { $0 != AppPaths.askPassSocket.lastPathComponent }
+            .map { dir.appendingPathComponent($0).path }
+        await withTaskGroup(of: Void.self) { group in
+            for path in sockets {
+                group.addTask {
+                    await SharedConnections.control(.exit, socket: path, ssh: options.sshBinary)
+                }
+            }
         }
     }
 
@@ -521,8 +586,11 @@ public final class SessionManager {
             for path in targets {
                 group.addTask { @MainActor [weak self] in
                     await self?.noteChecking(path, true)
-                    await SharedConnections.shared.verifyLink(path, ssh: options.sshBinary, deadAfter: deadAfter, why: why)
+                    let verdict = await SharedConnections.shared.verifyLink(path, ssh: options.sshBinary, deadAfter: deadAfter, why: why)
                     await self?.noteChecking(path, false)
+                    // A dead socket was just closed: let waiting tabs reconnect without waiting for
+                    // other hosts' slower checks to finish.
+                    if verdict == false, let self, self.connectivity.isOnline { self.retryWaiting() }
                 }
             }
         }
@@ -571,7 +639,9 @@ public final class SessionManager {
         Task { [weak self] in
             if let socket = await SharedConnections.shared.socket(for: session.descriptor.target, options: options), Self.isSocket(socket),
                await Self.probeMaster(socket, ssh: options.sshBinary, timeout: 4) != true {
-                // Not answered at once: the normal check decides, while the tab already starts again.
+                // Mark the socket suspect before restarting so `prepare()` joins `verifyLink`
+                // instead of blindly handing back the unresponsive ControlMaster socket.
+                await SharedConnections.shared.suspect(socket)
                 Task { await self?.closeDeadMasters(only: [socket], why: "you pressed Retry") }
             }
             session.noteConnectionCheck(false)
@@ -735,13 +805,14 @@ public final class SessionManager {
         let saved = sessions.compactMap { s -> SavedSession? in
             // A tab brought back that has not said yet what keeps it (its recording is being
             // reopened): saved as it was.
-            let persistence = s.persistence == .unknown ? restoringPersistence[s.id] ?? .unknown : s.persistence
+            let pending = pendingRestores[s.id]
+            let persistence = s.persistence == .unknown ? pending?.persistence ?? .unknown : s.persistence
             // Private sessions leave nothing on this Mac: they are not brought back after quitting.
             guard !s.phase.isDead, !s.descriptor.isPrivate, persistence == .tmux || persistence == .screen else { return nil }
             return SavedSession(descriptor: s.descriptor, persistence: persistence,
-                                background: background.contains(s.id), suspended: s.phase.isSuspended,
+                                background: background.contains(s.id), suspended: s.phase.isSuspended || pending?.suspended == true,
                                 endWhenConnected: nil, closedWhileOffline: s.closedWhileOffline ? true : nil,
-                                recording: s.recordingURL.flatMap(Self.recordingName))
+                                recording: s.recordingURL.flatMap(Self.recordingName) ?? pending?.recording.flatMap(Self.recordingURL).flatMap(Self.recordingName))
         }
         // The sessions are on the servers (tmux, screen) and listed there too: this only brings
         // them back by themselves after a relaunch. A tab added or closed is written within a
@@ -757,7 +828,8 @@ public final class SessionManager {
     /// The tabs in the list last written.
     private var savedIDs: Set<UUID> = []
     /// What kept the tabs brought back in the last run, until they say again.
-    private var restoringPersistence: [UUID: ActivePersistence] = [:]
+    @ObservationIgnored private var pendingRestores: [UUID: SavedSession] = [:]
+    @ObservationIgnored private var isTerminating = false
     /// Re-attaches to tmux/screen sessions that were open when the app quit.
     public func restoreOpenSessions() {
         restoreRan = true
@@ -772,12 +844,13 @@ public final class SessionManager {
             let session = makeSession(item.descriptor)
             session.controlSlot = nextControlSlot(for: item.descriptor.target, plain: item.descriptor.persistence == .off)
             if item.suspended == true { restoringPaused.insert(session.id) }
-            restoringPersistence[session.id] = item.persistence
+            pendingRestores[session.id] = item
             sessions.append(session)
             if item.background == true { background.insert(session.id) }
             session.closedWhileOffline = item.closedWhileOffline == true || item.endWhenConnected == true
             let start = { [weak self, weak session] in
-                guard let self, let session else { return }
+                guard let self, let session, !self.isTerminating, self.pendingRestores[session.id] != nil else { return }
+                defer { self.pendingRestores.removeValue(forKey: session.id) }
                 if item.suspended == true {
                     session.restoreSuspended(previous: item.persistence)
                     self.restoringPaused.remove(session.id)
@@ -807,7 +880,8 @@ public final class SessionManager {
 
     /// Called when the app terminates. tmux/screen sessions keep running remotely; plain shells
     /// die with the connection, so they are archived now.
-    public func prepareForTermination() {
+    public func prepareForTermination() async {
+        isTerminating = true
         saveOpenSessions()
         // Commands still running (listings, checks) and sign-ins under way have nobody to answer
         // any more; nothing new starts.
@@ -820,8 +894,11 @@ public final class SessionManager {
         // Every private tab's "end" goes out first, then one short moment for all of them to leave
         // this Mac — not a moment per tab while the app cannot quit.
         let sent = live.map { $0.beginAbandon() }.contains(true)
-        if sent { usleep(250_000) }
-        live.forEach { $0.finishAbandon() }
+        if sent { try? await Task.sleep(for: .milliseconds(250)) }
+        await withTaskGroup(of: Void.self) { group in
+            for session in live { group.addTask { await session.finishAbandonForQuit() } }
+        }
+        await TerminalSession.finishPendingRecordings()
         // Quitting ends the shared connections (the sessions on the servers keep running); the next
         // launch signs in once per server.
         // With "keep connections after quitting", they end by themselves after ControlPersist

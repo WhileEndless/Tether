@@ -46,10 +46,16 @@ enum HistoryCatchUp {
                 i += 2
                 while i < line.count, !(0x40...0x7e).contains(line[i]) { i += 1 }
                 i += 1
-            } else if next == UInt8(ascii: "]") {               // OSC … BEL or ESC \
+            } else if next == UInt8(ascii: "]") || next == UInt8(ascii: "P") || next == UInt8(ascii: "_")
+                        || next == UInt8(ascii: "X") || next == UInt8(ascii: "^") {
+                // OSC / DCS / APC / SOS / PM … BEL or ST (ESC \)
                 i += 2
                 while i < line.count, line[i] != 0x07, !(line[i] == 0x1b && i + 1 < line.count && line[i + 1] == UInt8(ascii: "\\")) { i += 1 }
                 i += (i < line.count && line[i] == 0x07) ? 1 : 2
+            } else if next >= 0x20 && next <= 0x2f {            // nF escape (e.g. ESC ( B charset)
+                i += 2
+                while i < line.count, line[i] >= 0x20 && line[i] <= 0x2f { i += 1 }
+                i += 1
             } else {
                 i += 2
             }
@@ -194,18 +200,23 @@ enum HistoryCatchUp {
     /// the window is made wider later — not at the width tmux had. nil when the two do not line up
     /// (output came in between, or `start` is inside a wrapped line): the rows are used then.
     static func joinedLines(rows: [String], joined: [[UInt8]], from start: Int) -> [[UInt8]]? {
-        func letters(_ s: String) -> String { s.filter { $0 != " " } }
+        func appendNonSpaces(_ s: String, into out: inout [UInt8]) {
+            for b in s.utf8 where b != 0x20 { out.append(b) }
+        }
         // Every joined line is made of whole rows, all the way: the place `start` is at is kept.
         var r = 0
         var from: Int?
+        var want: [UInt8] = []
+        var got: [UInt8] = []
         for (k, line) in joined.enumerated() {
             if r == start { from = k }
             if r > start, from == nil { return nil }
-            let want = letters(plainText(line))
-            var got = ""
+            want.removeAll(keepingCapacity: true)
+            appendNonSpaces(plainText(line), into: &want)
+            got.removeAll(keepingCapacity: true)
             repeat {
                 guard r < rows.count else { return nil }
-                got += letters(rows[r])
+                appendNonSpaces(rows[r], into: &got)
                 r += 1
             } while got.count < want.count
             guard got == want else { return nil }

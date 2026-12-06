@@ -67,7 +67,7 @@ struct RunningCommandView: View {
     @State private var error: String?
 
     private var frame: CommandFrame? { sampler.frame }
-    private var cores: Int { max(monitor.snapshot?.cpuCount ?? 1, 1) }
+    private var cores: Int { max(monitor.cpuCount, 1) }
     private var isWindows: Bool { monitor.platform?.isWindows ?? false }
 
     var body: some View {
@@ -191,8 +191,8 @@ struct RunningCommandView: View {
     }
 
     private func memoryFraction(_ bytes: Int64?) -> Double {
-        guard let bytes, let total = monitor.snapshot?.memTotal, total > 0 else { return 0 }
-        return min(Double(bytes) / Double(total), 1)
+        guard let bytes, monitor.memTotal > 0 else { return 0 }
+        return min(Double(bytes) / Double(monitor.memTotal), 1)
     }
 
     /// "avg 12% · peak 80%" (with "min" first for memory).
@@ -325,8 +325,8 @@ struct GPUUseCard: View {
                 }
             }
         }
-        .task(id: monitor.snapshot?.gpus.isEmpty == false) {
-            guard monitor.snapshot?.gpus.isEmpty == false else { return }
+        .task(id: "\(monitor.hasGPUs)-\(monitor.paused)") {
+            guard monitor.hasGPUs, !monitor.paused else { return }
             while !Task.isCancelled {
                 await monitor.refreshGPUProcesses()
                 try? await Task.sleep(for: .seconds(5))

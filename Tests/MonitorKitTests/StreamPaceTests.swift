@@ -17,8 +17,9 @@ import SSHTransport
         monitor.release(detail: true)
         #expect(monitor.wantedInterval == RemoteMonitor.stripInterval, "back to the bar's pace")
         monitor.release(detail: false)
-        monitor.retain(interval: 10, detail: false)
-        #expect(monitor.wantedInterval == 10, "never faster than set")
+        let slower = RemoteMonitor.stripInterval + 5
+        monitor.retain(interval: slower, detail: false)
+        #expect(monitor.wantedInterval == slower, "never faster than set")
         monitor.release(detail: false)
     }
 }

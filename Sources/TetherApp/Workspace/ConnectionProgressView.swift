@@ -23,10 +23,6 @@ struct ConnectionProgressCard: View {
             header
             if !hops.isEmpty { route }
             steps
-            if !failed {
-                ProgressView(value: progress.fraction)
-                    .animation(.smooth, value: progress.fraction)
-            }
             if failed, let change = progress.hostKeyChange {
                 hostKeyBox(change)
             } else if let failure = progress.failure {
@@ -57,8 +53,12 @@ struct ConnectionProgressCard: View {
             .frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.headline)
-                TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
-                    Text(subtitle(now: context.date)).font(.caption).foregroundStyle(.secondary)
+                if failed {
+                    Text(subtitle(now: Date())).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
+                        Text(subtitle(now: context.date)).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             Spacer()

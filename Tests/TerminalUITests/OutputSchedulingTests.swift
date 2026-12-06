@@ -39,6 +39,56 @@ import TetherCore
         #expect(sessions.count == 20)
     }
 
+    @Test func inputIsDeliveredBeforeRenderingAndEnterMarksTheRightLine() throws {
+        let fixture = try HistoryBrowsingTests.Fixture(lines: [])
+        let view = fixture.view
+        view.batchesWhileHidden = true
+        view.marksWhileOffline = true
+        view.sendsAreTyping = true
+        view.feed(Array("old output\r\n$ ".utf8)[...])
+        view.send(source: view, data: Array("test".utf8)[...])
+        view.feed(Array("test".utf8)[...])
+        view.send(source: view, data: [13])
+        #expect(fixture.session.heldInput == Array("test\r".utf8))
+        #expect(view.marks.isEmpty)
+        view.feed(Array("\r\nfollowing output\r\n$ ".utf8)[...])
+        view.flushHiddenOutput()
+        let row = try #require(view.marks.last)
+        #expect(CommandJumpTests.text(view, row: row) == "$ test")
+        view.jumpToMark(up: true)
+        #expect(view.getSelection() == "test")
+    }
+
+    @Test func clearAndCaptureUseTheRequestedByteBoundary() throws {
+        let fixture = try HistoryBrowsingTests.Fixture(lines: [])
+        let view = fixture.view
+        view.batchesWhileHidden = true
+        view.feed(Array("before".utf8)[...])
+        var before: String?
+        view.afterPendingOutput { active in
+            if active { before = view.screenTail(maxRows: 1)?.lines.last }
+        }
+        view.clearBuffer()
+        view.feed(Array("after".utf8)[...])
+        #expect(before == nil)
+        view.flushHiddenOutput()
+        #expect(before == "before")
+        #expect(view.screenTail(maxRows: 2)?.lines == ["after"])
+
+        view.feed(Array("\r\nfirst\r\nsecond".utf8)[...])
+        let start = view.getTerminal().buffer.totalLinesTrimmed
+        view.reveal(invariantRow: start + 1, columns: 0..<5)
+        view.reveal(invariantRow: start + 2, columns: 0..<6)
+        view.flushHiddenOutput()
+        #expect(view.getSelection() == "second")
+        view.feed([65])
+        var callbacks = [Bool]()
+        view.afterPendingOutput { callbacks.append($0) }
+        view.releaseCallbacks()
+        view.flushHiddenOutput()
+        #expect(callbacks == [false])
+    }
+
     @Test func deferredResizeDoesNotWaitForTheProducerToGoIdle() async throws {
         _ = NSApplication.shared
         let session = TerminalSession(descriptor: SessionDescriptor(target: .local, persistence: .off)) {

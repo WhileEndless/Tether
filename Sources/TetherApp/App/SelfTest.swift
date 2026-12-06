@@ -110,6 +110,33 @@ enum SelfTest {
             log?.write(Data("\(Date().timeIntervalSince1970) \(s)\n".utf8))
         }
         let model = AppModel.shared
+        if let countText = env["TETHER_SELFTEST_RESTORE_COUNT"], let count = Int(countText), count > 0 {
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                                   object: nil, queue: .main) { _ in
+                log?.write(Data("normal-termination\n".utf8))
+            }
+            // A test with its own data directory and paused, recorded sessions. Leave their
+            // settings alone so the next process reopens exactly what this one saved.
+            model.settings.confirmQuitWhenWorkWouldEnd = false
+            Task { @MainActor in
+                let start = ProcessInfo.processInfo.systemUptime
+                while ProcessInfo.processInfo.systemUptime - start < 45 {
+                    let tabs = model.sessions.sessions
+                    if tabs.count == count, tabs.allSatisfy({ $0.phase.isSuspended && $0.recordingURL != nil }) {
+                        let restored = tabs.filter { s in
+                            let view = TerminalRegistry.shared.view(for: s)
+                            return view.screenTail(maxRows: 2)?.lines.last == "fixture-" + s.id.uuidString.lowercased()
+                        }.count
+                        say("restored-recordings \(restored)/\(count)")
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+                say("quitting")
+                AppDelegate.requestTermination()
+            }
+            return
+        }
         model.settings.sshBinary = ssh
         model.settings.useControlMaster = env["TETHER_SELFTEST_MASTER"] != nil
         model.settings.recordingEnabled = false
@@ -143,7 +170,7 @@ enum SelfTest {
                               : "FAIL the main thread was held up for \(Int(worst * 1000)) ms")
                 say("tabs: " + tabs.map { "\($0.phase.label)" }.joined(separator: ", "))
                 say("QUITTING")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -203,7 +230,7 @@ enum SelfTest {
                                                   : "FAIL after questions: \(panel.panelsMade) panels made, gone=\(gone)")
                 NotificationCenter.default.removeObserver(watcher)
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -245,7 +272,7 @@ enum SelfTest {
                     window.attachedSheet.map { window.endSheet($0) }
                 }
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -262,7 +289,7 @@ enum SelfTest {
                 try? await Task.sleep(for: .seconds(3))
                 say("sessions \(tabs.map { "\($0.descriptor.remoteSessionName) \($0.persistence) \($0.phase.label)" })")
                 say("QUITTING")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -343,7 +370,7 @@ enum SelfTest {
                 try? end.run()
                 SelfTest.wait(for: end)
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -361,7 +388,7 @@ enum SelfTest {
                 say("persistence=\(s.persistence) phase=\(s.phase.label)")
                 for l in lines.suffix(6) { say("  | \(l)") }
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -466,7 +493,7 @@ enum SelfTest {
                 left.forEach { kill($0, SIGKILL) }
                 say(left.isEmpty ? "PASS no test process left running" : "FAIL left running: \(left.sorted())")
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -577,7 +604,7 @@ enum SelfTest {
                 let text = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
                 try? (text + "\n" + text.replacingOccurrences(of: "Host pptest", with: "Host pplong")
                     .replacingOccurrences(of: keyURL.path, with: longURL.path)).write(to: config, atomically: true, encoding: .utf8)
-                model.reloadConfig()
+                await model.reloadConfig().value
                 Credentials.save("pp-long-789", for: CredentialKey.passphrase(keyPath: longURL.path))
                 let long = await signIn("pplong")
                 say(long.online && long.asked.isEmpty ? "PASS a long key path (\(longURL.path.count) characters) finds its kept passphrase"
@@ -586,7 +613,7 @@ enum SelfTest {
                 try? FileManager.default.removeItem(at: dir)
                 try? await Task.sleep(for: .seconds(1))
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -619,7 +646,7 @@ enum SelfTest {
                     say("FAIL \(error.localizedDescription)")
                 }
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -707,7 +734,7 @@ enum SelfTest {
                 // The key is not kept in the keychain in plain form with a Tether password.
                 say(RecordingKeyStore.storedKey() == nil ? "PASS key only behind the password" : "FAIL plain key stored")
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -764,7 +791,7 @@ enum SelfTest {
                 model.sessions.close(s.id, killRemote: true)
                 try? await Task.sleep(for: .seconds(1))
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -835,7 +862,7 @@ enum SelfTest {
                 try? await Task.sleep(for: .seconds(1))
                 say(!win3.isVisible && store.workspace(containing: c.id) == w2 ? "PASS moved tabs on close" : "FAIL move on close")
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -892,7 +919,7 @@ enum SelfTest {
                     && afterC == ["alpha", "bravo", "charlie"] && back == ["charlie", "alpha", "bravo"] && dropped == back
                     ? "PASS live reorder" : "FAIL live reorder")
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -923,7 +950,7 @@ enum SelfTest {
                 for _ in 0..<150 where !s.phase.isOnline { try? await Task.sleep(for: .milliseconds(100)) }
                 say(s.phase.isOnline ? "PASS online after trusting" : "FAIL \(s.phase.label)")
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -968,7 +995,7 @@ enum SelfTest {
                 try? await Task.sleep(for: .seconds(2))
                 SelfTest.snapshot(state.window, "tabs-overflow")
                 say("DONE")
-                if env["TETHER_SELFTEST_KEEP"] == nil { NSApp.terminate(nil) }
+                if env["TETHER_SELFTEST_KEEP"] == nil { AppDelegate.requestTermination() }
             }
             return
         }
@@ -1107,7 +1134,7 @@ enum SelfTest {
                         try? await Task.sleep(for: .seconds(2.5))   // the layout is written about 1.5 s after changes
                         kill(getpid(), SIGKILL)                     // like a crash: no quit handling at all
                     }
-                    NSApp.terminate(nil)
+                    AppDelegate.requestTermination()
                 } else {
                     try? await Task.sleep(for: .seconds(6))
                     say("restored \(describe())")

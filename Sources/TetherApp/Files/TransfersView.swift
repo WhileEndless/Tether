@@ -214,8 +214,11 @@ struct TransferRow: View {
                     }
                     .help("Send it again from the start (nothing is overwritten)")
                 }
-                if item.state == .completed, !localURLs.isEmpty, item.direction == .download {
-                    Button { NSWorkspace.shared.activateFileViewerSelecting(localURLs) } label: {
+                if item.state == .completed, item.direction == .download, !item.entries.isEmpty {
+                    Button {
+                        let urls = localURLs
+                        if !urls.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+                    } label: {
                         Image(systemName: "magnifyingglass")
                     }
                     .help("Show in Finder")

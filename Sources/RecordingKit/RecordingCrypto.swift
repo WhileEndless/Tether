@@ -224,7 +224,12 @@ public enum RecordingCrypto {
     private static func header(of url: URL) -> Header? {
         guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
-        guard let head = try? h.read(upToCount: lockedHeaderSize), head.count >= headerSize else { return nil }
+        return header(of: h)
+    }
+
+    private static func header(of h: FileHandle) -> Header? {
+        guard (try? h.seek(toOffset: 0)) != nil,
+              let head = try? h.read(upToCount: lockedHeaderSize), head.count >= headerSize else { return nil }
         let d = Data(head)
         if d.prefix(8) == magic {
             return Header(keyID: d.subdata(in: 8..<16), fileID: d.subdata(in: 16..<32), tag: d.subdata(in: 32..<48), body: d.prefix(32))
@@ -297,8 +302,11 @@ public enum RecordingCrypto {
     static func frame(_ plain: Data, sealer: Sealer, index: Int) -> Data? {
         guard let box = try? AES.GCM.seal(plain, using: sealer.key, authenticating: aad(sealer.fileID, index)).combined else { return nil }
         var len = UInt32(box.count).bigEndian
-        let lenData = Data(bytes: &len, count: 4)
-        return lenData + box + lenData
+        var out = Data(capacity: box.count + 8)
+        withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
+        out.append(box)
+        withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
+        return out
     }
 
     static func open(_ box: Data, sealer: Sealer, index: Int) throws -> Data {
@@ -309,13 +317,27 @@ public enum RecordingCrypto {
     /// What opens `url` (with `loaded`, if it is the file's key); nil for a plain recording.
     static func sealer(for url: URL, loaded: SymmetricKey? = RecordingCrypto.key) throws -> Sealer? {
         guard let h = header(of: url) else { return nil }
+        return try sealer(forHeader: h, loaded: loaded)
+    }
+
+    /// Reads and validates the header on an already-open handle (rewinding to 0 when plain).
+    static func sealer(for handle: FileHandle, loaded: SymmetricKey? = RecordingCrypto.key) throws -> Sealer? {
+        guard let h = header(of: handle) else {
+            try? handle.seek(toOffset: 0)
+            return nil
+        }
+        return try sealer(forHeader: h, loaded: loaded)
+    }
+
+    private static func sealer(forHeader h: Header, loaded: SymmetricKey?) throws -> Sealer {
         guard let key = loaded else { throw Failure.locked }
         guard h.keyID == keyID(key) else { throw Failure.wrongKey }
         if h.encapsulatedKey != nil {
             guard let opened = lockedKeys(h, key: key), opened.tagOK else { throw Failure.corrupt }
             return Sealer(key: opened.frames, fileID: h.fileID)
         }
-        guard isEncrypted(url, with: key) else { throw Failure.corrupt }
+        let signed = HMAC<SHA256>.authenticationCode(for: h.body, using: subkey(key, "header"))
+        guard constantTimeEqual(Data(signed.prefix(16)), h.tag) else { throw Failure.corrupt }
         return Sealer(key: key, fileID: h.fileID)
     }
 
@@ -363,10 +385,14 @@ public enum RecordingCrypto {
         guard fm.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]),
               let input = try? FileHandle(forReadingFrom: url), let output = try? FileHandle(forWritingTo: tmp) else { return false }
         let date = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        let mark = RecordingStore.redactionMark(of: url)
         do {
             try body(input, output)
             try input.close()
+            try output.synchronize()
             try output.close()
+            if let date { try? fm.setAttributes([.modificationDate: date], ofItemAtPath: tmp.path) }
+            if let mark { RecordingStore.setRedactionMark(mark, on: tmp) }
             _ = try fm.replaceItemAt(url, withItemAt: tmp)
             if let date { try? fm.setAttributes([.modificationDate: date], ofItemAtPath: url.path) }
             return true
@@ -392,21 +418,38 @@ struct FrameIndex {
         start = UInt64(max(RecordingCrypto.headerLength(of: handle), RecordingCrypto.headerSize))
         let size = try handle.seekToEnd()
         var pos = start
-        // Read in blocks: a quiet session writes a small frame every 15 s, and a long recording
-        // has tens of thousands of them (one read each would make every reader slow).
+        // Read in blocks for small frames (a quiet session writes a tiny frame every 15 s), but
+        // seek directly past large frames (>= 64 KB) instead of reading megabytes of ciphertext
+        // just to inspect 4-byte length headers.
         var block = Data()
         var blockStart: UInt64 = 0
-        while pos + 8 <= size {
-            if pos < blockStart || pos + 4 > blockStart + UInt64(block.count) {
-                try handle.seek(toOffset: pos)
-                guard let read = try handle.read(upToCount: 1 << 20), read.count >= 4 else { break }
-                block = read
-                blockStart = pos
+        let blockSize = 64 << 10
+        func readUInt32(at offset: UInt64) throws -> UInt32? {
+            if offset >= blockStart && offset + 4 <= blockStart + UInt64(block.count) {
+                let at = block.startIndex + Int(offset - blockStart)
+                return block[at..<(at + 4)].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian
             }
-            let at = block.startIndex + Int(pos - blockStart)
-            let lenData = block[at..<(at + 4)]
-            let len = Int(lenData.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian)
+            try handle.seek(toOffset: offset)
+            guard let read = try handle.read(upToCount: blockSize), read.count >= 4 else { return nil }
+            block = read
+            blockStart = offset
+            return block.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian
+        }
+        while pos + 8 <= size {
+            guard let rawLen = try readUInt32(at: pos) else { break }
+            let len = Int(rawLen)
             guard len >= RecordingCrypto.overhead, pos + 8 + UInt64(len) <= size else { break }
+            // Verify trailing length matches header length to catch trailing corruption.
+            let trailerOffset = pos + 4 + UInt64(len)
+            if trailerOffset >= blockStart && trailerOffset + 4 <= blockStart + UInt64(block.count) {
+                let at = block.startIndex + Int(trailerOffset - blockStart)
+                let trailer = block[at..<(at + 4)].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian
+                guard trailer == rawLen else { break }
+            } else {
+                try handle.seek(toOffset: trailerOffset)
+                guard let td = try handle.read(upToCount: 4), td.count == 4,
+                      td.withUnsafeBytes({ $0.loadUnaligned(as: UInt32.self) }).bigEndian == rawLen else { break }
+            }
             boxes.append((pos + 4, len))
             pos += 8 + UInt64(len)
         }
@@ -420,30 +463,76 @@ struct FrameIndex {
 }
 
 /// Reads a recording's stored bytes in order — decrypted if it is encrypted, still compressed if
-/// it is compressed.
+/// it is compressed. Encrypted files are streamed sequentially in one pass without pre-scanning
+/// a `FrameIndex` (halving disk I/O on sequential reads, search, compression, and decryption).
 final class RawCursor {
     private let handle: FileHandle
     private let sealer: RecordingCrypto.Sealer?
-    private var frames: [(offset: UInt64, length: Int)] = []
     private var next = 0
+    private var raw = Data()
+    private var rawOffset = 0
+    private var eof = false
     private var buffer = Data()
 
-    init(url: URL, key loaded: SymmetricKey? = RecordingCrypto.key) throws {
+    convenience init(url: URL, key loaded: SymmetricKey? = RecordingCrypto.key) throws {
         guard let h = try? FileHandle(forReadingFrom: url) else { throw CocoaError(.fileReadNoSuchFile) }
+        try self.init(handle: h, key: loaded)
+    }
+
+    /// Takes ownership of an already-opened handle (pinned under `RecordingParts.rotation` so
+    /// header validation and streaming I/O run completely outside the global rotation lock).
+    init(handle h: FileHandle, key loaded: SymmetricKey? = RecordingCrypto.key) throws {
         handle = h
-        sealer = try RecordingCrypto.sealer(for: url, loaded: loaded)
-        if sealer != nil { frames = try FrameIndex(handle: h).boxes }
+        sealer = try RecordingCrypto.sealer(for: h, loaded: loaded)
+        if sealer != nil {
+            let start = UInt64(max(RecordingCrypto.headerLength(of: h), RecordingCrypto.headerSize))
+            try h.seek(toOffset: start)
+        }
     }
 
     deinit { try? handle.close() }
 
+    private func ensureRaw(_ needed: Int) throws -> Bool {
+        while raw.count - rawOffset < needed && !eof {
+            if rawOffset > 0 {
+                if rawOffset >= raw.count {
+                    raw.removeAll(keepingCapacity: raw.count <= (2 << 20))
+                } else if rawOffset >= (256 << 10) || raw.count - rawOffset < needed {
+                    raw.removeSubrange(0..<rawOffset)
+                }
+                rawOffset = 0
+            }
+            let want = max(needed - (raw.count - rawOffset), 256 << 10)
+            guard let chunk = try handle.read(upToCount: want), !chunk.isEmpty else {
+                eof = true
+                break
+            }
+            raw.append(chunk)
+        }
+        return raw.count - rawOffset >= needed
+    }
+
     /// Up to `n` bytes; empty at the end.
     func read(upTo n: Int) throws -> Data? {
         guard let sealer else { return try handle.read(upToCount: n) }
-        while buffer.count < n, next < frames.count {
-            buffer += try FrameIndex.decrypt(frames[next], index: next, handle: handle, sealer: sealer)
+        while buffer.count < n {
+            guard try ensureRaw(4) else { break }
+            let lenStart = raw.startIndex + rawOffset
+            let rawLen = raw[lenStart..<(lenStart + 4)].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian
+            let len = Int(rawLen)
+            guard len >= RecordingCrypto.overhead else { break }
+            let total = 8 + len
+            guard try ensureRaw(total) else { break }
+            let boxStart = raw.startIndex + rawOffset + 4
+            let boxEnd = boxStart + len
+            let trailer = raw[boxEnd..<(boxEnd + 4)].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian
+            guard trailer == rawLen else { break }
+            let box = raw.subdata(in: boxStart..<boxEnd)
+            rawOffset += total
+            buffer.append(try RecordingCrypto.open(box, sealer: sealer, index: next))
             next += 1
         }
+        if buffer.isEmpty { return Data() }
         let out = buffer.prefix(n)
         buffer.removeFirst(out.count)
         return Data(out)
@@ -459,16 +548,67 @@ public enum RecordingReader {
         try forEachChunk(of: url, key: key, partDone: { _ in }, body)
     }
 
+    /// Streams decrypted, decompressed chunks starting at byte offset `start` (skipping earlier
+    /// parts whose cumulative byte length is `<= start` without decompressing or decrypting them).
+    public static func forEachChunk(of url: URL, from start: Int, key: SymmetricKey? = RecordingCrypto.key,
+                                    _ body: (Data) throws -> Bool) throws {
+        guard start > 0 else {
+            try forEachChunk(of: url, key: key, body)
+            return
+        }
+        let (parts, mainHandle) = try RecordingParts.rotation.withLock { () -> ([RecordingParts.Part], FileHandle) in
+            guard let h = try? FileHandle(forReadingFrom: url) else { throw CocoaError(.fileReadNoSuchFile) }
+            return (RecordingParts.parts(of: url), h)
+        }
+        let main = try RawCursor(handle: mainHandle, key: key)
+        var offset = 0
+        var stopped = false
+        for part in parts where !stopped {
+            let partEnd = offset + part.length
+            if partEnd <= start {
+                offset = partEnd
+                continue
+            }
+            do {
+                try forEachChunk(ofFile: RecordingParts.current(part.url), key: key) { chunk in
+                    let chunkStart = offset
+                    offset += chunk.count
+                    guard offset > start else { return true }
+                    let lo = max(start - chunkStart, 0)
+                    let slice = lo > 0 ? Data(chunk[(chunk.startIndex + lo)...]) : chunk
+                    if !slice.isEmpty, try !body(slice) { stopped = true; return false }
+                    return true
+                }
+            } catch CocoaError.fileReadNoSuchFile {
+                offset = partEnd
+                continue
+            }
+        }
+        if !stopped {
+            try forEachChunk(ofFile: url, cursor: main) { chunk in
+                let chunkStart = offset
+                offset += chunk.count
+                guard offset > start else { return true }
+                let lo = max(start - chunkStart, 0)
+                let slice = lo > 0 ? Data(chunk[(chunk.startIndex + lo)...]) : chunk
+                if !slice.isEmpty, try !body(slice) { return false }
+                return true
+            }
+        }
+    }
+
     /// The same, saying when each part has been read through (its number; parts removed meanwhile
     /// are skipped).
     static func forEachChunk(of url: URL, key: SymmetricKey?, partDone: (Int) -> Void,
                              _ body: (Data) throws -> Bool) throws {
-        // The parts and the file being written are taken at one moment: no new part can start in
-        // between (`RecordingParts.rotation`). The open file keeps its contents even when it is
-        // moved aside as a part later, so nothing is skipped or read twice.
-        let (parts, main) = try RecordingParts.rotation.withLock {
-            (RecordingParts.parts(of: url), try RawCursor(url: url, key: key))
+        // The parts and the file descriptor being written are taken at one moment: no new part can
+        // start in between (`RecordingParts.rotation`). The open handle pins the inode even if it is
+        // rotated a moment later; header checks and `FrameIndex` I/O run outside the global lock.
+        let (parts, mainHandle) = try RecordingParts.rotation.withLock { () -> ([RecordingParts.Part], FileHandle) in
+            guard let h = try? FileHandle(forReadingFrom: url) else { throw CocoaError(.fileReadNoSuchFile) }
+            return (RecordingParts.parts(of: url), h)
         }
+        let main = try RawCursor(handle: mainHandle, key: key)
         var stopped = false
         for part in parts where !stopped {
             do {
@@ -519,10 +659,13 @@ public enum RecordingReader {
     /// rare case a part started meanwhile.
     private static func consistently<T>(_ url: URL, _ read: ([RecordingParts.Part]) -> T) -> T {
         for _ in 0..<3 {
-            let parts = RecordingParts.rotation.withLock { RecordingParts.parts(of: url) }
+            let (parts, gen) = RecordingParts.rotation.withLock {
+                (RecordingParts.parts(of: url), RecordingParts.rotationGeneration)
+            }
             let result = read(parts)
-            // The whole list: a part added at the end (rotation) and the oldest removed (the storage
-            // limit shortening a long recording) both shift every position after it.
+            // Fast path: if no part rotated or was pruned anywhere since we began, the parts list
+            // cannot have changed — avoid a second directory scan under the global lock.
+            if RecordingParts.rotation.withLock({ RecordingParts.rotationGeneration == gen }) { return result }
             let after = RecordingParts.rotation.withLock { RecordingParts.parts(of: url).map(\.number) }
             if after == parts.map(\.number) { return result }
         }
@@ -551,39 +694,100 @@ public enum RecordingReader {
         return Data(cut)
     }
 
-    /// The output of one part, kept for a while: scrolling back loads a few thousand lines at a
-    /// time, and the same part would otherwise be decompressed again for each of them.
+    /// The output of a compressed part/file, kept in a bounded LRU cache so scrolling back or
+    /// exponential line-guess loops never decompress the same LZFSE part from byte 0 repeatedly.
     private static func wholePart(_ part: RecordingParts.Part, key: SymmetricKey?) -> Data? {
-        let url = RecordingParts.current(part.url)
-        partCache.lock.lock()
-        if let hit = partCache.entry, hit.path == url.path { partCache.lock.unlock(); return hit.data }
-        partCache.lock.unlock()
-        var data = Data(capacity: part.length)
-        do { try forEachChunk(ofFile: url, key: key) { data.append($0); return true } } catch { return nil }
-        partCache.lock.lock()
-        partCache.entry = (url.path, data)
-        partCache.lock.unlock()
-        // Released after a minute so a large part never stays in memory for nothing.
-        let path = url.path
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60) {
-            partCache.lock.lock()
-            if partCache.entry?.path == path { partCache.entry = nil }
-            partCache.lock.unlock()
-        }
+        wholeCompressedFile(RecordingParts.current(part.url), expectedLength: part.length, key: key)
+    }
+
+    private static let maxCachedPartBytes = 32 << 20
+
+    private static func wholeCompressedFile(_ url: URL, expectedLength: Int? = nil, key: SymmetricKey?) -> Data? {
+        if let expectedLength, expectedLength > maxCachedPartBytes { return nil }
+        let keyTag = key.map(RecordingCrypto.keyID)
+        let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        if let hit = partCache.get(path: url.path, modified: mod, keyID: keyTag) { return hit }
+        var data = Data(capacity: min(expectedLength ?? (1 << 20), maxCachedPartBytes))
+        var exceeded = false
+        do {
+            try forEachChunk(ofFile: url, key: key) { chunk in
+                if data.count + chunk.count > maxCachedPartBytes {
+                    exceeded = true
+                    return false
+                }
+                data.append(chunk)
+                return true
+            }
+        } catch { return nil }
+        guard !exceeded else { return nil }
+        partCache.put(path: url.path, modified: mod, keyID: keyTag, data: data)
         return data
     }
 
     private final class PartCache: @unchecked Sendable {
-        let lock = NSLock()
-        var entry: (path: String, data: Data)?
+        private struct Entry {
+            var path: String
+            var modified: Date?
+            var keyID: Data?
+            var data: Data
+            var generation: UInt64
+        }
+        private let lock = NSLock()
+        private var entries: [Entry] = []
+        private var generation: UInt64 = 0
+        private let maxEntries = 4
+        private let maxBytes = 64 << 20
+
+        func get(path: String, modified: Date?, keyID: Data?) -> Data? {
+            let hit: (data: Data, gen: UInt64)? = lock.withLock {
+                guard let i = entries.firstIndex(where: { $0.path == path && $0.modified == modified && $0.keyID == keyID }) else { return nil }
+                generation &+= 1
+                var entry = entries.remove(at: i)
+                entry.generation = generation
+                entries.append(entry)
+                return (entry.data, generation)
+            }
+            guard let hit else { return nil }
+            scheduleEviction(path: path, gen: hit.gen)
+            return hit.data
+        }
+
+        func put(path: String, modified: Date?, keyID: Data?, data: Data) {
+            guard data.count <= maxCachedPartBytes else { return }
+            let gen: UInt64 = lock.withLock {
+                generation &+= 1
+                entries.removeAll { $0.path == path }
+                entries.append(Entry(path: path, modified: modified, keyID: keyID, data: data, generation: generation))
+                var total = entries.reduce(0) { $0 + $1.data.count }
+                while entries.count > maxEntries || (entries.count > 1 && total > maxBytes) {
+                    total -= entries.removeFirst().data.count
+                }
+                return generation
+            }
+            scheduleEviction(path: path, gen: gen)
+        }
+
+        private func scheduleEviction(path: String, gen: UInt64) {
+            // Released after a minute of non-use so large parts never stay in memory indefinitely.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.entries.removeAll { $0.path == path && $0.generation == gen }
+                self.lock.unlock()
+            }
+        }
+
+        func clear() {
+            lock.lock()
+            entries.removeAll()
+            lock.unlock()
+        }
     }
     private static let partCache = PartCache()
 
     /// Tether was locked: decrypted output kept for scrolling back is let go at once.
     public static func forgetDecrypted() {
-        partCache.lock.lock()
-        partCache.entry = nil
-        partCache.lock.unlock()
+        partCache.clear()
     }
 
     static func tail(ofFile url: URL, lines: Int, key loaded: SymmetricKey?) -> [UInt8]? {
@@ -647,16 +851,20 @@ public enum RecordingReader {
 
     /// Drops everything before the last `lines` lines.
     private static func cutToLastLines(_ data: Data, _ lines: Int) -> Data {
-        var count = 0
-        var i = data.endIndex
-        while i > data.startIndex {
-            i -= 1
-            if data[i] == 0x0a {
-                count += 1
-                if count > lines { return data.subdata(in: (i + 1)..<data.endIndex) }
+        guard let offset = lastLinesOffset(in: data, lines: lines) else { return data }
+        return Data(data.suffix(data.count - offset))
+    }
+
+    /// Offset after the preceding LF, or nil if the requested tail includes the whole block.
+    private static func lastLinesOffset(in data: Data, lines: Int) -> Int? {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var seen = 0
+            for i in bytes.indices.reversed() where bytes[i] == 0x0a {
+                if seen >= lines { return i + 1 }
+                seen += 1
             }
+            return nil
         }
-        return data
     }
 
     /// Up to `maxBytes` of a recording centred on `fraction` (0…1), starting at a line boundary, and
@@ -707,14 +915,17 @@ public enum RecordingReader {
         while true {
             let lo = max(0, end - guess)
             let data = read(lo, end)
-            let newlines = data.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) }
-            if newlines > count || lo == 0 || guess >= maxBytes {
-                var kept = cutToLastLines(data, count)
-                // Read from the middle of a line: start at the next one.
-                if kept.count == data.count, lo > 0, let nl = kept.firstIndex(of: 0x0a) {
-                    kept = kept.subdata(in: (nl + 1)..<kept.endIndex)
-                }
+            if let offset = lastLinesOffset(in: data, lines: count) {
+                let kept = Data(data.suffix(data.count - offset))
                 return (end - kept.count, kept)
+            }
+            if lo == 0 || guess >= maxBytes {
+                // The capped read can begin inside a line.
+                if lo > 0, let nl = data.firstIndex(of: 0x0a) {
+                    let kept = Data(data[(nl + 1)...])
+                    return (end - kept.count, kept)
+                }
+                return (end - data.count, data)
             }
             guess = min(guess * 4, maxBytes)
         }
@@ -735,16 +946,20 @@ public enum RecordingReader {
         while true {
             let hi = min(total, start + guess)
             let data = read(start, hi)
-            var seen = 0
-            for i in data.indices where data[i] == 0x0a {
-                seen += 1
-                if seen == count { return (start + (i - data.startIndex) + 1, data.subdata(in: data.startIndex..<(i + 1))) }
+            let length = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int? in
+                var seen = 0
+                var lastBreak: Int?
+                for i in bytes.indices where bytes[i] == 0x0a {
+                    seen += 1
+                    lastBreak = i + 1
+                    if seen == count { return i + 1 }
+                }
+                if hi >= total { return bytes.count }
+                if guess >= maxBytes { return lastBreak ?? bytes.count }
+                return nil
             }
-            if hi >= total { return (start + data.count, data) }
-            if guess >= maxBytes {
-                // Too little line structure: up to the last line break read (or all of it).
-                if let nl = data.lastIndex(of: 0x0a) { return (start + (nl - data.startIndex) + 1, data.subdata(in: data.startIndex..<(nl + 1))) }
-                return (start + data.count, data)
+            if let length {
+                return (start + length, length == data.count ? data : Data(data.prefix(length)))
             }
             guess = min(guess * 4, maxBytes)
         }
@@ -752,23 +967,40 @@ public enum RecordingReader {
 
     /// Bytes `from..<to` of a recording made of `parts` and the file at `url`.
     private static func range(_ url: URL, parts: [RecordingParts.Part], from: Int, to: Int, key loaded: SymmetricKey?) -> Data {
-        let lengths = parts.map(\.length) + [length(ofFile: url, key: loaded)]
-        let files = parts.map { RecordingParts.current($0.url) } + [url]
         var data = Data()
         var fileStart = 0
-        for (file, len) in zip(files, lengths) {
+        for part in parts {
+            let len = part.length
             defer { fileStart += len }
             guard fileStart + len > from, fileStart < to else { continue }
-            data += range(ofFile: file, from: max(from - fileStart, 0), to: min(to - fileStart, len), key: loaded)
+            let lo = max(from - fileStart, 0), hi = min(to - fileStart, len)
+            let partURL = RecordingParts.current(part.url)
+            if RecordingCompression.isCompressed(partURL), let cached = wholePart(part, key: loaded) {
+                let a = min(lo, cached.count), b = min(hi, cached.count)
+                if a < b { data += cached.subdata(in: (cached.startIndex + a)..<(cached.startIndex + b)) }
+            } else {
+                data += range(ofFile: partURL, from: lo, to: hi, key: loaded)
+            }
+        }
+        // Only open/measure the active main file when the requested range actually reaches into it.
+        if to > fileStart {
+            let mainLen = length(ofFile: url, key: loaded)
+            if fileStart + mainLen > from {
+                data += range(ofFile: url, from: max(from - fileStart, 0), to: min(to - fileStart, mainLen), key: loaded)
+            }
         }
         return data
     }
 
     /// Bytes `from..<to` of one file's output: plain files are read where they are, encrypted ones
-    /// decrypt only the frames that hold them, compressed ones are read up to there.
+    /// decrypt only the frames that hold them, compressed ones use the LRU part cache when small.
     private static func range(ofFile url: URL, from lo: Int, to hi: Int, key loaded: SymmetricKey?) -> Data {
         guard hi > lo else { return Data() }
         if RecordingCompression.isCompressed(url) {
+            if let cached = wholeCompressedFile(url, key: loaded) {
+                let a = min(lo, cached.count), b = min(hi, cached.count)
+                return a < b ? cached.subdata(in: (cached.startIndex + a)..<(cached.startIndex + b)) : Data()
+            }
             var data = Data()
             var pos = 0
             try? forEachChunk(ofFile: url, key: loaded) { chunk in
@@ -781,7 +1013,7 @@ public enum RecordingReader {
         }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
         defer { try? handle.close() }
-        if let sealer = try? RecordingCrypto.sealer(for: url, loaded: loaded) {
+        if let sealer = try? RecordingCrypto.sealer(for: handle, loaded: loaded) {
             guard let frames = try? FrameIndex(handle: handle).boxes else { return Data() }
             var data = Data()
             var pos = 0
@@ -803,13 +1035,14 @@ public enum RecordingReader {
     /// Bytes of output in one file (reads through it only when it is compressed).
     static func length(ofFile url: URL, key: SymmetricKey?) -> Int {
         if RecordingCompression.isCompressed(url) {
+            if let cached = wholeCompressedFile(url, key: key) { return cached.count }
             var n = 0
             try? forEachChunk(ofFile: url, key: key) { n += $0.count; return true }
             return n
         }
         guard let h = try? FileHandle(forReadingFrom: url) else { return 0 }
         defer { try? h.close() }
-        if (try? RecordingCrypto.sealer(for: url, loaded: key)) != nil {
+        if (try? RecordingCrypto.sealer(for: h, loaded: key)) != nil {
             return (try? FrameIndex(handle: h))?.plainLengths.reduce(0, +) ?? 0
         }
         return Int((try? h.seekToEnd()) ?? 0)
@@ -867,6 +1100,14 @@ public enum RecordingReader {
     /// part's name, or one counting pass) says where the window lies.
     private static func slidingSlice(of url: URL, around fraction: Double, maxBytes: Int, key: SymmetricKey?,
                                      length: Int? = nil) -> (Data, Double) {
+        if let cached = wholeCompressedFile(url, expectedLength: length, key: key) {
+            let total = cached.count
+            let center = Double(total) * min(max(fraction, 0), 1)
+            let start = max(0, min(Int(center) - maxBytes / 2, total - maxBytes))
+            let end = min(total, start + maxBytes)
+            let data = start < end ? cached.subdata(in: (cached.startIndex + start)..<(cached.startIndex + end)) : Data()
+            return lineAligned(data, start: start, center: center)
+        }
         let total = length ?? self.length(ofFile: url, key: key)
         let center = Double(total) * min(max(fraction, 0), 1)
         let start = max(0, min(Int(center) - maxBytes / 2, total - maxBytes))

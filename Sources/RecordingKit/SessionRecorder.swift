@@ -17,6 +17,8 @@ public final class SessionRecorder: @unchecked Sendable {
     private var fileWritten = 0
     /// Number of the next part (`RecordingParts`).
     private var nextPart = 1
+    /// Bytes of output already in the recording when opened (before any background indexing finishes).
+    public let initialLength: Int
     /// Set when this recording is encrypted: every batch is written as one sealed frame.
     private var sealer: RecordingCrypto.Sealer?
     /// Part size for this recording (nil: the configured one, `RecordingStore.partBytes`).
@@ -43,18 +45,25 @@ public final class SessionRecorder: @unchecked Sendable {
         self.directory = directory
         let folder = directory.appendingPathComponent(RecordingStore.sanitize(targetKey), isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let name = "\(formatter.string(from: Date()))_\(sessionID.uuidString.prefix(8)).\(RecordingStore.fileExtension)"
+        let name = "\(Self.timestampString())_\(sessionID.uuidString.prefix(8)).\(RecordingStore.fileExtension)"
         url = folder.appendingPathComponent(name)
         guard let file = Self.newFile(keys: keys, locked: locked),
               FileManager.default.createFile(atPath: url.path, contents: file.header, attributes: [.posixPermissions: 0o600]),
               let h = try? FileHandle(forWritingTo: url) else { return nil }
         h.seekToEndOfFile()
+        initialLength = 0
         sealer = file.sealer
         handle = h
         RecordingStore.markActive(url)
+    }
+
+    private static func timestampString() -> String {
+        var t = time(nil)
+        var tm = Darwin.tm()
+        localtime_r(&t, &tm)
+        return String(format: "%04d-%02d-%02d_%02d-%02d-%02d",
+                      Int(tm.tm_year) + 1900, Int(tm.tm_mon) + 1, Int(tm.tm_mday),
+                      Int(tm.tm_hour), Int(tm.tm_min), Int(tm.tm_sec))
     }
 
     /// Re-opens an existing recording for appending (used when a restored session reattaches).
@@ -73,6 +82,7 @@ public final class SessionRecorder: @unchecked Sendable {
         let parts = RecordingParts.parts(of: url)
         fileWritten = written
         written += parts.reduce(0) { $0 + $1.length }
+        initialLength = written
         nextPart = (parts.last?.number ?? 0) + 1
         handle = h
         RecordingStore.markActive(url)
@@ -393,7 +403,8 @@ public final class SessionRecorder: @unchecked Sendable {
         indexLock.withLock { _index.addPart(length: fileWritten) }
         fileWritten = 0
         nextPart += 1
-        RecordingStore.requestQuotaEnforcement(in: directory)                             // compresses the new part
+        RecordingParts.rotationGeneration &+= 1
+        RecordingStore.requestQuotaEnforcement(in: directory, minimumGap: AppPaths.isRunningTests ? 0 : 15)
     }
 
     /// Throws the recording away (a terminal closed without anything done in it).
@@ -407,6 +418,19 @@ public final class SessionRecorder: @unchecked Sendable {
         }
         RecordingStore.markInactive(url)
         RecordingStore.delete(path: url.path)        // with its parts, on the maintenance queue
+    }
+
+    public func closeInBackground(discard: Bool = false, then done: @escaping @Sendable () -> Void) {
+        stopIndexing.withLock { $0 = true }
+        queue.async { [self] in
+            if discard { pending.removeAll() } else { flushLocked() }
+            closed = true
+            try? handle?.close()
+            handle = nil
+            RecordingStore.markInactive(url)
+            if discard { RecordingStore.delete(path: url.path) }
+            done()
+        }
     }
 
     public func close() {

@@ -74,7 +74,9 @@ final class Updater {
 
     /// Where updates are downloaded and the built app waits to be installed: a folder of Tether's own
     /// in the user's temporary folder (compiled in `buildFolder`).
-    var workFolder: URL { FileManager.default.temporaryDirectory.appendingPathComponent("tether-update-work") }
+    private(set) var workFolder = FileManager.default.temporaryDirectory.appendingPathComponent("tether-update-work")
+    @ObservationIgnored private var attempt = UUID()
+    @ObservationIgnored private var stoppingBuild: Process?
     var logFile: URL { workFolder.appendingPathComponent("update.log") }
     /// Where updates are compiled, kept from one update to the next (in Caches: macOS may clear it,
     /// and the next update then builds from scratch).
@@ -168,8 +170,23 @@ final class Updater {
             state = .available(release, reason: "Tether cannot replace itself where it is installed (the folder is not writable). Install it from the release page.")
             return
         }
+        let previous = workFolder
+        let id = UUID()
+        attempt = id
+        workFolder = FileManager.default.temporaryDirectory.appendingPathComponent("tether-update-" + id.uuidString)
+        state = .downloading(release, received: 0, total: nil)
+        Task {
+            while stoppingBuild?.isRunning == true {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: previous) }.value
+            guard attempt == id else { return }
+            beginDownload(release, id: id)
+        }
+    }
+
+    private func beginDownload(_ release: Release, id: UUID) {
         let fm = FileManager.default
-        try? fm.removeItem(at: workFolder)
         try? fm.createDirectory(at: workFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         fm.createFile(atPath: logFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
         state = .downloading(release, received: 0, total: nil)
@@ -177,12 +194,12 @@ final class Updater {
         let tarball = workFolder.appendingPathComponent("source.tar.gz")
         download = ReleaseDownload(url: url, to: tarball, progress: { [weak self] received, total in
             Task { @MainActor in
-                guard let self, case .downloading(let r, _, _) = self.state else { return }
+                guard let self, self.attempt == id, case .downloading(let r, _, _) = self.state else { return }
                 self.state = .downloading(r, received: received, total: total)
             }
         }, done: { [weak self] error in
             Task { @MainActor in
-                guard let self, case .downloading = self.state else { return }
+                guard let self, self.attempt == id, case .downloading = self.state else { return }
                 self.download = nil
                 if let error { self.state = .failed(release, "The download did not finish: \(error)"); return }
                 self.startBuild(release, tarball: tarball)
@@ -210,35 +227,42 @@ final class Updater {
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = log
         p.standardError = log
+        let id = attempt
         p.terminationHandler = { process in
             let status = process.terminationStatus
-            Task { @MainActor in self.buildEnded(release, status: status) }
+            Task { @MainActor in
+                guard self.attempt == id else { return }
+                await self.buildEnded(release, status: status)
+            }
         }
         do {
             try p.run()
             build = p
-            followBuild(release)
+            followBuild(id)
         } catch {
             state = .failed(release, "The build could not be started.")
         }
     }
 
     /// The build's progress, read from its log every second.
-    private func followBuild(_ release: Release) {
-        Task { [weak self] in
+    private func followBuild(_ id: UUID) {
+        let file = logFile
+        Task.detached(priority: .utility) { [weak self] in
             var reader = UpdateBuildProgress()
             var offset: UInt64 = 0
-            while let self, self.build != nil {
-                if let h = try? FileHandle(forReadingFrom: self.logFile) {
+            while let self, await self.isBuilding(id) {
+                if let h = try? FileHandle(forReadingFrom: file) {
                     try? h.seek(toOffset: offset)
-                    if let data = try? h.readToEnd(), !data.isEmpty {
+                    if let data = try? h.read(upToCount: 65536), !data.isEmpty {
                         offset += UInt64(data.count)
                         reader.read(String(decoding: data, as: UTF8.self))
                     }
                     try? h.close()
                 }
-                if case .building(let r, _, _) = self.state {
-                    let next = State.building(r, progress: reader.progress, step: reader.step)
+                let update = reader
+                await MainActor.run {
+                    guard self.isBuilding(id), case .building(let r, _, _) = self.state else { return }
+                    let next = State.building(r, progress: update.progress, step: update.step)
                     if self.state != next { self.state = next }
                 }
                 try? await Task.sleep(for: .seconds(1))
@@ -246,7 +270,9 @@ final class Updater {
         }
     }
 
-    private func buildEnded(_ release: Release, status: Int32) {
+    private func isBuilding(_ id: UUID) -> Bool { attempt == id && build != nil }
+
+    private func buildEnded(_ release: Release, status: Int32) async {
         build = nil
         guard case .building = state else { return }   // stopped meanwhile
         if status == 0 {
@@ -254,8 +280,17 @@ final class Updater {
             Notifier.shared.updateAvailable(release.version, ready: true)
             return
         }
-        let last = (try? String(contentsOf: logFile, encoding: .utf8))?
-            .split(separator: "\n").last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }).map(String.init)
+        let id = attempt, file = logFile
+        let last = await Task.detached(priority: .utility) { () -> String? in
+            guard let h = try? FileHandle(forReadingFrom: file) else { return nil }
+            defer { try? h.close() }
+            guard let end = try? h.seekToEnd() else { return nil }
+            try? h.seek(toOffset: end - min(end, 65536))
+            guard let data = try? h.read(upToCount: 65536) else { return nil }
+            return String(decoding: data, as: UTF8.self).split(separator: "\n")
+                .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }).map(String.init)
+        }.value
+        guard attempt == id else { return }
         if status == 3 {
             // No build tools: the release page instead.
             state = .available(release, reason: last ?? "Building needs Apple's command line tools (xcode-select --install).")
@@ -267,9 +302,11 @@ final class Updater {
     /// *Cancel*, automatic install turned off, or Tether quitting while an update is prepared.
     func stop() {
         guard isPreparing, let release = available else { return }
+        attempt = UUID()
         download?.cancel()
         download = nil
         if let p = build {
+            stoppingBuild = p
             build = nil
             p.terminate()
         }
@@ -303,7 +340,7 @@ final class Updater {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         launchInstaller(reopen: true)
         AppDelegate.quitAlreadyConfirmed = true
-        NSApp.terminate(nil)
+        AppDelegate.requestTermination()
     }
 
     @ObservationIgnored private var installerLaunched = false

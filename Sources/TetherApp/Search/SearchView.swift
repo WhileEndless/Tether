@@ -315,13 +315,10 @@ struct SearchView: View {
             }
             let columns = match.ranges.first.map { $0.location..<($0.location + $0.length) }
             let q = search.query
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                TerminalRegistry.shared.existingView(for: sessionID)?.reveal(invariantRow: base + match.line, columns: columns)
-                // Keep searching inside that terminal: its find bar steps through the other matches.
-                model.terminalFind[sessionID] = TerminalFind(term: q.pattern, regex: q.isRegex,
-                                                            caseSensitive: q.caseSensitive, wholeWord: q.wholeWord,
-                                                            anchorRow: base + match.line)
-            }
+            TerminalRegistry.shared.view(for: session).revealWhenShown(invariantRow: base + match.line, columns: columns)
+            model.terminalFind[sessionID] = TerminalFind(term: q.pattern, regex: q.isRegex,
+                                                        caseSensitive: q.caseSensitive, wholeWord: q.wholeWord,
+                                                        anchorRow: base + match.line)
         case .recording(let url, let archiveID):
             // Earlier output of an open terminal: shown in that terminal, which browses its
             // recording from there (and its find bar steps through the matches).
@@ -340,10 +337,8 @@ struct SearchView: View {
                     openTranscript(transcriptRequest(url: url, archiveID: archiveID, match: match), match: match, url: url)
                     return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    model.terminalFind[id] = TerminalFind(term: q.pattern, regex: q.isRegex, caseSensitive: q.caseSensitive,
-                                                          wholeWord: q.wholeWord, earlierOffset: offset)
-                }
+                model.terminalFind[id] = TerminalFind(term: q.pattern, regex: q.isRegex, caseSensitive: q.caseSensitive,
+                                                      wholeWord: q.wholeWord, earlierOffset: offset)
                 return
             }
             openTranscript(transcriptRequest(url: url, archiveID: archiveID, match: match), match: match, url: url)

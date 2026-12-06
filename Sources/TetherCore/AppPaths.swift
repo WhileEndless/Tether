@@ -123,8 +123,14 @@ public enum AppPaths {
         return userSSHDirectory.appendingPathComponent("config")
     }
 
-    /// Running inside a test runner (XCTest or Swift Testing). Debug builds only.
+    private final class ModuleMarker: NSObject {}
+
+    /// SwiftPM links the module into the test bundle in both build configurations.
     public static let isRunningTests: Bool = {
+        let bundle = Bundle(for: ModuleMarker.self)
+        if bundle.bundleURL.pathExtension == "xctest",
+           let marker = NSClassFromString("TetherIsolatedTestBundleMarker"),
+           Bundle(for: marker).bundleURL == bundle.bundleURL { return true }
         #if DEBUG
         let env = ProcessInfo.processInfo.environment
         return env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil
@@ -139,20 +145,18 @@ public enum AppPaths {
         #endif
     }()
 
-    /// A TETHER_* environment override for tests and the demo. Debug builds only: in a release build
-    /// nothing set from outside (e.g. with `launchctl setenv`) can point Tether at other settings, ssh
-    /// configuration or data folders.
     /// The app's preferences: a separate suite for tests, self-tests and the demo
     /// (TETHER_DEFAULTS_SUITE), otherwise the app's own defaults. Everything Tether keeps in
     /// preferences goes through this (SwiftUI's `@AppStorage` too, via `defaultAppStorage`).
     public static let defaults: UserDefaults = debugOverride("TETHER_DEFAULTS_SUITE")
         .flatMap(UserDefaults.init(suiteName:)) ?? .standard
 
+    /// Release applications ignore overrides; optimized test bundles use their isolated fixtures.
     public static func debugOverride(_ name: String) -> String? {
         #if DEBUG
         return ProcessInfo.processInfo.environment[name]
         #else
-        return nil
+        return isRunningTests ? ProcessInfo.processInfo.environment[name] : nil
         #endif
     }
 

@@ -34,6 +34,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// Stricter handling of image sequences in what is shown (`ImageSequenceFilter`).
     private var images = ImageSequenceFilter()
     /// A command typed ahead, run: marked once the shell shows it (`resolveTypedAhead`).
+    private var nextEchoRow: Int?
     private var pendingTypedAhead: (text: String, row: Int, since: TimeInterval)?
     /// How long a command typed ahead is waited for, and how recent output must be for typing to
     /// count as ahead of it.
@@ -95,13 +96,21 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         Self.watchWheel()
         Self.watchInput()
         // Notifications from programs (OSC 9, 777, 99) and their status (OSC 7501, coding agents) —
-        // never while old output is replayed.
+        // never while old output is replayed. OSC 9;4;... is a ConEmu/Ghostty/AI CLI progress bar:
+        // forward it to SwiftTerm's built-in progress bar before passing other OSC 9 messages on.
         for code in [9, 777, 99, 7501] {
             getTerminal().registerOscHandler(code: code) { [weak self] payload in
                 guard let self, !self.replayingEarlier else { return }
+                if code == 9, let report = Self.parseOSC9Progress(payload) {
+                    self.progressReport(source: self.getTerminal(), report: report)
+                    return
+                }
                 self.session?.terminalOSC(code: code, payload: Array(payload))
             }
         }
+        // Forward window key focus changes for CSI ? 1004 h focus reporting (SwiftTerm only
+        // notifies on firstResponder changes, missing ⌘Tab and window switches).
+        installWindowFocusReporting()
         // Tether's own markers in the recording (size, commands). In earlier output shown again
         // (a tab restored after Tether reopened) a command's marker is where its line is: the
         // command marks come back with it, so ⌘↑ and ⇧⌘↑ find the commands on screen.
@@ -116,10 +125,77 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     public required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    private var windowFocusObservers: [NSObjectProtocol] = []
+
+    private func installWindowFocusReporting() {
+        let nc = NotificationCenter.default
+        let became = nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let win = note.object as? NSWindow, win === self.window, win.firstResponder === self else { return }
+                self.getTerminal().setTerminalFocus(true)
+            }
+        }
+        let resigned = nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let win = note.object as? NSWindow, win === self.window, win.firstResponder === self else { return }
+                self.getTerminal().setTerminalFocus(false)
+            }
+        }
+        windowFocusObservers = [became, resigned]
+    }
+
+    private func removeWindowFocusObservers() {
+        for observer in windowFocusObservers { NotificationCenter.default.removeObserver(observer) }
+        windowFocusObservers.removeAll()
+    }
+
+    deinit {
+        for observer in windowFocusObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    /// Parses ConEmu/Ghostty `OSC 9 ; 4 ; <state> [; <progress>]` payloads for SwiftTerm's progress bar.
+    static func parseOSC9Progress(_ data: ArraySlice<UInt8>) -> Terminal.ProgressReport? {
+        guard let text = String(bytes: data, encoding: .ascii) else { return nil }
+        let parts = text.split(separator: ";", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts[0] == "4",
+              parts[1].count == 1,
+              let stateValue = Int(parts[1]),
+              let state = Terminal.ProgressReportState(rawValue: stateValue) else { return nil }
+        var progress: UInt8?
+        if parts.count >= 3, !parts[2].isEmpty {
+            guard let raw = Int(parts[2]) else { return nil }
+            progress = UInt8(max(0, min(raw, 100)))
+        } else if state == .set {
+            progress = 0
+        }
+        if state == .remove { progress = nil }
+        return Terminal.ProgressReport(state: state, progress: progress)
+    }
+
     /// Lets go of everything set from outside (the tab closed: see `TerminalRegistry.remove`).
     func releaseCallbacks() {
+        removeWindowFocusObservers()
+        pendingWindowReveal = nil
+        callbacksReleased = true
+        let waiting = snapshotBarriers
+        snapshotBarriers.removeAll()
+        waiting.forEach { $0.capture(false) }
+        findSession?.memoryTask?.cancel()
+        findSession?.earlierTask?.cancel()
+        findSession?.typing?.cancel()
         OutputScheduler.shared.cancel(id: outputJobID)
         pendingScaleUpdate?.cancel()
+        pendingResize?.cancel()
+        shrinkWhileHidden?.cancel()
+        heldFlush?.cancel()
+        dropTextCache?.cancel()
+        releaseHistory?.cancel()
+        scrollerUpdateWork?.cancel()
+        pendingOutput.removeAll(keepingCapacity: false)
+        pendingOutputStart = 0
+        markEntries.removeAll(keepingCapacity: false)
+        cachedScrollback = nil
+        cachedLogical = nil
         discardHistory(force: true)
         onFiles = nil
         onRemoteFiles = nil
@@ -129,6 +205,8 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         onReachedHistoryLimit = nil
         onFindStatus = nil
         historyReader = nil
+        historyIndex = nil
+        shellSeenAt = nil
         onHistoryLoaded = nil
         onBrowsingHistory = nil
         onCommandSelection = nil
@@ -137,20 +215,60 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     // MARK: Settings
 
+    private var appliedSettings: AppSettings?
+    private var lastDragSequence: Int?
+    private var lastDragOperation: NSDragOperation = []
+
     public func apply(settings: AppSettings) {
+        let previous = appliedSettings
         self.settings = settings
+        appliedSettings = settings
         let newFont = settings.terminalFont
+        let fontChanged = newFont != font
         // Another font lays the history view out again: back to the live terminal first.
-        if newFont != font, isBrowsingHistory { returnToLive() }
-        if newFont != font { setFont(newFont) }
-        applyTheme()
+        if fontChanged, isBrowsingHistory { returnToLive() }
+        if fontChanged { setFont(newFont) }
+        let themeChanged = previous == nil
+            || previous?.terminalColors != settings.terminalColors
+            || previous?.terminalProfile != settings.terminalProfile
+            || previous?.terminalDarkTheme != settings.terminalDarkTheme
+            || previous?.terminalLightTheme != settings.terminalLightTheme
+            || previous?.appearance != settings.appearance
+        if themeChanged { applyTheme() }
         optionAsMetaKey = settings.optionAsMeta
         syncMouseReporting()
-        getTerminal().setCursorStyle(settings.swiftTermCursor)
-        resizeScrollback(scrollbackLimit, flushPending: window != nil)
-        history?.applyLook()
-        KeyboardRouter.shared.mappings = settings.keyMappings
-        drawFind()
+        if previous == nil || previous?.cursorShape != settings.cursorShape || previous?.cursorBlink != settings.cursorBlink {
+            getTerminal().setCursorStyle(settings.swiftTermCursor)
+        }
+        let targetLimit = scrollbackLimit
+        if previous == nil || previous?.scrollbackLines != settings.scrollbackLines || getTerminal().options.scrollback != targetLimit {
+            resizeScrollback(targetLimit, flushPending: window != nil)
+        }
+        if fontChanged || themeChanged { history?.applyLook() }
+        if previous == nil || previous?.keyMappings != settings.keyMappings {
+            KeyboardRouter.shared.mappings = settings.keyMappings
+        }
+        if themeChanged || previous == nil || previous?.findHighlight != settings.findHighlight {
+            drawFind()
+        }
+    }
+
+    /// Respect `settings.cursorBlink == false`: keep shells or tmux mode restoration (`blink=1`)
+    /// from starting an infinite 60/120 Hz blinking Core Animation layer while still honoring the
+    /// cursor shape (block, underline, bar) the program requested.
+    public override func cursorStyleChanged(source: Terminal, newStyle: CursorStyle) {
+        let effective: CursorStyle
+        if !settings.cursorBlink {
+            effective = switch newStyle {
+            case .blinkBlock: .steadyBlock
+            case .blinkUnderline: .steadyUnderline
+            case .blinkBar: .steadyBar
+            default: newStyle
+            }
+        } else {
+            effective = newStyle
+        }
+        super.cursorStyleChanged(source: source, newStyle: effective)
     }
 
     private func applyTheme() {
@@ -162,7 +280,10 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         selectedTextBackgroundColor = theme.selection
         wantsLayer = true
         layer?.backgroundColor = theme.background.cgColor
-        layer?.isOpaque = !theme.isTranslucent
+        // SwiftTerm's CoreGraphics renderer clears the dirty rect to transparent so the layer's
+        // backgroundColor shows through default-background cells; marking the layer opaque causes
+        // WindowServer to treat cleared alpha-0 pixels as black flashes during redraws/scrolls.
+        layer?.isOpaque = false
         needsDisplay = true
         onThemeChange?(theme)
     }
@@ -170,16 +291,24 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyTheme()
+        history?.applyLook()
     }
 
     public override func mouseDown(with event: NSEvent) {
+        noteUserInput()
         onClick?()
         clearCommandSelection()
         dropStaleMouseTracking()
         super.mouseDown(with: event)
     }
 
+    public override func mouseDragged(with event: NSEvent) {
+        noteUserInput()
+        super.mouseDragged(with: event)
+    }
+
     public override func mouseUp(with event: NSEvent) {
+        noteUserInput()
         super.mouseUp(with: event)
         blockSelection = nil
         copyOnMouseUp(from: self)
@@ -194,12 +323,26 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         let pasteboard = sender.draggingPasteboard
-        if onRemoteDrop != nil, pasteboard.availableType(from: [Self.remoteFilesType]) != nil { return .copy }
-        return onFiles != nil && carriesFiles(pasteboard) ? .copy : []
+        let op: NSDragOperation
+        if onRemoteDrop != nil, pasteboard.availableType(from: [Self.remoteFilesType]) != nil {
+            op = .copy
+        } else {
+            op = onFiles != nil && carriesFiles(pasteboard) ? .copy : []
+        }
+        lastDragSequence = sender.draggingSequenceNumber
+        lastDragOperation = op
+        return op
     }
 
     public override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        draggingEntered(sender)
+        if lastDragSequence == sender.draggingSequenceNumber { return lastDragOperation }
+        return draggingEntered(sender)
+    }
+
+    public override func draggingExited(_ sender: NSDraggingInfo?) {
+        lastDragSequence = nil
+        lastDragOperation = []
+        super.draggingExited(sender)
     }
 
     /// Dropped files upload; so do file promises (the screenshot thumbnail, Photos, Mail).
@@ -253,7 +396,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     public func feed(_ bytes: ArraySlice<UInt8>) {
         let bytes = images.filter(bytes)
         lastOutputAt = ProcessInfo.processInfo.systemUptime
-        defer { if pendingTypedAhead != nil { resolveTypedAhead() } }
+
         // Registry-backed terminals keep every pipe read in one ordered queue. A tab may be moved
         // between hosts while output is arriving; separate hidden and visible queues can otherwise
         // overtake each other. Bounded pieces also keep showing a busy coding-agent tab responsive.
@@ -286,8 +429,9 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// Tether is about to clear the screen to draw it again (a re-attach): kept, as typed clears are.
     public func screenWillBeRedrawn() {
-        flushHiddenOutput()     // a program's clear held back must not take this one's place
-        ruleContext.typed()
+        afterPendingOutput { [weak self] active in
+            if active { self?.ruleContext.typed() }
+        }
     }
 
     /// Return was pressed (or a command typed while away was sent): a mark on the cursor's line.
@@ -317,12 +461,12 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// The user is about to send `data`: the first key on a line notes where the cursor is (the
     /// end of the prompt). Ctrl+C and Return end the line.
-    private func noteInput(_ data: ArraySlice<UInt8>) {
+    private func noteInput(_ data: ArraySlice<UInt8>, aheadOfOutput: Bool) {
         guard !isAlternateScreen else { inputStart = nil; return }
         if inputStart == nil {
             let t = getTerminal()
             inputStart = (promptLine, t.getCursorLocation().x)
-            typedAhead = ProcessInfo.processInfo.systemUptime - lastOutputAt < Self.busyBeforeTyping && !(data.first == 0x0d)
+            typedAhead = aheadOfOutput && data.first != 0x0d
         }
         // Up to the first Return: typed on the line being run.
         let line = data.prefix(while: { $0 != 0x0d })
@@ -347,7 +491,12 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// Where `text` starts on the line starting at row `line`, when the line ends in it after a prompt.
     private func commandColumn(_ text: String, onLine line: Int) -> Int? {
-        let shown = BufferSearch.lineText(in: getTerminal(), row: line).replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+        let raw = BufferSearch.lineText(in: getTerminal(), row: line)
+        var end = raw.endIndex
+        while end > raw.startIndex, raw[raw.index(before: end)].isWhitespace {
+            end = raw.index(before: end)
+        }
+        let shown = raw[..<end]
         guard shown.hasSuffix(text), shown.count > text.count, let before = shown.dropLast(text.count).last,
               !before.isLetter, !before.isNumber, shown.dropLast(text.count).contains(where: { !$0.isWhitespace }) else { return nil }
         return shown.count - text.count
@@ -360,10 +509,11 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         guard let pending = pendingTypedAhead else { return }
         let t = getTerminal()
         let trimmed = t.buffer.totalLinesTrimmed
-        let cursor = promptLine
+        let cursor = unflushedBufferLineCount() - t.rows + t.getCursorLocation().y + trimmed
         // From the line Return was pressed on (the shell echoing it there just after: typed fast)
         // — there only after a prompt, which a program's output line is not.
-        var row = max(pending.row, trimmed)
+        var row = max(pending.row, trimmed, min(cursor, nextEchoRow ?? pending.row))
+        nextEchoRow = lineStart(at: cursor)
         var found: (line: Int, column: Int)?
         while row <= cursor, found == nil {
             let start = lineStart(at: row)
@@ -384,9 +534,12 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     }
 
     public func heldCommandSent() {
-        typedOnLine = true
-        markCommandAtCursor()
-        ruleContext.typed()
+        afterPendingOutput { [weak self] active in
+            guard active, let self else { return }
+            self.typedOnLine = true
+            self.markCommandAtCursor()
+            self.ruleContext.typed()
+        }
     }
 
     /// A command's marker (`mark=<ms>`) in earlier output being shown: a mark at the cursor's line.
@@ -422,7 +575,33 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     private var pendingOutputStart = 0
     private var pendingOutputFlushQueued = false
     private let outputJobID = UUID()
+    private var callbacksReleased = false
+    private var atOutputBoundary = false
+    private var revealGeneration = 0
+    public var needsOutputCatchUp: Bool {
+        guard !callbacksReleased, queuedOutputBytes > 0 else { return false }
+        // Keep the recorder and the emulator at the same cut while placing a command mark.
+        return queuedOutputBytes >= 32 << 10 || !snapshotBarriers.isEmpty || pendingTypedAhead != nil
+    }
+
+    public func afterPendingOutput(_ action: @escaping (Bool) -> Void) {
+        if callbacksReleased { action(false); return }
+        if queuedOutputBytes == 0 && !outputFlushInProgress { action(true); return }
+        snapshotBarriers.append((outputConsumed + queuedOutputBytes, action))
+        queueOutputFlush()
+    }
+
     private var outputConsumed = 0
+    private var snapshotBarriers: [(through: Int, capture: (Bool) -> Void)] = []
+
+    private func captureDueSnapshots() {
+        while let next = snapshotBarriers.first, next.through <= outputConsumed {
+            snapshotBarriers.removeFirst()
+            atOutputBoundary = true
+            next.capture(true)
+            atOutputBoundary = false
+        }
+    }
     private var deferredFrameThrough: Int?
     private var applyingDeferredFrame = false
     /// Feeding terminal bytes can synchronously invoke view/delegate callbacks. Some of those
@@ -462,8 +641,9 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// tab's queue. The next pass chooses its delay from the tab's then-current visibility.
     private func flushOutputChunk() {
         pendingOutputFlushQueued = false
-        guard !outputFlushInProgress, pendingOutputStart < pendingOutput.count else { return }
-        let end = min(pendingOutputStart + Self.visibleOutputChunkBytes, pendingOutput.count)
+        guard !atOutputBoundary, !outputFlushInProgress, pendingOutputStart < pendingOutput.count else { return }
+        let remaining = snapshotBarriers.first.map { $0.through - outputConsumed } ?? queuedOutputBytes
+        let end = min(pendingOutputStart + min(Self.visibleOutputChunkBytes, remaining), pendingOutput.count)
         let bytes = Array(pendingOutput[pendingOutputStart..<end])
         outputFlushInProgress = true
         // Advance before feeding: callbacks during `feedNow` must never observe this piece as
@@ -472,15 +652,16 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         outputConsumed += bytes.count
         feedNow(bytes[...])
         outputFlushInProgress = false
+        captureDueSnapshots()
         applyDeferredFrameSizeIfReady()
         if pendingOutputStart == pendingOutput.count {
-            pendingOutput.removeAll(keepingCapacity: true)
+            pendingOutput.removeAll(keepingCapacity: pendingOutput.capacity <= (64 << 10))
             pendingOutputStart = 0
             applyDeferredFrameSizeIfReady()
         } else {
             // Do not copy the backing storage for every 64 KB piece. Compact only after a useful
             // amount was consumed, so a long-running agent cannot retain an ever-growing prefix.
-            if pendingOutputStart >= 256 << 10 {
+            if pendingOutputStart >= 256 << 10 && pendingOutputStart >= queuedOutputBytes {
                 pendingOutput.removeFirst(pendingOutputStart)
                 pendingOutputStart = 0
             }
@@ -517,19 +698,22 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// Feeds every pending piece before anything reads the screen or changes terminal state.
     public func flushHiddenOutput() {
-        guard !applyingDeferredFrame else { return }
+        guard !applyingDeferredFrame, !atOutputBoundary, !outputFlushInProgress else { return }
         pendingOutputFlushQueued = false
         OutputScheduler.shared.cancel(id: outputJobID)
-        guard !outputFlushInProgress, pendingOutputStart < pendingOutput.count else { return }
+        guard pendingOutputStart < pendingOutput.count else { return }
+        while !snapshotBarriers.isEmpty && queuedOutputBytes > 0 { flushOutputChunk() }
+        guard queuedOutputBytes > 0 else { return }
         // Copy and remove this drain before invoking SwiftTerm. Its synchronous callbacks may ask
         // for a flush; they see an empty current batch instead of recursively feeding it again.
         let bytes = Array(pendingOutput[pendingOutputStart...])
         outputConsumed += bytes.count
-        pendingOutput.removeAll(keepingCapacity: true)
+        pendingOutput.removeAll(keepingCapacity: pendingOutput.capacity <= (64 << 10))
         pendingOutputStart = 0
         outputFlushInProgress = true
         feedNow(bytes[...])
         outputFlushInProgress = false
+        captureDueSnapshots()
         applyDeferredFrameSizeIfReady()
         if pendingOutputStart < pendingOutput.count { queueOutputFlush() }
     }
@@ -539,8 +723,14 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         // back until the rest comes (or 50 ms later), so the scrollback rule always sees it whole.
         textVersion &+= 1
         scrollerNeedsUpdate()
-        var chunk = heldEscape + Array(bytes)
-        heldEscape = []
+        var chunk: [UInt8]
+        if heldEscape.isEmpty {
+            chunk = Array(bytes)
+        } else {
+            chunk = heldEscape
+            chunk.append(contentsOf: bytes)
+            heldEscape.removeAll(keepingCapacity: true)
+        }
         if let cut = Self.partialEraseStart(chunk) {
             heldEscape = Array(chunk[cut...])
             chunk.removeSubrange(cut...)
@@ -568,6 +758,13 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
                                       context: &ruleContext, cleared: { [weak self] in self?.noteClear() })
             }
             syncMouseReporting()
+            if pendingTypedAhead != nil {
+                if chunk.contains(0x1b) {
+                    let t = getTerminal()
+                    nextEchoRow = min(nextEchoRow ?? Int.max, t.buffer.totalLinesTrimmed + unflushedBufferLineCount() - t.rows)
+                }
+                resolveTypedAhead()
+            }
         }
     }
 
@@ -584,7 +781,9 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         feeding = false
         if scrolledWhileFeeding {
             scrolledWhileFeeding = false
+            inCoalescedFeedScroll = true
             super.scrolled(source: getTerminal(), yDisp: getTerminal().buffer.yDisp)
+            inCoalescedFeedScroll = false
         }
     }
 
@@ -623,7 +822,8 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// Mouse tracking left on by a program that has ended goes before the wheel or a click is
     /// handled: the wheel scrolls the history again and clicks select (see `StaleMouseTracking`).
     func dropStaleMouseTracking() {
-        guard StaleMouseTracking.isStale(trackingSince: mouseTrackingSince, shellSeenAt: shellSeenAt?(),
+        guard let since = mouseTrackingSince else { return }
+        guard StaleMouseTracking.isStale(trackingSince: since, shellSeenAt: shellSeenAt?(),
                                          alternateScreen: isAlternateScreen, userChoice: mouseReportingChoice) else { return }
         feed(byteArray: StaleMouseTracking.reset[...])
         syncMouseReporting()
@@ -663,7 +863,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         guard pulled > 0, cursor.y >= pulled else { return }
         textVersion &+= 1
         let scroll = "\u{1b}[\(t.rows);1H" + String(repeating: "\n", count: pulled) + "\u{1b}[\(cursor.y - pulled + 1);\(cursor.x + 1)H"
-        feed(byteArray: Array(scroll.utf8)[...])
+        coalescingScrolls { feed(byteArray: Array(scroll.utf8)[...]) }
     }
 
     /// Resizes the terminal as a layout change does (for tests), keeping a cleared screen cleared.
@@ -710,10 +910,20 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window != nil {
+            // Reset leading-edge draw timestamp so the first paint after a tab switch never
+            // waits behind a 100 ms foreground hold.
+            lastDrawCommitAt = 0
+        }
         updateMetricsForScale()
         if window != nil { DispatchQueue.main.async { [weak self] in self?.reportSizeIfNeeded() } }
+        if window == nil { revealGeneration &+= 1 }
         noteShown(window != nil)
         if window != nil {
+            if let target = pendingWindowReveal {
+                pendingWindowReveal = nil
+                reveal(invariantRow: target.row, columns: target.columns)
+            }
             // How long showing this tab held the main thread (until it turned again): a slow one is
             // noted in Console, so a tab switch that feels slow says how slow.
             let shown = ProcessInfo.processInfo.systemUptime
@@ -771,11 +981,12 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.hiddenMemoryHold, execute: work)
     }
 
-    func shrinkHidden() {
+    func shrinkHidden(force: Bool = false) {
         // Off screen for a short while while scrolled back: back to the live end (then kept small).
         // Pending output remains ordered in its queue and is applied under the smaller limit; it
         // does not need a potentially expensive synchronous catch-up before this memory release.
         if isBrowsingHistory { returnToLive() }
+        if force, selection.active { selection.selectNone() }
         guard window == nil, hasHistoryOnDisk, !selection.active,
               settings.scrollbackLines > Self.hiddenScrollbackLines else { return }
         shrunkWhileHidden = true
@@ -863,6 +1074,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             keepClearedScreenUp()
             reportSizeIfNeeded()
             drawFind()
+            scrollerNeedsUpdate(fast: true)
             return
         }
         // Most live-resize callbacks change only points inside the same terminal cell. SwiftTerm
@@ -873,6 +1085,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             keepClearedScreenUp()
             reportSizeIfNeeded()
             drawFind()
+            scrollerNeedsUpdate(fast: true)
             return
         }
         // Do not run a full scrollback reflow for every intermediate frame in a live resize.
@@ -899,6 +1112,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         keepClearedScreenUp()
         reportSizeIfNeeded()
         drawFind()
+        scrollerNeedsUpdate(fast: true)
     }
 
     /// A grid cannot gain or lose a column until the usable width moved by roughly one current
@@ -987,10 +1201,10 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// it ends.
     private var placesBeforeFullScreen: HeldPlaces?
 
-    /// Whether `bytes` switch to a full-screen program's screen.
+    /// Whether `bytes` switch to a full-screen program's screen (including combined sequences
+    /// like `ESC[?1049;2004h`).
     static func entersAlternateScreen(_ bytes: [UInt8]) -> Bool {
-        guard bytes.contains(0x1b) else { return false }
-        return ["\u{1b}[?1049h", "\u{1b}[?1047h", "\u{1b}[?47h"].contains { bytes.firstRange(of: Array($0.utf8)) != nil }
+        ScrollbackRule.containsAlternateEnter(bytes)
     }
 
     public override func bufferActivated(source: Terminal) {
@@ -1011,9 +1225,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         let t = getTerminal()
         guard !t.isCurrentBufferAlternate else { return nil }
         // The screen itself, wherever the view is scrolled to.
-        var total = t.buffer.totalLinesTrimmed
-        while t.getScrollInvariantLine(row: total) != nil { total += 1 }
-        let top = total - t.rows
+        let top = t.buffer.totalLinesTrimmed + unflushedBufferLineCount() - t.rows
         let rows = (0..<t.rows).map { r in
             (t.getScrollInvariantLine(row: top + r)?.translateToString(trimRight: true) ?? "").replacingOccurrences(of: "\0", with: "")
         }.map { line -> String in
@@ -1027,51 +1239,105 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     }
 
     func sendMapped(_ bytes: [UInt8]) {
-        lastUserInputAt = ProcessInfo.processInfo.systemUptime
-        returnToLive()
+        noteUserInput()
+        if isBrowsingHistory { returnToLive() }
         session?.send(bytes[...])
     }
 
     /// Every screen update: the cursor view is shown or hidden here (`SteadyCaret`), never taken out.
     ///
-    /// A program that redraws all the time (a coding agent's spinner and status, `top`) is drawn
-    /// about 10 times a second while nobody types here, about 5 while Tether or this window is not
-    /// in front — instead of up to 60: drawing is most of what a terminal costs. Input raises that
-    /// one terminal to at most 30 drawings a second; it never removes the limit.
+    /// Leading-edge throttle: when the view has been quiet for at least `hold`, the first update
+    /// (a keystroke echo, selection drag, tab switch) draws immediately (0 ms delay). Sustained
+    /// high-rate redraws (coding agent spinners, `top`) are capped to ~60 FPS while interacting,
+    /// ~10 FPS while idle in front, and ~5.5 FPS in the background.
     public override func setNeedsDisplay(_ invalidRect: NSRect) {
+        if skipNextScrollDuplicate {
+            skipNextScrollDuplicate = false
+            return
+        }
+        if isBrowsingHistory {
+            dirtyWhileBrowsing = true
+            return
+        }
         let hold = Self.drawHold(for: window, lastInput: lastUserInputAt)
-        guard hold > 0 else {
-            // What was held goes with it, not after it.
-            let rect = heldDirty.map { $0.union(invalidRect) } ?? invalidRect
-            heldDirty = nil
-            super.setNeedsDisplay(rect)
-            syncCaret()
+        let now = ProcessInfo.processInfo.systemUptime
+        if hold <= 0 || (Self.drawHoldOverride == nil && now - lastDrawCommitAt >= hold) {
+            commitDisplay(invalidRect, at: now)
             return
         }
         heldDirty = heldDirty.map { $0.union(invalidRect) } ?? invalidRect
-        guard !heldFlushQueued else { return }
-        heldFlushQueued = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in self?.flushHeldDisplay() }
+        let wait = Self.drawHoldOverride == nil ? max(0.001, hold - (now - lastDrawCommitAt)) : hold
+        scheduleHeldDisplay(after: wait)
     }
 
-    private var heldDirty: NSRect?
-    private var heldFlushQueued = false
-
-    private func flushHeldDisplay() {
-        heldFlushQueued = false
-        guard let rect = heldDirty else { return }
+    private func commitDisplay(_ invalidRect: NSRect, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        // What was held goes with it, not after it.
+        let rect = heldDirty.map { $0.union(invalidRect) } ?? invalidRect
         heldDirty = nil
+        heldFlush?.cancel()
+        heldFlush = nil
+        lastDrawCommitAt = now
         super.setNeedsDisplay(rect)
         syncCaret()
     }
 
-    /// When the user last typed into this terminal (system uptime). This is deliberately local:
-    /// a busy agent in another tab must not redraw without a limit while this tab is being used.
+    private func noteUserInput() {
+        lastUserInputAt = ProcessInfo.processInfo.systemUptime
+        guard heldDirty != nil else { return }
+        let hold = Self.drawHold(for: window, lastInput: lastUserInputAt)
+        if Self.drawHoldOverride == nil, lastUserInputAt - lastDrawCommitAt >= hold {
+            heldFlush?.cancel()
+            flushHeldDisplay()
+            return
+        }
+        scheduleHeldDisplay(after: hold)
+    }
+
+    private func scheduleHeldDisplay(after delay: TimeInterval) {
+        let deadline = DispatchTime.now() + delay
+        if heldFlush != nil, heldDeadline <= deadline { return }
+        heldFlush?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushHeldDisplay() }
+        heldDeadline = deadline
+        heldFlush = work
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: work)
+    }
+
+    private(set) var heldDirty: NSRect?
+    private var heldFlush: DispatchWorkItem?
+    private(set) var heldDeadline = DispatchTime.now()
+    private var lastDrawCommitAt: TimeInterval = 0
+    private var inCoalescedFeedScroll = false
+    private var skipNextScrollDuplicate = false
+    private var dirtyWhileBrowsing = false
+
+    private func flushHeldDisplay() {
+        heldFlush = nil
+        guard let rect = heldDirty else { return }
+        if getTerminal().synchronizedOutputActive {
+            // A program is mid-synchronized-frame (CSI ? 2026 h): wait until it finishes rather
+            // than painting a torn half-drawn screen.
+            scheduleHeldDisplay(after: Self.interactiveHold)
+            return
+        }
+        heldDirty = nil
+        if isBrowsingHistory {
+            dirtyWhileBrowsing = true
+            return
+        }
+        lastDrawCommitAt = ProcessInfo.processInfo.systemUptime
+        super.setNeedsDisplay(rect)
+        syncCaret()
+    }
+
+    /// When the user last typed or interacted with this terminal (system uptime). This is
+    /// deliberately local: a busy agent in another tab must not redraw without a limit while this
+    /// tab is being used.
     private var lastUserInputAt: TimeInterval = 0
     /// Tests: the hold to use instead of the one worked out.
     nonisolated(unsafe) static var drawHoldOverride: TimeInterval?
 
-    /// How long an update waits to be drawn (SwiftTerm already gathers them for a 60th of a second).
+    /// How long sustained updates wait between draws.
     static func drawHold(for window: NSWindow?, lastInput: TimeInterval) -> TimeInterval {
         if let drawHoldOverride { return drawHoldOverride }
         guard let window, window.isVisible, !window.inLiveResize else { return 0 }
@@ -1080,23 +1346,14 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         return backgroundHold
     }
 
-    /// Holds for at most 30, 10 and 5 drawings a second (SwiftTerm's own 60th of a second comes on top).
-    /// Live sampling showed attributed-text drawing remains the foreground main-thread cost even
-    /// after output coalescing. Ten FPS is still responsive for agent spinners while leaving room
-    /// for tab changes, typing and SwiftUI layout.
-    static let interactiveHold: TimeInterval = 1.0 / 30.0
+    /// Caps sustained redraws at 60 FPS during active interaction, 10 FPS when idle in front, and
+    /// ~5.5 FPS in the background.
+    static let interactiveHold: TimeInterval = 1.0 / 60.0
     static let foregroundHold: TimeInterval = 0.1
     static let backgroundHold: TimeInterval = 0.18
 
-    private static var inputMonitor: Any?
-
-    /// Installs the common event monitor once. Input priority is recorded by the terminal that
-    /// receives the input, not globally.
-    static func watchInput() {
-        guard inputMonitor == nil else { return }
-        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .leftMouseDragged,
-                                                                   .rightMouseDown, .scrollWheel, .flagsChanged]) { $0 }
-    }
+    /// Kept as a no-op stub: input priority is recorded per terminal, without a global event monitor.
+    static func watchInput() {}
 
     /// The program shows the cursor (SwiftTerm says so through these).
     private var cursorShown = true
@@ -1209,22 +1466,31 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// Clears the scrollback and screen locally (⌘K).
     public func clearBuffer() {
-        flushHiddenOutput()
-        // What was shown of the recording, a part on its way and commands jumped to or selected go.
         returnToLive()
+        afterPendingOutput { [weak self] active in
+            if active { self?.clearDisplayedBuffer() }
+        }
+        // Send the redraw request in input order, before a following keystroke.
+        if session?.phase.isOnline == true { session?.send([0x0c][...]) }
+    }
+
+    private func clearDisplayedBuffer() {
+        // Discard local marks only after the preceding output has been parsed.
         clearCommandSelection()
         historyJump = nil
         textVersion &+= 1
-        feed(byteArray: Array("\u{1b}[H\u{1b}[2J\u{1b}[3J".utf8)[...])
+        coalescingScrolls { feed(byteArray: Array("\u{1b}[H\u{1b}[2J\u{1b}[3J".utf8)[...]) }
         markEntries.removeAll()
+        pendingTypedAhead = nil
+        typedOnLine = false
+        typedText = ""
+        typedAhead = false
         inputStart = nil
         jumpPlace = nil
         blockSelection = nil
         clearTop = nil
         showedEarlierOutput = false
         earlierOutputCut = false
-        // Ask the shell to redraw its prompt.
-        if session?.phase.isOnline == true { session?.send([0x0c][...]) }
     }
 
     // MARK: Scrolling, marks and selection (Terminal.app behaviour)
@@ -1760,6 +2026,87 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
     }
 
+    /// A stable cut through queued output. Copy cell rows at that boundary, then decode them
+    /// in short turns. Later PTY writes and resizes cannot change the copied rows.
+    public typealias TextSnapshot = (base: Int, physical: [String], logical: [String])
+
+    public func textSnapshot() async throws -> TextSnapshot {
+        try await requestTextSnapshot()()
+    }
+
+    /// Registers the boundary during the initiating gesture, before its asynchronous save starts.
+    public func requestTextSnapshot(lastCommandOnly: Bool = false) -> @MainActor () async throws -> TextSnapshot {
+        let terminal = getTerminal()
+        if !lastCommandOnly, queuedOutputBytes == 0, let cachedLogical, let cachedScrollback,
+           cachedLogical.key == textKey, cachedScrollback.key == textKey {
+            keepTextCacheForAWhile()
+            return { (cachedScrollback.value.base, cachedScrollback.value.lines, cachedLogical.value.lines) }
+        }
+        let (cuts, producer) = AsyncStream<(TextKey, Int, [BufferLine])>.makeStream()
+        let capture = { [self] (active: Bool) in
+            defer { producer.finish() }
+            guard active else { return }
+            var base = terminal.buffer.totalLinesTrimmed
+            if lastCommandOnly {
+                guard let mark = markEntries.last, mark.line >= base else {
+                    producer.yield((textKey, base, []))
+                    return
+                }
+                base = mark.line
+            }
+            var rows: [BufferLine] = []
+            while let line = terminal.getScrollInvariantLine(row: base + rows.count) {
+                rows.append(BufferLine(from: line))
+            }
+            producer.yield((textKey, base, rows))
+        }
+        afterPendingOutput(capture)
+        return { [self] in
+            var iterator = cuts.makeAsyncIterator()
+            guard let (key, base, rows) = await iterator.next() else { throw CancellationError() }
+            return try await decodeSnapshot(key: key, base: base, rows: rows, cache: !lastCommandOnly)
+        }
+    }
+
+    private func decodeSnapshot(key: TextKey, base: Int, rows: [BufferLine], cache: Bool) async throws -> TextSnapshot {
+        let terminal = getTerminal()
+        var physical: [String] = [], logical: [String] = []
+        var began = ContinuousClock.now
+        for line in rows {
+            try Task.checkCancellation()
+            let raw = line.translateToString(trimRight: false, skipNullCellsFollowingWide: true) { terminal.getCharacter(for: $0) }
+            let text = raw.replacingOccurrences(of: "\0", with: " ")
+            // SwiftTerm trims null padding as well as spaces for the physical row.
+            physical.append(line.translateToString(trimRight: true, skipNullCellsFollowingWide: true) { terminal.getCharacter(for: $0) }
+                .replacingOccurrences(of: "\0", with: " "))
+            if line.isWrapped && !logical.isEmpty { logical[logical.count - 1] += text }
+            else { logical.append(text) }
+            if began.duration(to: .now) >= .milliseconds(3) {
+                await Task.yield()
+                began = .now
+            }
+        }
+        let physicalRows = physical
+        let logicalRows = logical
+        let snapshot = await Task.detached {
+            var lines = logicalRows.map { line in
+                var trimmed = line[...]
+                while trimmed.last == " " { trimmed = trimmed.dropLast() }
+                return String(trimmed)
+            }
+            while lines.last?.isEmpty == true { lines.removeLast() }
+            var screen = physicalRows
+            while screen.last?.isEmpty == true { screen.removeLast() }
+            return (base, screen, lines)
+        }.value
+        if cache && key == textKey {
+            cachedScrollback = (key, (base, snapshot.1, rows.lazy.filter { !$0.isWrapped }.count))
+            cachedLogical = (key, (base > 0, snapshot.2, logicalRows.count))
+            keepTextCacheForAWhile()
+        }
+        return snapshot
+    }
+
     /// All lines of the scrollback and screen as text, plus the scroll-invariant row of the first one.
     public func scrollbackText() -> (base: Int, lines: [String], logicalLines: Int) {
         flushHiddenOutput()
@@ -1884,11 +2231,27 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         return (lastWithText, Array(head.prefix(lastWithText)))
     }
 
+    private var pendingWindowReveal: (row: Int, columns: Range<Int>?)?
+
+    /// A search can open a new window. Apply its latest target when AppKit attaches this view.
+    public func revealWhenShown(invariantRow: Int, columns: Range<Int>?) {
+        if window != nil { reveal(invariantRow: invariantRow, columns: columns) }
+        else { pendingWindowReveal = (invariantRow, columns) }
+    }
+
     /// Scrolls to a scroll-invariant row and selects the given column range (e.g. a search match).
     public func reveal(invariantRow: Int, columns: Range<Int>?) {
-        flushHiddenOutput()
+        revealGeneration &+= 1
+        let generation = revealGeneration
+        afterPendingOutput { [weak self] active in
+            guard active, let self, self.revealGeneration == generation else { return }
+            self.revealDisplayed(invariantRow: invariantRow, columns: columns)
+        }
+    }
+
+    private func revealDisplayed(invariantRow: Int, columns: Range<Int>?) {
         let row = invariantRow - getTerminal().buffer.totalLinesTrimmed
-        guard row >= 0 else { NSSound.beep(); return }
+        guard row >= 0, getTerminal().getScrollInvariantLine(row: invariantRow) != nil else { NSSound.beep(); return }
         placeView(row: max(row - getTerminal().rows / 3, 0))
         if let columns, !columns.isEmpty {
             selection.setSelection(start: Position(col: columns.lowerBound, row: row),
@@ -1920,9 +2283,9 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         case (125, [.command, .shift]): selectToMark(up: false)
         // While browsing the recording these move what is on screen; End is the live end.
         case (116, []) where isBrowsingHistory, (116, [.command]) where isBrowsingHistory:
-            if let h = history { h.scrollUp(lines: h.getTerminal().rows - 1); requestOlderHistory() }
+            if let h = history, !h.feeding { h.scrollUp(lines: h.getTerminal().rows - 1); requestOlderHistory() }
         case (121, []) where isBrowsingHistory, (121, [.command]) where isBrowsingHistory:
-            if let h = history { h.scrollDown(lines: h.getTerminal().rows - 1); requestNewerHistory() }
+            if let h = history, !h.feeding { h.scrollDown(lines: h.getTerminal().rows - 1); requestNewerHistory() }
         case (115, []) where isBrowsingHistory, (115, [.command]) where isBrowsingHistory:
             scrollHistory(toLine: 0)
         case (119, []) where isBrowsingHistory, (119, [.command]) where isBrowsingHistory:
@@ -1934,7 +2297,39 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         case (0, [.command]): selectAllText()                                                 // ⌘A
         default: return false
         }
+        noteUserInput()
         return true
+    }
+
+    /// Sends Option+Return and Ctrl+Return when SwiftTerm would otherwise drop them (0 bytes):
+    /// Option+Return when `optionAsMetaKey` is off (Tether's default) hits AppKit's unhandled
+    /// `insertNewlineIgnoringFieldEditor:`, and Ctrl+Return in legacy mode returns `[]`.
+    /// Coding agents (Claude Code, Codex, Antigravity) rely on these for multiline prompts.
+    func handleModifiedReturn(_ event: NSEvent) -> Bool {
+        guard !hasMarkedText() else { return false }
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard let bytes = Self.modifiedReturnBytes(keyCode: event.keyCode, flags: flags,
+                                                   optionAsMeta: optionAsMetaKey,
+                                                   kittyFlags: getTerminal().keyboardEnhancementFlags) else {
+            return false
+        }
+        sendMapped(bytes)
+        return true
+    }
+
+    static func modifiedReturnBytes(keyCode: UInt16, flags: NSEvent.ModifierFlags,
+                                    optionAsMeta: Bool, kittyFlags: KittyKeyboardFlags) -> [UInt8]? {
+        guard keyCode == 36 || keyCode == 76 else { return nil }
+        if flags == [.option], !optionAsMeta {
+            if !kittyFlags.isEmpty {
+                return Array("\u{1b}[13;3u".utf8)
+            }
+            return [0x1b, 0x0d]
+        }
+        if flags == [.control], kittyFlags.isEmpty {
+            return [0x0a]
+        }
+        return nil
     }
 
     // MARK: TerminalViewDelegate
@@ -2011,20 +2406,29 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         // brings the live terminal back and counts as a command.
         guard !replayingEarlier else { return }       // answers to queries in earlier output
         guard isUserInput else { session?.sendAutomatic(data); return }
-        lastUserInputAt = ProcessInfo.processInfo.systemUptime
+        noteUserInput()
         returnToLive()          // typing while scrolled back into the recording: the live end again
         clearCommandSelection()
         historyJump = nil
         blockSelection = nil
+        let returns = data.contains(0x0d) && (session?.phase.isOnline == true || marksWhileOffline)
+        let ahead = queuedOutputBytes > 0 || ProcessInfo.processInfo.systemUptime - lastOutputAt < Self.busyBeforeTyping
+        afterPendingOutput { [weak self] active in
+            if active { self?.noteDisplayedInput(data, returns: returns, aheadOfOutput: ahead) }
+        }
+        session?.send(data)
+    }
+
+    private func noteDisplayedInput(_ data: ArraySlice<UInt8>, returns: Bool, aheadOfOutput: Bool) {
         // Typed: the next ⌘↑ goes from the line being typed on (to the command just run), until scrolled.
         jumpPlace = jumpPlace(line: nil, atBottom: isScrolledToBottom)
-        noteInput(data)
-        let returns = data.contains(0x0d) && (session?.phase.isOnline == true || marksWhileOffline)
+        noteInput(data, aheadOfOutput: aheadOfOutput)
         if returns { resolveTypedAhead(giveUp: true) }       // the one before, where it was
         var marked = false
         if returns, typedAhead, let text = typedText?.trimmingCharacters(in: .whitespaces), !text.isEmpty, !isAlternateScreen,
            !showsCommand(text, onLine: lineStart(at: promptLine)) {
             // Typed while a program still printed: marked where the shell shows it, below.
+            nextEchoRow = nil
             pendingTypedAhead = (text, promptLine, ProcessInfo.processInfo.systemUptime)
             inputStart = nil; typedOnLine = false; typedText = ""; typedAhead = false
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.typedAheadWait + 0.1) { [weak self] in self?.resolveTypedAhead() }
@@ -2044,12 +2448,26 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             ruleContext.typed(typed)
             for _ in 0..<max(typed - (marked ? 1 : 0), 0) { session?.noteClearTyped() }
         }
-        session?.send(data)
     }
 
     public func scrolled(source: TerminalView, position: Double) {
+        if !inCoalescedFeedScroll, !isBrowsingHistory, Self.drawHoldOverride == nil {
+            // SwiftTerm's scrollTo(row:) calls updateDisplay() (which already invalidated the view),
+            // invokes this delegate callback, and then calls setNeedsDisplay(frame) a second time.
+            // Commit any held dirty rect once here and skip the redundant trailing invalidation so
+            // AppKit paints once per vsync instead of queueing a second draw for the same row.
+            let now = ProcessInfo.processInfo.systemUptime
+            lastUserInputAt = now
+            if heldDirty != nil {
+                commitDisplay(bounds, at: now)
+            }
+            if now - lastDrawCommitAt < 0.005 {
+                skipNextScrollDuplicate = true
+                DispatchQueue.main.async { [weak self] in self?.skipNextScrollDuplicate = false }
+            }
+        }
         drawFind()
-        scrollerNeedsUpdate()
+        scrollerNeedsUpdate(fast: !inCoalescedFeedScroll)
         let trimmed = hasOlderOutput
         // Older output is read back from disk as the user scrolls to the top (no visible break) —
         // only then: the view placed there by Tether (⌘↑, a find) or output trimming the top of
@@ -2097,7 +2515,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// Counts the current terminal buffer only. Internal feed/reflow paths use this rather than
     /// `bufferLineCount`, whose public contract is to first make queued output observable.
-    private func unflushedBufferLineCount() -> Int {
+    func unflushedBufferLineCount() -> Int {
         let t = getTerminal()
         var lo = t.buffer.totalLinesTrimmed, hi = lo + 4_000_000
         while lo < hi {   // first invariant row without a line
@@ -2160,6 +2578,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             findSession.changedFrom = nil
             findBufferChanged()
         }
+        scrollerNeedsUpdate(fast: true)
     }
 
     /// The cursor's row in the buffer (scrollback and screen), wherever the view is scrolled.
@@ -2167,7 +2586,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// Lines as the program wrote them (wrapped rows joined) from the top of the buffer to the
     /// cursor: as many as the recording's last lines that hold what memory holds.
-    var linesUpToCursor: Int {
+    private var displayedLinesUpToCursor: Int {
         // Asked on every scroller update and drag step: counted again only when the text changed.
         let key = textKey
         if let cachedLinesUpToCursor, cachedLinesUpToCursor.key == key { return cachedLinesUpToCursor.value }
@@ -2180,7 +2599,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     private func countLinesUpToCursor() -> Int {
         let t = getTerminal()
         let first = t.buffer.totalLinesTrimmed
-        let last = first + cursorRowInBuffer
+        let last = first + displayedCursorRowInBuffer
         var count = 0
         var row = first
         while row <= last, let line = t.getScrollInvariantLine(row: row) {
@@ -2190,11 +2609,30 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         return count
     }
 
+    /// Complete lines above the cursor's without draining queued output (used by history browsing
+    /// so scrolling past an edge never blocks on a streaming live backlog).
+    var displayedLinesAboveCursor: Int { max(displayedLinesUpToCursor - 1, 0) }
+
     /// Complete lines above the cursor's: the recording's last line breaks before its end.
-    var linesAboveCursor: Int { max(linesUpToCursor - 1, 0) }
+    var linesAboveCursor: Int {
+        if cachedLinesUpToCursor?.key != textKey { flushHiddenOutput() }
+        return max(displayedLinesUpToCursor - 1, 0)
+    }
+
+    private var displayedCursorRowInBuffer: Int {
+        unflushedBufferLineCount() - getTerminal().rows + getTerminal().getCursorLocation().y
+    }
+
+    /// Paint geometry describes the rows already on screen, even while more output is queued.
+    var displayedRowsPerLine: Double {
+        max(1, Double(displayedCursorRowInBuffer + 1) / Double(max(displayedLinesUpToCursor, 1)))
+    }
 
     /// Rows a line takes here (long lines wrap), at least 1.
-    var rowsPerLine: Double { max(1, Double(cursorRowInBuffer + 1) / Double(max(linesUpToCursor, 1))) }
+    var rowsPerLine: Double {
+        flushHiddenOutput()
+        return displayedRowsPerLine
+    }
 
     /// Rows a terminal holds at most while scrolled back: `historyMaxLines`, within a memory
     /// budget (a row costs about 24 bytes per column).
@@ -2223,7 +2661,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     private var releaseHistory: DispatchWorkItem?
 
     /// What is on screen: the history while browsing, else this terminal.
-    public var displayedTerminal: TerminalView { isBrowsingHistory ? history! : self }
+    public var displayedTerminal: TerminalView { isBrowsingHistory ? history!.displayedPage : self }
 
     private func makeHistory() -> HistoryTerminalView {
         if let history { return history }
@@ -2251,7 +2689,15 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     private func setBrowsing(_ on: Bool) {
         guard let history, history.isHidden == on else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         history.isHidden = !on
+        if !on {
+            let needsLiveRedraw = dirtyWhileBrowsing || heldDirty != nil
+            dirtyWhileBrowsing = false
+            if needsLiveRedraw { commitDisplay(bounds) }
+        }
+        CATransaction.commit()
         releaseHistory?.cancel()
         if !on {
             if window?.firstResponder === history { window?.makeFirstResponder(self) }
@@ -2264,7 +2710,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
         }
         onBrowsingHistory?(on)
-        scrollerNeedsUpdate()
+        scrollerNeedsUpdate(fast: true)
         // The find's boxes for memory sit above the history view: hidden while it is shown, and
         // back over this terminal's text when it goes.
         drawFind()
@@ -2280,6 +2726,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             }
             return
         }
+        history.teardown()
         history.removeFromSuperview()
         self.history = nil
     }
@@ -2293,16 +2740,22 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         guard hasHistoryOnDisk, hasOlderOutput, t.buffer.yDisp == 0, !isAlternateScreen,
               !historyLoadQueued, history?.loading != true else { return }
         historyLoadQueued = true
+        let generation = browseGeneration
         let wait = NSEvent.pressedMouseButtons != 0 ? 0.25 : max(0, historyRetryAfter - ProcessInfo.processInfo.systemUptime)
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self else { return }
-            self.historyLoadQueued = false
+            guard generation == self.browseGeneration else { self.historyLoadQueued = false; return }
             if NSEvent.pressedMouseButtons != 0 || ProcessInfo.processInfo.systemUptime < self.historyRetryAfter {
+                self.historyLoadQueued = false
                 self.requestOlderHistory()      // still dragging, or waiting: again shortly
                 return
             }
-            guard self.getTerminal().buffer.yDisp == 0 else { return }     // scrolled away meanwhile
-            self.loadOlderHistory()
+            self.afterPendingOutput { [weak self] active in
+                guard let self else { return }
+                self.historyLoadQueued = false
+                guard active, generation == self.browseGeneration, self.getTerminal().buffer.yDisp == 0 else { return }
+                self.loadOlderHistory()
+            }
         }
     }
 
@@ -2353,12 +2806,19 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         historyJump = nil
         clearCommandSelection()      // it was shown there
         findSession?.queuedEarlier = nil
-        setBrowsing(false)
+        // Position the live terminal before hiding the history view so the seam never flashes
+        // the live terminal's previous scroll offset for a frame.
+        placingView = true
         if let row { scrollTo(row: row) } else { scrollToBottom() }
+        placingView = false
+        dirtyWhileBrowsing = true
+        setBrowsing(false)
     }
 
     /// Back to the live end at once (typing, *Back to Live*).
     public func returnToLive() {
+        revealGeneration &+= 1
+        pendingWindowReveal = nil
         // A part of the recording still being read is not shown when it arrives.
         browseGeneration &+= 1
         pendingScrollLine = nil
@@ -2380,11 +2840,15 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     func relieveMemory() {
         cachedScrollback = nil
         cachedLogical = nil
+        if pendingOutputStart == pendingOutput.count {
+            pendingOutput.removeAll(keepingCapacity: false)
+            pendingOutputStart = 0
+        }
         discardHistory()
         guard window == nil else { return }
         shrinkWhileHidden?.cancel()
         shrinkWhileHidden = nil
-        shrinkHidden()
+        shrinkHidden(force: true)
     }
 
     /// Shows the recording around byte `offset` of its output (a search result in earlier output):
@@ -2456,11 +2920,11 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             pendingScrollLine = nil
             scrollHistory(toLine: line)
         }
-        scrollerNeedsUpdate()
+        scrollerNeedsUpdate(fast: true)
     }
 
     /// The history view was scrolled.
-    func historyScrolled() { scrollerNeedsUpdate() }
+    func historyScrolled() { scrollerNeedsUpdate(fast: true) }
 
     /// A part of the recording could not be shown: what waited for it is let go of (or tried now).
     func historyLoadFailed() {
@@ -2485,12 +2949,15 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     let historyScroller = HistoryScroller()
     /// The session line number of this terminal's first line in memory (from the last update).
     private var liveFirstLine = 0
+    /// Lines removed by quota pruning of oldest recording parts (0 while part 1 still exists).
+    private var removedSessionLines = 0
     var liveFirstLineForMarks: Int { liveFirstLine }
     /// Where the scroller was dragged while a part of the recording was being read: shown next.
     private var pendingScrollLine: Int?
     /// Counts scroller moves, so a read that finishes after a later move is not shown.
     private var scrollGeneration = 0
-    private var scrollerUpdateQueued = false
+    private var scrollerUpdateWork: DispatchWorkItem?
+    private var scrollerUpdateIsSlow = false
 
     private func installHistoryScroller() {
         HistoryScroller.hideNativeScroller(of: self)
@@ -2503,13 +2970,33 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             historyScroller.widthAnchor.constraint(equalToConstant: HistoryScroller.width),
         ])
         historyScroller.onScroll = { [weak self] line in self?.scrollHistory(toLine: line) }
+        historyScroller.onScrollEnded = { [weak self] in self?.scrollerNeedsUpdate(fast: true) }
+        historyScroller.onWheel = { [weak self] event in
+            guard let self else { return }
+            if self.isBrowsingHistory, let h = self.history {
+                if !h.holdsWheel(event) { h.scrollWheel(with: event) }
+            } else {
+                self.scrollWheel(with: event)
+            }
+        }
     }
 
-    /// The scroller follows scrolling and output, a few times a second at most.
-    func scrollerNeedsUpdate() {
-        guard window != nil, !scrollerUpdateQueued else { return }
-        scrollerUpdateQueued = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.updateHistoryScroller() }
+    /// The scroller follows scrolling smoothly (16 ms) while throttling streaming updates (200 ms)
+    /// when `hasOlderOutput` requires scanning scrollback lines after text changes.
+    func scrollerNeedsUpdate(fast: Bool = false) {
+        guard window != nil else { return }
+        let needsLineScan = !fast && hasOlderOutput && !isBrowsingHistory && cachedLinesUpToCursor?.key != textKey
+        if scrollerUpdateWork != nil {
+            // A scroll or browsing transition upgrades a pending 200 ms streaming timer to 16 ms.
+            guard !needsLineScan, scrollerUpdateIsSlow else { return }
+            scrollerUpdateWork?.cancel()
+            scrollerUpdateWork = nil
+        }
+        scrollerUpdateIsSlow = needsLineScan
+        let delay: TimeInterval = needsLineScan ? 0.2 : 0.016
+        let work = DispatchWorkItem { [weak self] in self?.updateHistoryScroller() }
+        scrollerUpdateWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// The index of the recording, when it says exactly where lines are.
@@ -2525,23 +3012,69 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     var sessionScaleIndex: RecordingIndex? { hasOlderOutput ? exactIndex : nil }
 
     func updateHistoryScroller() {
-        scrollerUpdateQueued = false
+        scrollerUpdateWork?.cancel()
+        scrollerUpdateWork = nil
+        scrollerUpdateIsSlow = false
         let t = getTerminal()
+        // Never read `history.topLine` while `feedSlices` is half-way through replacing its buffer:
+        // its `yDisp` sweeps from 0 against the old chunk's `rowLines`.
+        if isBrowsingHistory, let h = history, h.feeding { return }
         // A full-screen program's screen, nothing older than memory, or no index: the scroller
-        // stands for what is in memory.
+        // stands for what is in memory (or the history chunk itself while browsing without an index).
         guard !isAlternateScreen || isBrowsingHistory, let index = sessionScaleIndex else {
-            // The scroller may briefly trail a paced output queue.  It must never synchronously
-            // drain that queue just to update its thumb while a coding agent is streaming.
-            historyScroller.set(total: unflushedBufferLineCount(), top: t.buffer.yDisp, visible: t.rows)
+            removedSessionLines = 0
+            if isBrowsingHistory, let h = history {
+                let ht = h.getTerminal()
+                historyScroller.set(total: h.bufferRows, top: ht.buffer.yDisp, visible: ht.rows)
+            } else {
+                // The scroller may briefly trail a paced output queue.  It must never synchronously
+                // drain that queue just to update its thumb while a coding agent is streaming.
+                historyScroller.set(total: unflushedBufferLineCount(), top: t.buffer.yDisp, visible: t.rows)
+            }
             return
         }
+        let prevLiveFirst = liveFirstLine
+        let prevVisible = historyScroller.visible
         let total = index.lines + 1
-        let rpl = rowsPerLine
-        liveFirstLine = max(total - linesUpToCursor, 0)
-        if isBrowsingHistory, let h = history, let top = h.topLine {
-            historyScroller.set(total: total, top: top, visible: h.visibleLines ?? Int(Double(t.rows) / h.rowsPerLine))
+        let rpl = displayedRowsPerLine
+        let base = history?.indexBase ?? 0
+        removedSessionLines = base > 0 ? min(Int(index.line(near: base)), max(total - 1, 0)) : 0
+        let effectiveTotal = max(total - removedSessionLines, 1)
+        let fallbackLiveFirst = max(total - displayedLinesUpToCursor, removedSessionLines)
+        if let h = history, h.reaches(liveTop: linesDropped), let seamLine = h.liveSeamSessionLine {
+            // Anchor the live/history seam to the same recording line on both sides so crossing
+            // `yDisp == 0` never teleports the thumb after inline redraws.
+            liveFirstLine = min(max(Int(seamLine), removedSessionLines), total - 1)
         } else {
-            historyScroller.set(total: total, top: liveFirstLine + Int(Double(t.buffer.yDisp) / rpl), visible: Int(Double(t.rows) / rpl))
+            liveFirstLine = fallbackLiveFirst
+        }
+        let stableKnobVisible = max(Int((Double(t.rows) / max(rpl, 1)).rounded()), 1)
+        if isBrowsingHistory, let h = history {
+            h.ensureRowLines()
+            if let top = h.topLine {
+                let logicalVisible = h.visibleLines ?? max(Int(Double(t.rows) / max(h.rowsPerLine, 1)), 1)
+                historyScroller.set(total: effectiveTotal, top: max(top - removedSessionLines, 0),
+                                    visible: logicalVisible, knobVisible: min(stableKnobVisible, logicalVisible))
+            } else {
+                let ht = h.getTerminal()
+                historyScroller.set(total: h.bufferRows, top: ht.buffer.yDisp, visible: ht.rows)
+            }
+        } else {
+            let visible = max(Int(Double(t.rows) / rpl), 1)
+            let liveStart = max(liveFirstLine - removedSessionLines, 0)
+            let maxTop = max(effectiveTotal - visible, liveStart)
+            let maxScrollback = max(unflushedBufferLineCount() - t.rows, 0)
+            let top: Int
+            if maxScrollback > 0 {
+                let frac = min(max(Double(t.buffer.yDisp) / Double(maxScrollback), 0), 1)
+                top = liveStart + Int((Double(maxTop - liveStart) * frac).rounded())
+            } else {
+                top = maxTop
+            }
+            historyScroller.set(total: effectiveTotal, top: top, visible: visible, knobVisible: visible)
+        }
+        if findSession != nil, (liveFirstLine != prevLiveFirst || historyScroller.visible != prevVisible) {
+            drawFind()
         }
     }
 
@@ -2554,38 +3087,69 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// Shows the session from line `target` at the top: from memory when it is there, otherwise read
     /// from the recording (while one part is read, the latest position asked for comes next).
     func scrollHistory(toLine target: Int) {
+        noteUserInput()
         guard let index = sessionScaleIndex else {
-            // The scroller stands for memory: its rows (leaving a view of the recording, if one is up).
-            if isBrowsingHistory { leaveHistory(scrollTo: max(target, 1)) } else { scrollTo(row: target) }
+            // Without a session index, scroll whichever buffer the scroller currently stands for.
+            if isBrowsingHistory, let h = history {
+                if !h.feeding { h.placeView(row: target); scrollerNeedsUpdate(fast: true) }
+            } else {
+                scrollTo(row: target)
+            }
             return
         }
+        if scrollerUpdateWork != nil {
+            let total = index.lines + 1
+            if let h = history, h.reaches(liveTop: linesDropped), let seamLine = h.liveSeamSessionLine {
+                liveFirstLine = min(max(Int(seamLine), removedSessionLines), total - 1)
+            } else {
+                liveFirstLine = max(total - displayedLinesUpToCursor, removedSessionLines)
+            }
+        }
+        let sessionTarget = target + removedSessionLines
         scrollGeneration &+= 1
+        let rows = getTerminal().rows
+        // Dragging back into live memory works immediately without waiting for an in-flight read.
+        if sessionTarget >= liveFirstLine {
+            pendingScrollLine = nil
+            browseGeneration &+= 1
+            let maxScrollback = max(unflushedBufferLineCount() - rows, 0)
+            let visible = max(Int(Double(rows) / displayedRowsPerLine), 1)
+            let span = max(index.lines + 1 - visible - liveFirstLine, 1)
+            let frac = min(max(Double(sessionTarget - liveFirstLine) / Double(span), 0), 1)
+            let row = Int((Double(maxScrollback) * frac).rounded())
+            if isBrowsingHistory { leaveHistory(scrollTo: max(row, 1)) } else { scrollTo(row: row) }
+            scrollerNeedsUpdate(fast: true)
+            return
+        }
         // A part is being read: the latest position (wherever it is) is shown once it is there.
         if history?.loading == true { pendingScrollLine = target; return }
         pendingScrollLine = nil
-        let rows = getTerminal().rows
-        if target >= liveFirstLine {
-            let row = Int(Double(target - liveFirstLine) * rowsPerLine)
-            if isBrowsingHistory { leaveHistory(scrollTo: max(row, 1)) } else { scrollTo(row: row) }
-            scrollerNeedsUpdate()
-            return
-        }
         // Already in the part shown.
-        if isBrowsingHistory, let h = history, !h.loading, let first = h.firstLine, target >= first {
-            let invariant = h.row(ofSessionLine: Double(target)) ?? (Int(Double(target - first) * h.rowsPerLine) + h.firstRow)
-            let row = invariant - h.getTerminal().buffer.totalLinesTrimmed
-            if row >= 0, row <= h.bufferRows - rows {
-                h.scrollTo(row: row)
-                scrollerNeedsUpdate()
-                return
+        if isBrowsingHistory, let h = history, !h.loading, !h.feeding {
+            h.ensureRowLines()
+            let invariant: Int?
+            if h.hasRowLines {
+                invariant = h.row(ofSessionLine: Double(sessionTarget))
+            } else if let first = h.firstLine, sessionTarget >= first {
+                invariant = Int(Double(sessionTarget - first) * h.rowsPerLine) + h.firstRow
+            } else {
+                invariant = nil
+            }
+            if let invariant {
+                let row = invariant - h.getTerminal().buffer.totalLinesTrimmed
+                if row >= 0, row <= h.bufferRows - rows {
+                    h.placeView(row: row)
+                    scrollerNeedsUpdate(fast: true)
+                    return
+                }
             }
         }
         guard !isAlternateScreen || isBrowsingHistory, historyReader != nil else { return }
         let h = makeHistory()
-        let checkpoint = index.checkpoint(forLine: target)
+        let checkpoint = index.checkpoint(forLine: sessionTarget)
         let generation = scrollGeneration
         let asked = browseGeneration
-        h.show(offset: checkpoint.offset, indexed: true, skipLines: target - checkpoint.line, atTop: true) { [weak self] _ in
+        h.show(offset: checkpoint.offset, indexed: true, skipLines: max(sessionTarget - checkpoint.line, 0), atTop: true) { [weak self] _ in
             // Only if nothing was asked since (the scroller moved on, into memory perhaps).
             guard let self, self.scrollGeneration == generation, self.pendingScrollLine == nil,
                   self.browseGeneration == asked else { return }
@@ -2616,13 +3180,31 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
                 view = v.superview
             }
             if let terminal = view as? TetherTerminalView {
-                terminal.lastWheel = ProcessInfo.processInfo.systemUptime    // the user scrolling this terminal
-                terminal.dropStaleMouseTracking()
-                // After SwiftTerm has handled the step (the view may just have reached an edge).
-                let up = event.scrollingDeltaY > 0
-                DispatchQueue.main.async { if up { terminal.requestOlderHistory() } else { terminal.requestNewerHistory() } }
+                if terminal.isBrowsingHistory, let history = terminal.history, history.holdsWheel(event) { return nil }
+                terminal.willHandleWheel(up: event.scrollingDeltaY > 0)
             }
             return event
+        }
+    }
+
+    /// Check the native handler's result on the next main turn. When it moved this viewport,
+    /// hand the pending rectangle to AppKit for its next display pass without another timer.
+    func willHandleWheel(up: Bool) {
+        revealGeneration &+= 1
+        lastWheel = ProcessInfo.processInfo.systemUptime
+        dropStaleMouseTracking()
+        let liveRow = isBrowsingHistory || isAlternateScreen ? nil : getTerminal().buffer.yDisp
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let liveRow, !self.isBrowsingHistory, !self.isAlternateScreen,
+               liveRow != self.getTerminal().buffer.yDisp {
+                self.lastUserInputAt = ProcessInfo.processInfo.systemUptime
+                if self.heldDirty != nil, self.window?.isVisible == true {
+                    self.heldFlush?.cancel()
+                    self.flushHeldDisplay()
+                }
+            }
+            if up { self.requestOlderHistory() } else { self.requestNewerHistory() }
         }
     }
 

@@ -74,7 +74,7 @@ public final class ScreenText {
 
     /// Feeds output; returns the lines finished by it.
     public func feed(_ bytes: some Sequence<UInt8>) -> [String] {
-        let chunk = Array(bytes)
+        let chunk = ScrollbackRule.neutralizeSynchronizedOutput(Array(bytes))
         carry.append(contentsOf: images.filter(chunk[...]))
         // Up to the last line break (or everything, past 1 MB without one).
         guard let cut = carry.lastIndex(of: 0x0a).map({ $0 + 1 }) ?? (carry.count > 1 << 20 ? carry.count : nil) else { return [] }
@@ -247,7 +247,7 @@ public final class ScreenText {
         let cursor = cursorRow
         var out: [String] = []
         while next < cursor, let line = terminal.getScrollInvariantLine(row: next) {
-            out += row(line)
+            row(line, into: &out)
             next += 1
         }
         return out
@@ -271,7 +271,7 @@ public final class ScreenText {
         let screenTop = known - terminal.rows
         var out: [String] = []
         while next < screenTop, let line = terminal.getScrollInvariantLine(row: next) {
-            out += row(line)
+            row(line, into: &out)
             next += 1
         }
         return out
@@ -285,7 +285,7 @@ public final class ScreenText {
         while last >= next, let line = terminal.getScrollInvariantLine(row: last), ScrollbackRule.isBlank(line) { last -= 1 }
         var out: [String] = []
         while next <= last, let line = terminal.getScrollInvariantLine(row: next) {
-            out += row(line)
+            row(line, into: &out)
             next += 1
         }
         next = known
@@ -293,7 +293,7 @@ public final class ScreenText {
     }
 
     /// One row: continues the open line when it is a wrapped continuation, else closes it.
-    private func row(_ line: BufferLine) -> [String] {
+    private func row(_ line: BufferLine, into out: inout [String]) {
         // Untrimmed, so a wrapped line joins with the spaces it had at the edge; `accept` trims the
         // end. Wide characters (CJK, emoji) take two cells but are one character.
         let t = terminal
@@ -301,17 +301,22 @@ public final class ScreenText {
         if text.contains("\0") { text = text.replacingOccurrences(of: "\0", with: " ") }
         if line.isWrapped, let o = open {
             open = o + text
-            return []
+            return
         }
-        let closed = open.map(accept) ?? []
+        if let closed = open { accept(closed, into: &out) }
         open = text
-        return closed
     }
 
     // MARK: Repeats after a clear
 
     /// A finished line: kept, unless it is part of a run that repeats earlier lines after a clear.
     private func accept(_ raw: String) -> [String] {
+        var out: [String] = []
+        accept(raw, into: &out)
+        return out
+    }
+
+    private func accept(_ raw: String, into out: inout [String]) {
         var text = raw
         if text.last == " " {
             let bytes = text.utf8
@@ -326,32 +331,38 @@ public final class ScreenText {
                 candidate = (still, c.held + [text])
                 let c = candidate!
                 if c.held.count >= Self.repeatRun { afterClear = false }   // a real repeat: keep skipping
-                return []
+                return
             }
             // The run ended: dropped only when it was a redraw (see `isRedraw`), else kept.
-            let out = isRedraw(c) ? [] : c.held
+            let kept = isRedraw(c) ? [] : c.held
             candidate = nil
-            return out.flatMap(remember) + start(text)
+            for item in kept { remember(item, into: &out) }
+            start(text, into: &out)
+            return
         }
-        return start(text)
+        start(text, into: &out)
     }
 
-    private func start(_ text: String) -> [String] {
+    private func start(_ text: String, into out: inout [String]) {
         // Each place the line was seen (the most recent few) may be where the repeat starts: a
         // frame's common first line (a box border) is in many.
         if afterClear, !text.isEmpty, let positions = recentIndex[text]?.suffix(16), !positions.isEmpty {
             afterClear = false
             candidate = (Array(positions), [text])
-            return []
+            return
         }
         if !text.isEmpty { afterClear = false }
-        return remember(text)
+        remember(text, into: &out)
     }
 
     private func flushCandidate() -> [String] {
         guard let c = candidate else { return [] }
         candidate = nil
-        return isRedraw(c) ? [] : c.held.flatMap(remember)
+        if isRedraw(c) { return [] }
+        var out: [String] = []
+        out.reserveCapacity(c.held.count)
+        for item in c.held { remember(item, into: &out) }
+        return out
     }
 
     /// A program redrawing everything after a clear prints again, in order, what was there up to
@@ -364,7 +375,7 @@ public final class ScreenText {
         return c.positions.contains { $0 + c.held.count >= end - Self.redrawSlack }
     }
 
-    private func remember(_ text: String) -> [String] {
+    private func remember(_ text: String, into out: inout [String]) {
         recentIndex[text, default: []].append(dropped + recent.count)
         recent.append(text)
         if recent.count > Self.window * 2 {
@@ -376,7 +387,7 @@ public final class ScreenText {
                 return kept.isEmpty ? nil : kept
             }
         }
-        return [text]
+        out.append(text)
     }
 
     private final class Sink: TerminalDelegate {

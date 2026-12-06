@@ -12,6 +12,8 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
     var revealFraction: Double = 0
     private var theme: TerminalTheme
 
+    private var metricsScale: CGFloat = 1
+
     public override init(frame: CGRect) {
         let settings = SettingsStore.shared.settings
         theme = TerminalTheme.resolve(settings, appearance: NSApp.effectiveAppearance)
@@ -23,6 +25,7 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
         // program may have turned on mouse reporting, which would otherwise swallow the wheel).
         scrollerStyle = .legacy
         allowMouseReporting = false
+        metricsScale = NSScreen.main?.backingScaleFactor ?? 1
         applyTheme()
         getTerminal().registerOscHandler(code: 7771) { _ in }   // Tether's markers in the recording
     }
@@ -35,6 +38,10 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
         nativeForegroundColor = theme.foreground
         nativeBackgroundColor = theme.background
         selectedTextBackgroundColor = theme.selection
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = theme.background.cgColor
+        needsDisplay = true
     }
 
     public override func menu(for event: NSEvent) -> NSMenu? {
@@ -84,20 +91,38 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
         applyTheme()
     }
 
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateMetricsForScale()
+    }
+
+    private func updateMetricsForScale() {
+        guard let scale = window?.backingScaleFactor, scale != metricsScale else { return }
+        metricsScale = scale
+        let size = frame.size
+        let currentFont = font
+        setFrameSize(.zero)
+        font = currentFont
+        setFrameSize(size)
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateMetricsForScale()
         guard window != nil, let data = pending else { return }
         pending = nil
         // Wait one runloop so the view has its final size before replaying.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.replay([UInt8](data)[...])
-            // Leave a full-screen program's screen (where there is no scrollback), stop any mouse
-            // reporting it turned on, and hide the replay's cursor.
-            self.feed(byteArray: Array("\u{1b}[?1049l\u{1b}[?1047l\u{1b}[?47l\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[r\u{1b}[?25l".utf8)[...])
-            self.fitToView()
-            self.scrollTo(row: Int.max / 2)
-            self.revealPending()
+            self.replayChunked([UInt8](data)) { [weak self] in
+                guard let self else { return }
+                // Leave a full-screen program's screen (where there is no scrollback), stop any mouse
+                // reporting or synchronized output it turned on, and hide the replay's cursor.
+                self.feed(byteArray: Array("\u{1b}[?1049l\u{1b}[?1047l\u{1b}[?47l\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[?1016l\u{1b}[?2026l\u{1b}[r\u{1b}[?25l".utf8)[...])
+                self.fitToView()
+                self.scrollTo(row: Int.max / 2)
+                self.revealPending()
+            }
         }
     }
 
@@ -111,8 +136,57 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
     /// column), and at least what it always held.
     public static func maxLines(cols: Int) -> Int { max(100_000, (256 << 20) / (max(cols, 20) * 24 + 160)) }
 
+    /// Feeds small transcripts synchronously in one turn, and yields between 512 KiB / 8 ms slices
+    /// on large transcripts (up to 16 MB) so opening Full History never freezes the app.
+    private func replayChunked(_ raw: [UInt8], completion: @escaping () -> Void) {
+        let filtered = ImageSequenceFilter.filtered(raw)
+        if filtered.count <= 512 << 10 {
+            replayFiltered(filtered[...])
+            completion()
+            return
+        }
+        let lines = filtered.withUnsafeBufferPointer { b in b.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) } }
+        let t = getTerminal()
+        if lines + t.rows > t.options.scrollback { t.changeScrollback(min(lines + t.rows + 1_000, Self.maxLines(cols: t.cols))) }
+        let mayClear = SettingsStore.shared.settings.programsMayClearScrollback
+        let keepRedraws = SettingsStore.shared.settings.keepRedrawnFrames
+        var context = ScrollbackRule.Context(keepRedraws: keepRedraws, readsMarkers: true)
+        var rest = filtered[...]
+        if let (_, first) = SizeMarker.find(in: rest) { resizeForReplay(first) }
+        func step() {
+            guard window != nil else { return }
+            let startTime = DispatchTime.now().uptimeNanoseconds
+            while !rest.isEmpty {
+                let sliceEnd = min(rest.startIndex + (256 << 10), rest.endIndex)
+                var chunk = rest[rest.startIndex..<sliceEnd]
+                // Avoid cutting right inside a SizeMarker sequence when slicing.
+                if sliceEnd < rest.endIndex, let nl = chunk.lastIndex(of: 0x0a), nl > chunk.startIndex {
+                    chunk = rest[rest.startIndex...nl]
+                }
+                var piece = chunk
+                while let (range, size) = SizeMarker.find(in: piece) {
+                    feedKeepingScrollback(piece[piece.startIndex..<range.lowerBound], programsMayClear: mayClear, context: &context)
+                    resizeForReplay(size)
+                    piece = piece[range.upperBound...]
+                }
+                feedKeepingScrollback(piece, programsMayClear: mayClear, context: &context)
+                rest = rest[chunk.endIndex...]
+                if DispatchTime.now().uptimeNanoseconds - startTime >= 8_000_000 { break }
+            }
+            if rest.isEmpty {
+                completion()
+            } else {
+                DispatchQueue.main.async { [weak self] in guard self != nil else { return }; step() }
+            }
+        }
+        step()
+    }
+
     func replay(_ bytes: ArraySlice<UInt8>) {
-        let bytes = ImageSequenceFilter.filtered(Array(bytes))[...]
+        replayFiltered(ImageSequenceFilter.filtered(Array(bytes))[...])
+    }
+
+    private func replayFiltered(_ bytes: ArraySlice<UInt8>) {
         // Room for every line of what is shown, however long the session was: a transcript is for
         // reading all of it (its slice is bounded in bytes, `RecordingReader.tailMaxBytes`).
         let lines = bytes.withUnsafeBufferPointer { b in b.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) } }
@@ -140,9 +214,12 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
 
     /// Back to the window's size once replayed (long lines reflow to it).
     private func fitToView() {
-        guard let size = viewSize else { return }
+        guard viewSize != nil else { return }
         viewSize = nil
-        getTerminal().resize(cols: size.cols, rows: size.rows)
+        let current = frame.size
+        if current.width >= 40, current.height >= 20 {
+            super.setFrameSize(current)
+        }
     }
 
     private func revealPending() {
@@ -159,7 +236,7 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
         guard let best = rows.min(by: { abs(Double($0) / Double(total) - revealFraction) < abs(Double($1) / Double(total) - revealFraction) })
         else { return }
         scrollTo(row: max(best - t.rows / 3, 0))
-        selection.setSelection(start: Position(col: 0, row: best), end: Position(col: t.cols - 1, row: best))
+        selection.setSelection(start: Position(col: 0, row: best), end: Position(col: t.cols, row: best))
         needsDisplay = true
     }
 

@@ -70,8 +70,8 @@ final class FileTabStore {
     /// Remembers the current directory of every tab (called before quitting).
     func saveDirectories() {
         for (id, b) in browsers where !b.directory.isEmpty { tabs[id]?.path = b.directory }
-        save()
+        store.save(Array(tabs.values))
     }
 
-    private func save() { store.save(Array(tabs.values)) }
+    private func save() { store.saveSoon(Array(tabs.values)) }
 }

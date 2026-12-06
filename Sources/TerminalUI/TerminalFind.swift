@@ -28,6 +28,7 @@ public struct TerminalFindStatus: Equatable, Sendable {
     /// More matches than `TerminalFindSession.limit` exist: `total` is a lower bound.
     public var limited = false
     public var invalidPattern = false
+    public var timedOut = false
     /// Row of the current match within the history, 0…1 from the top (nil without one).
     public var position: Double?
     /// Earlier output (in the recording) is still being searched: more may come.
@@ -50,6 +51,9 @@ final class TerminalFindSession {
     var current: Int?
     let overlay = FindOverlay()
     var rescanScheduled = false
+    var memoryTask: Task<Void, Never>?
+    var rescanAfterMemory = false
+    var timedOut = false
     /// How long the last scan took, so busy output is scanned less often.
     var scanDuration: TimeInterval = 0
     /// How long the last look through everything took (typing waits for a pause when it is long).
@@ -84,11 +88,21 @@ final class TerminalFindSession {
     }
     /// The next `Earlier.id`.
     var nextEarlierID = 0
-    var earlier: [Earlier] = []
+    var earlier: [Earlier] = [] {
+        didSet { earlierShares = earlier.map(\.share) }
+    }
+    /// Cached `earlier.map(\.share)` so 60–120 Hz scroll events never allocate up to 10k elements per tick.
+    private(set) var earlierShares: [CGFloat] = []
     /// The current match is `earlier[i]` (shown in the history view) rather than one in memory.
     var currentEarlier: Int?
     var earlierTask: Task<Void, Never>?
     var searchingEarlier = false
+
+    deinit {
+        memoryTask?.cancel()
+        earlierTask?.cancel()
+        typing?.cancel()
+    }
     /// How far that look is (0…1), when it has started reading.
     var earlierProgress: Double?
     /// Lines the terminal had dropped when the recording was searched (more dropped since: again,
@@ -132,6 +146,7 @@ extension TetherTerminalView {
     @discardableResult
     public func setFind(_ query: TerminalFindQuery?, anchorRow: Int? = nil, earlierOffset: Int? = nil) -> Bool {
         guard let query else {
+            findSession?.memoryTask?.cancel()
             findSession?.typing?.cancel()
             findSession?.earlierTask?.cancel()
             findSession?.overlay.remove()
@@ -148,6 +163,11 @@ extension TetherTerminalView {
         let previous = findSession.flatMap { s in s.current.map { s.matches[$0] } }
         let session = findSession ?? TerminalFindSession(query: query)
         let slow = findSession != nil && session.fullScanDuration > 0.03
+        session.memoryTask?.cancel()
+        session.memoryTask = nil
+        session.timedOut = false
+        session.waitingStep = nil
+        session.earlierTask?.cancel()
         session.query = query
         findSession = session
         notifyUpdateChanges = true
@@ -173,7 +193,12 @@ extension TetherTerminalView {
         let query = session.query
         session.regex = query.term.isEmpty ? nil
             : try? BufferSearch.regex(query.term, isRegex: query.isRegex, caseSensitive: query.caseSensitive, wholeWord: query.wholeWord)
-        scanFind(everything: true)
+        scanFind(everything: true) { [self] in
+            finishFind(session, previous: previous, anchorRow: anchorRow, earlierOffset: earlierOffset)
+        }
+    }
+
+    private func finishFind(_ session: TerminalFindSession, previous: BufferMatch?, anchorRow: Int?, earlierOffset: Int?) {
         session.currentEarlier = nil
         history?.selection.selectNone()
         // A result in the recording, or the term changed while browsing it: the place there is kept
@@ -184,6 +209,13 @@ extension TetherTerminalView {
             session.pendingEarlier = (nil, true)
         } else {
             session.pendingEarlier = nil
+        }
+        if session.timedOut {
+            session.current = nil
+            session.earlierTask?.cancel()
+            drawFind()
+            reportFind()
+            return
         }
         searchRecordingForFind(restart: true)
         if session.pendingEarlier != nil {
@@ -228,6 +260,7 @@ extension TetherTerminalView {
     public func findStep(forward: Bool) {
         flushPendingFind()
         guard let s = findSession else { NSSound.beep(); return }
+        if s.memoryTask != nil { s.waitingStep = forward; return }
         if s.matches.isEmpty && s.earlier.isEmpty {
             // Still looking through the recording: the step is taken when a match turns up.
             if s.searchingEarlier { s.waitingStep = forward } else { NSSound.beep() }
@@ -262,12 +295,13 @@ extension TetherTerminalView {
             applyFind(s, previous: s.current.map { s.matches[$0] }, anchorRow: nil, earlierOffset: nil)
         } else if s.rescanScheduled, s.regex != nil, s.currentEarlier == nil, s.pendingEarlier == nil {
             let previous = s.current.map { s.matches[$0] }
-            scanFind()
-            if let previous, !s.matches.isEmpty {
-                let i = FindOverlay.firstIndex(in: s.matches, atOrAfter: previous.row)
-                s.current = s.matches.firstIndex(of: previous) ?? (s.matches.indices.contains(i) ? i : s.matches.count - 1)
-            } else {
-                s.current = s.matches.isEmpty ? nil : s.matches.count - 1
+            scanFind {
+                if let previous, !s.matches.isEmpty {
+                    let i = FindOverlay.firstIndex(in: s.matches, atOrAfter: previous.row)
+                    s.current = s.matches.firstIndex(of: previous) ?? (s.matches.indices.contains(i) ? i : s.matches.count - 1)
+                } else {
+                    s.current = s.matches.isEmpty ? nil : s.matches.count - 1
+                }
             }
         }
     }
@@ -283,7 +317,7 @@ extension TetherTerminalView {
                   now - s.earlierSearchedAt >= TerminalFindSession.researchInterval else { return }
         }
         s.earlierTask?.cancel()
-        if restart { s.earlier = []; s.currentEarlier = nil; s.lastEarlierPick = nil; s.waitingStep = nil; s.recordingUnreadable = false }
+        if restart { s.earlier = []; s.currentEarlier = nil; s.lastEarlierPick = nil; s.recordingUnreadable = false }
         guard let regex = s.regex, hasOlderOutput, hasHistoryOnDisk, let reader = historyReader else {
             s.searchingEarlier = false
             applyPendingEarlier()
@@ -297,8 +331,10 @@ extension TetherTerminalView {
         s.earlierTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(restart ? 350 : 0))
             guard !Task.isCancelled, let self else { return }
-            // Where memory starts in the recording is found by its first lines, as Search does.
+            // Where memory starts in the recording is found by its first lines, without copying
+            // or double-decoding the entire scrollback buffer.
             let (skip, head) = self.memoryLinesForFind()
+            guard !Task.isCancelled else { return }
             // The recording made current; the search itself is a child task, so it stops when
             // this one is cancelled (a new term, the find bar closed).
             let target: RecordingSnapshot? = await withCheckedContinuation { done in
@@ -322,18 +358,27 @@ extension TetherTerminalView {
                         }
                         return all
                     }
-                    // From the end back: the matches nearest memory come first, put in front of
-                    // those shown (counted, marked and stepped to before the search ends).
-                    var all: [TerminalFindSession.Earlier] = []
-                    let complete = (try? SearchEngine.findBackward(read: { snap.bytes(from: $0, to: $1) }, length: snap.length, regex: regex,
+                    // From the end back: accumulate batches in reverse and flatten once at the end
+                    // (avoids O(K²) array prepending on large recordings).
+                    var batches: [[TerminalFindSession.Earlier]] = []
+                    let complete: Bool
+                    do {
+                        complete = try SearchEngine.findBackward(read: { snap.bytes(from: $0, to: $1) }, length: snap.length, regex: regex,
                                                    memoryLines: skip, memoryHead: head, limit: TerminalFindSession.limit,
                                                    progress: { share in Task { @MainActor in self?.noteRecordingSearched(share, term: term) } }) { batch in
                         let older = earlier(batch)
-                        all = older + all
+                        batches.append(older)
                         if restart { Task { @MainActor in self?.noteEarlierBatch(older, term: term) } }
                         return !Task.isCancelled
-                    }) ?? true
+                        }
+                    } catch is BufferSearch.SearchTimeout {
+                        await self?.noteFindTimeout(term: term)
+                        return []
+                    } catch { return [] }
                     if !complete { Task { @MainActor in self?.noteRecordingUnreadable(term: term) } }
+                    var all: [TerminalFindSession.Earlier] = []
+                    all.reserveCapacity(batches.reduce(0) { $0 + $1.count })
+                    for b in batches.reversed() { all.append(contentsOf: b) }
                     return Array(all.suffix(TerminalFindSession.limit))
                 }
                 return await group.next() ?? []
@@ -412,6 +457,12 @@ extension TetherTerminalView {
         }
     }
 
+    private func noteFindTimeout(term: TerminalFindQuery) {
+        guard let session = findSession, session.query == term else { return }
+        session.timedOut = true
+        reportFind()
+    }
+
     /// Some of the recording could not be read while `term` was looked for there.
     func noteRecordingUnreadable(term: TerminalFindQuery) {
         guard let s = findSession, s.query == term else { return }
@@ -463,12 +514,21 @@ extension TetherTerminalView {
         }
     }
 
+    private func historyMatches(in terminal: Terminal, regex: NSRegularExpression,
+                                limit: Int = TerminalFindSession.limit) -> [BufferMatch] {
+        guard let session = findSession, !session.timedOut else { return [] }
+        guard session.query.isRegex else { return BufferSearch.matches(in: terminal, regex: regex, limit: limit) }
+        return BufferSearch.matches(in: terminal, regex: regex, limit: limit, onTimeout: { [self] in
+            noteFindTimeout(term: session.query)
+        })
+    }
+
     /// The first match in what the history view holds, from the top of the view (else the last one
     /// above it): selected and shown, before the recording's search has said which one it is.
     private func markMatchInView(_ s: TerminalFindSession) {
         guard isBrowsingHistory, let h = history, !h.loading, let regex = s.regex else { return }
         let t = h.getTerminal()
-        let found = BufferSearch.matches(in: t, regex: regex, limit: TerminalFindSession.limit)
+        let found = historyMatches(in: t, regex: regex)
         let trimmed = t.buffer.totalLinesTrimmed
         let top = t.buffer.yDisp + trimmed
         guard let m = found.first(where: { $0.row >= top }) ?? found.last,
@@ -512,7 +572,7 @@ extension TetherTerminalView {
         // pick other lines with the same text, or the same ones again.
         if let last, let place = last.place, let lastIndex = s.earlierIndex(of: last.id), abs(lastIndex - i) == 1 {
             let forward = i > lastIndex
-            if isBrowsingHistory, let h = history, let m = Self.neighbour(in: h, regex: regex, of: place, forward: forward) {
+            if isBrowsingHistory, let h = history, let m = neighbour(in: h, regex: regex, of: place, forward: forward) {
                 showPick(m, in: h, index: i)
                 return
             }
@@ -526,7 +586,7 @@ extension TetherTerminalView {
                     // Whether the part read holds the match: a part holds only so many lines, and
                     // long output between two matches leaves it short of the next one.
                     let holds = h.shown.map { forward ? $0.end >= offset : $0.start <= target.start } ?? false
-                    if let m = Self.neighbour(in: h, regex: regex, of: place, forward: forward) {
+                    if let m = self.neighbour(in: h, regex: regex, of: place, forward: forward) {
                         self.showPick(m, in: h, index: i)
                     } else if !forward, !holds, let first = h.shown?.start, first > 0, span < Self.backSpan << 6, h.row(of: place) != nil {
                         span *= 2
@@ -559,7 +619,7 @@ extension TetherTerminalView {
         if fromMemory, !forward, i == s.earlier.count - 1, !isBrowsingHistory,
            enterHistoryAtSeam(then: { [weak self] h in
                guard let self, let i = self.findSession?.currentEarlier(is: id) else { return }
-               let found = BufferSearch.matches(in: h.getTerminal(), regex: regex, limit: TerminalFindSession.limit)
+               let found = self.historyMatches(in: h.getTerminal(), regex: regex)
                let seam = h.seamRow ?? Int.max
                if let m = found.last(where: { $0.row < seam }) { self.showPick(m, in: h, index: i) } else { self.showEarlierMatch(i) }
            }) {
@@ -577,7 +637,7 @@ extension TetherTerminalView {
         }
         let shown = showRecording(at: start, through: offset) { [weak self] row in
             guard let self, let h = self.history, let i = self.findSession?.currentEarlier(is: id) else { return }
-            let first = start == 0 ? BufferSearch.matches(in: h.getTerminal(), regex: regex, limit: 1).first : nil
+            let first = start == 0 ? self.historyMatches(in: h.getTerminal(), regex: regex, limit: 1).first : nil
             if let m = first ?? self.pick(in: h, regex: regex, target: target, sameLine: sameLine, nth: nth, from: row) {
                 self.showPick(m, in: h, index: i)
             }
@@ -589,10 +649,10 @@ extension TetherTerminalView {
     static let backSpan = 64 * 1024
 
     /// The match after (before) `place` in the history view, when the part shown holds the place.
-    private static func neighbour(in h: HistoryTerminalView, regex: NSRegularExpression, of place: HistoryTerminalView.Place,
+    private func neighbour(in h: HistoryTerminalView, regex: NSRegularExpression, of place: HistoryTerminalView.Place,
                                   forward: Bool) -> BufferMatch? {
         guard let row = h.row(of: place) else { return nil }
-        let found = BufferSearch.matches(in: h.getTerminal(), regex: regex, limit: TerminalFindSession.limit)
+        let found = historyMatches(in: h.getTerminal(), regex: regex)
         func at(_ x: BufferMatch) -> (Int, Int) { (x.row, x.segments.first?.columns.lowerBound ?? 0) }
         return forward ? found.first { at($0) > (row, place.column) } : found.last { at($0) < (row, place.column) }
     }
@@ -603,7 +663,7 @@ extension TetherTerminalView {
     private func pick(in h: HistoryTerminalView, regex: NSRegularExpression, target: TerminalFindSession.Earlier,
                       sameLine: Int, nth: Int, from row: Int) -> BufferMatch? {
         let t = h.getTerminal()
-        let found = BufferSearch.matches(in: t, regex: regex, limit: TerminalFindSession.limit)
+        let found = historyMatches(in: t, regex: regex)
         let want = Substring(target.line)
         var byLine: [(start: Int, matches: [BufferMatch])] = []
         for m in found {
@@ -662,14 +722,14 @@ extension TetherTerminalView {
     /// Output or size changed: matches are found again a moment later (coalesced).
     func findBufferChanged() {
         // Off screen nothing is drawn: the find catches up when the tab is shown (`noteShown`).
-        guard window != nil, let s = findSession, !s.rescanScheduled else { return }
+        guard window != nil, let s = findSession, !s.rescanScheduled, !s.timedOut else { return }
         s.rescanScheduled = true
         let delay = max(0.2, s.scanDuration * 5)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, let s = self.findSession else { return }
             s.rescanScheduled = false
             let previous = s.current.map { s.matches[$0] }
-            self.scanFind()
+            self.scanFind {
             if s.currentEarlier != nil || s.pendingEarlier != nil {
                 s.current = nil         // the current match is in the recording
             } else if let previous, !s.matches.isEmpty {
@@ -683,6 +743,7 @@ extension TetherTerminalView {
             self.reportFind()
             // Lines left memory meanwhile (into the recording): they are searched there too.
             self.searchRecordingForFind(restart: false)
+            }
         }
     }
 
@@ -697,14 +758,15 @@ extension TetherTerminalView {
         s.overlay.update(matches: s.matches, current: s.current, geometry: geometry, style: settingsFindStyle,
                          font: font, scale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2, appearance: effectiveAppearance,
                          // Shares of the whole session: only when the scroller stands for it.
-                         earlier: sessionScaleIndex == nil ? [] : s.earlier.map(\.share), currentEarlier: s.currentEarlier,
+                         earlier: sessionScaleIndex == nil ? [] : s.earlierShares, currentEarlier: s.currentEarlier,
                          text: { [unowned self] row, columns in self.findCells(row: row, columns: columns) })
     }
 
     /// Finds the matches: only in the rows that may have changed since the last look (output
     /// arrives at the screen; what scrolled above it stays as it was), or `everything`.
-    private func scanFind(everything: Bool = false) {
+    private func scanFind(everything: Bool = false, completion: @escaping () -> Void) {
         guard let s = findSession else { return }
+        if s.memoryTask != nil { s.rescanAfterMemory = true; return }
         let start = ProcessInfo.processInfo.systemUptime
         let t = getTerminal()
         let trimmed = t.buffer.totalLinesTrimmed
@@ -723,20 +785,47 @@ extension TetherTerminalView {
             s.scannedRows = t.rows
             s.scannedAlternate = t.isCurrentBufferAlternate
         }
-        guard let regex = s.regex else { s.matches = []; return }
+        guard let regex = s.regex else { s.matches = []; completion(); return }
+        var from = trimmed
+        var kept: [BufferMatch] = []
         // At the limit, the rows after the last match kept were never looked through: all again.
         if !everything, s.matches.count < TerminalFindSession.limit, let changed = s.changedFrom, changed > trimmed, s.scannedColumns == t.cols, s.scannedRows == t.rows,
            s.scannedAlternate == t.isCurrentBufferAlternate, let above = s.lineAboveChanged,
            t.getScrollInvariantLine(row: changed - 1) === above {
             s.lastScanWasPartial = true
-            let from = BufferSearch.lineStart(in: t, row: changed)
-            let kept = s.matches.filter { $0.row >= trimmed && $0.rows.upperBound < from }
-            s.matches = kept + BufferSearch.matches(in: t, regex: regex, limit: TerminalFindSession.limit - kept.count, from: from)
+            from = BufferSearch.lineStart(in: t, row: changed)
+            kept = s.matches.filter { $0.row >= trimmed && $0.rows.upperBound < from }
         } else {
             s.lastScanWasPartial = false
-            s.matches = BufferSearch.matches(in: t, regex: regex, limit: TerminalFindSession.limit)
-            s.fullScanDuration = ProcessInfo.processInfo.systemUptime - start
         }
+        let limit = TerminalFindSession.limit - kept.count
+        // A wide terminal can contain substantial work in only a few hundred rows.
+        let synchronousRows = max(640, min(4096, 48_000 / max(t.cols, 1)))
+        if s.query.isRegex || t.getScrollInvariantLine(row: from + synchronousRows) != nil {
+            s.memoryTask = Task { @MainActor [weak self] in
+                do {
+                    let matches = try await BufferSearch.matchesAsync(in: t, regex: regex, limit: limit, from: from)
+                    try Task.checkCancellation()
+                    s.matches = kept + matches
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    s.timedOut = true
+                    s.matches = []
+                }
+                guard let self, self.findSession === s else { return }
+                s.memoryTask = nil
+                s.scanDuration = ProcessInfo.processInfo.systemUptime - start
+                if !s.lastScanWasPartial { s.fullScanDuration = s.scanDuration }
+                completion()
+                if let step = s.waitingStep, !s.matches.isEmpty { s.waitingStep = nil; self.findStep(forward: step) }
+                if s.rescanAfterMemory { s.rescanAfterMemory = false; self.findBufferChanged() }
+            }
+            reportFind()
+            return
+        }
+        s.matches = kept + BufferSearch.matches(in: t, regex: regex, limit: limit, from: from)
+        if !s.lastScanWasPartial { s.fullScanDuration = ProcessInfo.processInfo.systemUptime - start }
+        completion()
     }
 
     private func revealCurrentMatch(announce: Bool) {
@@ -776,7 +865,8 @@ extension TetherTerminalView {
             status.total = e + s.matches.count
             status.limited = s.matches.count >= TerminalFindSession.limit || e >= TerminalFindSession.limit
             status.invalidPattern = s.regex == nil && !s.query.term.isEmpty
-            status.searchingRecording = s.searchingEarlier
+            status.timedOut = s.timedOut
+            status.searchingRecording = s.searchingEarlier || s.memoryTask != nil
             status.recordingProgress = s.searchingEarlier ? s.earlierProgress : nil
             status.recordingUnreadable = s.recordingUnreadable
             if let i = s.currentEarlier {
@@ -805,11 +895,11 @@ extension TetherTerminalView {
         // knob does (`updateHistoryScroller`); without an index, for the rows in memory.
         var g = FindOverlay.Geometry(bounds: bounds, cell: cell, topRow: trimmed + t.getTopVisibleRow(), rows: t.rows,
                                      textWidth: scroller.map { $0.minX } ?? bounds.width,
-                                     scroller: scroller, firstRow: trimmed, lineCount: bufferLineCount)
+                                     scroller: scroller, firstRow: trimmed, lineCount: unflushedBufferLineCount())
         g.visibleLines = historyScroller.visible
         if let index = sessionScaleIndex, !isAlternateScreen || isBrowsingHistory {
             g.lineBefore = Double(liveFirstLineForMarks)
-            g.rowsPerLine = rowsPerLine
+            g.rowsPerLine = displayedRowsPerLine
             g.lineCount = index.lines + 1
         }
         return g

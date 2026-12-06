@@ -121,7 +121,14 @@ public final class ProcessTraffic {
 
     private func start() {
         let s = RemoteStream(separator: "@@end\n")
-        s.onRecord = { [weak self] text in self?.ingest(text) }
+        s.prepareRecord = { [weak self, weak s] text in
+            let date = Date()
+            let parsed = Self.parse(text)
+            return { [weak self, weak s] in
+                guard let self, let s, self.stream === s else { return }
+                self.apply(parsed, at: date)
+            }
+        }
         // `s` weakly: the stream keeps this closure (see RemoteMonitor.startStream).
         s.onEnd = { [weak self, weak s] status, err in
             guard let self, let s, self.stream === s else { return }
@@ -144,14 +151,17 @@ public final class ProcessTraffic {
         }
         stream = s
         let executor = self.executor
-        let interval = self.interval
+        // `nettop -L 1` on local macOS is CPU-heavy at 2 s; pace it gently at ≥ 4 s while keeping
+        // live per-process traffic responsive.
+        let effectiveInterval = executor.target.isLocal ? max(self.interval, 4) : self.interval
         Task { [weak self] in
             let platform = await executor.resolvedPlatform(quiet: true)
             guard let self, self.stream === s else { return }
             guard await executor.backgroundWorkAllowed() else { s.onEnd?(255, executor.backgroundWaitingMessage); return }
+            guard self.stream === s else { return }
             s.start(executor: executor, script: RemoteScript(ProbeScripts.processTraffic, windows: WindowsProbeScripts.processTraffic),
                     platform: platform,
-                    arguments: [String(Int(interval))], purpose: "monitor")
+                    arguments: [String(Int(effectiveInterval))], purpose: "monitor")
         }
     }
 
@@ -164,10 +174,31 @@ public final class ProcessTraffic {
         start()
     }
 
+    private enum Frame: Sendable {
+        case source(String), failed(String), flows(FlowSample), rates([ProcessTrafficEntry]), sockets([ProcessTrafficEntry]), empty
+    }
+
+    private nonisolated static func parse(_ record: String) -> Frame {
+        let sections = ProbeParser.sections(record)
+        if let name = sections["source"]?.first { return .source(name) }
+        if sections["failed"] != nil {
+            let reason = (sections["nethogs"] ?? []).filter { !$0.contains("\t") }.suffix(3).joined(separator: "\n")
+            return .failed(reason)
+        }
+        if let lines = sections["flows"] { return .flows(ProbeParser.flows(lines)) }
+        if let lines = sections["nethogs"] { return .rates(ProbeParser.nethogs(lines)) }
+        if let lines = sections["sockets"] { return .sockets(ProbeParser.socketCounts(lines)) }
+        return .empty
+    }
+
     func ingest(_ record: String, at date: Date = Date()) {
+        apply(Self.parse(record), at: date)
+    }
+
+    private func apply(_ frame: Frame, at date: Date) {
         pace.reset()
-        let s = ProbeParser.sections(record)
-        if let name = s["source"]?.first {
+        switch frame {
+        case .source(let name):
             switch name {
             case "nettop": source = .nettop
             case "nethogs": source = .nethogs
@@ -185,24 +216,20 @@ public final class ProcessTraffic {
             watchingSince = date
             updatedAt = nil
             return
-        }
-        if s["failed"] != nil {
-            let said = (s["nethogs"] ?? []).filter { !$0.contains("\t") }.suffix(3).joined(separator: "\n")
+        case .failed(let said):
             message = "nethogs could not capture traffic." + (said.isEmpty ? "" : "\n" + said)
             diagnostics.add(message ?? "", source: "nethogs")
             return
-        }
-        if let lines = s["flows"] {
-            guard let found = flowRates(ProbeParser.flows(lines), at: date) else { return }
+        case .flows(let sample):
+            guard let found = flowRates(sample, at: date) else { return }
             entries = merge(found, at: date)
-        } else if let lines = s["nethogs"] {
-            let parsed = ProbeParser.nethogs(lines)
+        case .rates(let parsed):
             // The first record holds only nethogs' start-up messages.
             if parsed.isEmpty && updatedAt == nil { return }
             entries = merge(parsed, at: date)
-        } else if let lines = s["sockets"] {
-            entries = ProbeParser.socketCounts(lines)
-        } else {
+        case .sockets(let parsed):
+            entries = parsed
+        case .empty:
             return
         }
         updatedAt = date
@@ -328,10 +355,12 @@ extension ProbeParser {
         return byPid.values.sorted { $0.rate > $1.rate }
     }
 
+    private static let ssUserRegex = try? NSRegularExpression(pattern: #"\("([^"]*)",pid=([0-9]+)"#)
+
     /// Sockets per process from `ss -tunap` (`users:(("name",pid=1,fd=3))`) or `netstat -tunap` (`1/name`).
     static func socketCounts(_ lines: [String]) -> [ProcessTrafficEntry] {
         var counts: [Int: ProcessTrafficEntry] = [:]
-        let ssUser = try? NSRegularExpression(pattern: #"\("([^"]*)",pid=([0-9]+)"#)
+        let ssUser = ssUserRegex
         for line in lines {
             var found: [(Int, String)] = []
             if let ssUser {

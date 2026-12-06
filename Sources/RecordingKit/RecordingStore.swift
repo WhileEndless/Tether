@@ -139,12 +139,17 @@ public enum RecordingStore {
             return max(after, minimumGap - since)
         }
         guard let delay else { return }
-        queue.asyncAfter(deadline: .now() + delay) {
+        let run = {
             lock.withLock {
                 _ = queuedPasses.remove(directory.path)
                 lastPass[directory.path] = Date()
             }
             enforceQuota(in: directory)
+        }
+        if delay <= 0 {
+            queue.async(execute: run)
+        } else {
+            queue.asyncAfter(deadline: .now() + delay, execute: run)
         }
     }
     nonisolated(unsafe) private static var lastPass: [String: Date] = [:]
@@ -221,17 +226,30 @@ public enum RecordingStore {
             guard minFree > 0, let free = freeOf(directory), free >= 0 else { return 0 }
             return max(minFree - free, 0)
         }
+        // Single directory scan reused across compression check, encryption/decryption, and pruning;
+        // re-scan only when compression or encryption actually rewrote files.
+        var items = all(in: directory)
+        var changedFiles = false
         // Compressing waits until the Mac is idle (`IdleCompression`) — unless the limit is reached
         // or the disk runs short: then it comes first, as it frees most of the space without losing anything.
-        if quota == nil, all(in: directory).reduce(0, { $0 + $1.size }) > limit || shortOfSpace() > 0 { compressOld(in: directory, now: now) }
+        // Skip while locked with encryption on (compressing encrypted files requires the key).
+        let canCompress = !(RecordingCrypto.encryptNew && RecordingCrypto.key == nil)
+        if quota == nil, canCompress, items.reduce(0, { $0 + $1.size }) > limit || shortOfSpace() > 0 {
+            if compressOld(in: directory, now: now) > 0 { changedFiles = true }
+        }
         // Recordings follow the encryption switch once they are closed: those still open when it was
         // turned on are encrypted, those still open when it was turned off are decrypted (only while
         // Tether is unlocked, when the key is there).
         if quota == nil, let key = RecordingCrypto.key {
-            if RecordingCrypto.encryptNew { encryptAll(with: key, in: directory) } else { decryptAll(in: directory) }
+            let candidates = (changedFiles ? all(in: directory) : items).flatMap { $0.isActive ? $0.parts : $0.files }
+            let converted = RecordingCrypto.encryptNew
+                ? encryptFiles(candidates, with: key)
+                : decryptFiles(candidates)
+            if converted > 0 { changedFiles = true }
         }
         let fm = FileManager.default
-        var items = all(in: directory).sorted { $0.modified < $1.modified } // oldest first
+        if changedFiles { items = all(in: directory) }
+        items.sort { $0.modified < $1.modified } // oldest first
         var removed: [URL] = []
         if days > 0 {
             let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
@@ -276,7 +294,11 @@ public enum RecordingStore {
                     let size = Int64((try? oldest.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
                     // Under the lock readers take the list of parts with: a read in progress sees
                     // the list change and reads again (positions after a removed part all shift).
-                    guard RecordingParts.rotation.withLock({ (try? fm.removeItem(at: oldest)) != nil }) else { break }
+                    guard RecordingParts.rotation.withLock({
+                        let ok = (try? fm.removeItem(at: oldest)) != nil
+                        if ok { RecordingParts.rotationGeneration &+= 1 }
+                        return ok
+                    }) else { break }
                     item.parts.removeFirst()
                     item.size -= size
                     total -= size
@@ -291,8 +313,8 @@ public enum RecordingStore {
                 removed.append(item.url)
             }
         }
-        // Remove now-empty host folders.
-        if let folders = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+        // Remove now-empty host folders only when something was actually removed.
+        if !removed.isEmpty, let folders = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             for f in folders where (try? fm.contentsOfDirectory(atPath: f.path))?.isEmpty == true {
                 try? fm.removeItem(at: f)
             }
@@ -375,17 +397,23 @@ public enum RecordingStore {
     /// the regular maintenance pass for recordings that were still open then). Returns how many.
     @discardableResult
     public static func encryptAll(with key: SymmetricKey, in directory: URL = AppPaths.recordingsDirectory) -> Int {
+        encryptFiles(files(in: directory), with: key)
+    }
+
+    private static func encryptFiles(_ urls: [URL], with key: SymmetricKey) -> Int {
         // Everything not really encrypted with this key, including output that merely starts like an
         // encrypted file (a server can print that). Recordings of a key that was reset are removed
         // (`RecordingCrypto.revoke`, `deleteEncrypted`), so none is left to be wrapped again.
         let id = RecordingCrypto.keyID(key)
-        return files(in: directory).filter { !isEncrypted($0, with: key, keyID: id) }
+        return urls.filter { !isEncrypted($0, with: key, keyID: id) }
             .reduce(0) { $0 + (RecordingCrypto.encryptFile($1, key: key) ? 1 : 0) }
     }
 
     /// Files found encrypted with a key in an earlier pass, while unchanged (same size and date):
     /// each pass would otherwise open every recording and check its header again.
     nonisolated(unsafe) private static var encryptedFiles: [String: (size: Int, modified: Date, keyID: Data)] = [:]
+    /// Files found plain (not encrypted) in an earlier pass, while unchanged (same size and date).
+    nonisolated(unsafe) private static var plainFiles: [String: (size: Int, modified: Date)] = [:]
 
     private static func isEncrypted(_ url: URL, with key: SymmetricKey, keyID: Data) -> Bool {
         guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
@@ -397,14 +425,34 @@ public enum RecordingStore {
         lock.withLock {
             if encryptedFiles.count > 20_000 { encryptedFiles.removeAll() }
             encryptedFiles[url.path] = (size, modified, keyID)
+            plainFiles.removeValue(forKey: url.path)
         }
         return true
+    }
+
+    private static func looksEncryptedCached(_ url: URL) -> Bool {
+        guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = v.fileSize, let modified = v.contentModificationDate else { return RecordingCrypto.isEncrypted(url) }
+        if let seen = lock.withLock({ plainFiles[url.path] }), seen.size == size, seen.modified == modified {
+            return false
+        }
+        if RecordingCrypto.isEncrypted(url) { return true }
+        lock.withLock {
+            if plainFiles.count > 20_000 { plainFiles.removeAll() }
+            plainFiles[url.path] = (size, modified)
+            encryptedFiles.removeValue(forKey: url.path)
+        }
+        return false
     }
 
     /// Decrypts every inactive recording the loaded key opens (when encryption is switched off).
     @discardableResult
     public static func decryptAll(in directory: URL = AppPaths.recordingsDirectory) -> Int {
-        files(in: directory).filter { RecordingCrypto.isEncrypted($0) }
+        decryptFiles(files(in: directory))
+    }
+
+    private static func decryptFiles(_ urls: [URL]) -> Int {
+        urls.filter { looksEncryptedCached($0) }
             .reduce(0) { $0 + (RecordingCrypto.decryptFile($1) ? 1 : 0) }
     }
 
@@ -448,8 +496,12 @@ public enum RecordingStore {
     public static func encryptionStatus(in directory: URL = AppPaths.recordingsDirectory) -> (encrypted: Int, total: Int) {
         let items = all(in: directory)
         let key = RecordingCrypto.key
+        let keyID = key.map(RecordingCrypto.keyID)
         let encrypted = items.filter { item in
-            item.files.allSatisfy { url in key.map { RecordingCrypto.isEncrypted(url, with: $0) } ?? RecordingCrypto.isEncrypted(url) }
+            item.files.allSatisfy { url in
+                if let key, let keyID { return isEncrypted(url, with: key, keyID: keyID) }
+                return RecordingCrypto.isEncrypted(url)
+            }
         }
         return (encrypted.count, items.count)
     }

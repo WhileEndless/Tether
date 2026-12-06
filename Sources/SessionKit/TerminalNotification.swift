@@ -5,10 +5,14 @@ import Foundation
 public struct TerminalNotification: Equatable, Sendable {
     public var title: String?
     public var body: String
+    /// True when Tether raised this notification for a coding agent state change (`notifyAgentWaiting` /
+    /// `notifyAgentDone`), so disabling generic program notifications (`OSC 9/777/99`) does not mute it.
+    public var fromAgent: Bool
 
-    public init(title: String? = nil, body: String) {
+    public init(title: String? = nil, body: String, fromAgent: Bool = false) {
         self.title = title
         self.body = body
+        self.fromAgent = fromAgent
     }
 }
 

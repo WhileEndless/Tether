@@ -137,8 +137,7 @@ final class SearchModel {
             phase = .finished
             return
         }
-        let collected = collectSources()
-        searchedSources = collected.sources.count
+        searchedSources = 0
         progressIndex = 0
         progressTitle = ""
         phase = .running
@@ -149,11 +148,37 @@ final class SearchModel {
                 // and other recordings are looked up in the background, never while typing.
                 // What the recorders still keep in memory is searched with what is on disk: nothing
                 // is written early for a search.
+                let collected = try await collectSources()
+                try Task.checkCancellation()
                 var sources = collected.sources
-                for session in collected.flush {
+                // Snapshot open recorders concurrently instead of awaiting them serially.
+                if !collected.flush.isEmpty {
+                    let snaps = await withTaskGroup(of: (UUID, RecordingSnapshot?).self) { group in
+                        for session in collected.flush {
+                            let id = session.id
+                            group.addTask { (id, await session.currentRecording()) }
+                        }
+                        var map: [UUID: RecordingSnapshot] = [:]
+                        for await (id, snap) in group {
+                            if let snap { map[id] = snap }
+                        }
+                        return map
+                    }
                     guard run == generation else { return }
-                    guard let snap = await session.currentRecording() else { continue }
-                    for i in sources.indices where sources[i].id == "earlier-\(session.id)" { sources[i].pendingOutput = snap.pending }
+                    for i in sources.indices {
+                        for (id, snap) in snaps where sources[i].id == "earlier-\(id)" {
+                            sources[i].pendingOutput = snap.pending
+                            sources[i].writtenLength = snap.written
+                            if sources[i].skipTrailingLines == 0 {
+                                sources[i].quickBefore = Int.max
+                            } else {
+                                let tailWindow = max(512 << 10, sources[i].skipTrailingLines * 256)
+                                if snap.length > tailWindow {
+                                    sources[i].quickBefore = snap.length - tailWindow
+                                }
+                            }
+                        }
+                    }
                 }
                 try Task.checkCancellation()
                 let (more, skipped) = await Task.detached(priority: .userInitiated) { collected.recordings() }.value
@@ -216,8 +241,10 @@ final class SearchModel {
             for a in archived {
                 guard let url = RecordingStore.resolve(a.path) else { continue }
                 if RecordingCompression.isCompressed(url) && !includeCompressed { skipped += 1; continue }
-                sources.append(SearchSource(id: "archive-\(a.id)", kind: .recording(url: url, archiveID: a.id),
-                                            title: a.title, host: a.host, date: a.date, status: "Ended"))
+                var src = SearchSource(id: "archive-\(a.id)", kind: .recording(url: url, archiveID: a.id),
+                                       title: a.title, host: a.host, date: a.date, status: "Ended")
+                src.quickBefore = Int.max
+                sources.append(src)
             }
             if otherRecordings {
                 for r in RecordingStore.all() where !used.contains(r.url.path) {
@@ -225,9 +252,11 @@ final class SearchModel {
                     if r.isCompressed && !includeCompressed { skipped += 1; continue }
                     if let host, RecordingStore.sanitize(host) != r.targetKey { continue }
                     if let interval, r.modified < interval.from { continue }
-                    sources.append(SearchSource(id: "rec-\(r.url.path)", kind: .recording(url: r.url, archiveID: nil),
-                                                title: "Recording \(r.modified.formatted(date: .abbreviated, time: .shortened))",
-                                                host: r.targetKey, date: r.modified, status: "Recording"))
+                    var src = SearchSource(id: "rec-\(r.url.path)", kind: .recording(url: r.url, archiveID: nil),
+                                           title: "Recording \(r.modified.formatted(date: .abbreviated, time: .shortened))",
+                                           host: r.targetKey, date: r.modified, status: "Recording")
+                    src.quickBefore = Int.max
+                    sources.append(src)
                 }
             }
             return (sources, skipped)
@@ -236,7 +265,7 @@ final class SearchModel {
 
     /// Gathers sources on the main thread (live terminal text must be read here; text of terminals
     /// that did not change since the last search is kept by the view).
-    private func collectSources() -> Collected {
+    private func collectSources() async throws -> Collected {
         let model = AppModel.shared
         var c = Collected()
         c.otherRecordings = filters.otherRecordings && filters.session == nil
@@ -285,7 +314,8 @@ final class SearchModel {
                                                   date: s.startedAt, status: status))
                     continue
                 }
-                let (base, lines, _) = view.scrollbackText()
+                let (base, lines, memory) = try await view.textSnapshot()
+                try Task.checkCancellation()
                 // Older output no longer in memory is searched in the session's recording.
                 // Also lines a hidden tab let go of (they leave memory without being counted as trimmed).
                 if base > 0 || view.hasOlderOutput, let url = s.recordingURL {
@@ -294,7 +324,6 @@ final class SearchModel {
                                                title: "\(s.displayTitle) — earlier output", host: s.descriptor.target.displayName,
                                                date: s.startedAt, status: status)
                     // Logical lines in memory (wrapped rows joined, empty rows below the cursor left out).
-                    let memory = view.logicalText().lines
                     earlier.skipTrailingLines = memory.count
                     earlier.memoryHead = Array(memory.prefix(64))
                     c.sources.append(earlier)
@@ -383,17 +412,28 @@ final class SearchModel {
         panel.canCreateDirectories = true
         panel.prompt = "Export Here"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
-        // Open terminals' text is read now, as it is.
-        let sources = groups.map { group in
-            var source = group.source
-            if case .live(let id, _) = source.kind { source.lines = TerminalRegistry.shared.existingView(for: id)?.scrollbackText().lines ?? [] }
-            return source
-        }
+        let selected = groups.map(\.source)
         Task.detached {
+            var sources: [SearchSource] = []
+            var failed: [String] = []
+            for var source in selected {
+                if case .live(let id, _) = source.kind {
+                    do {
+                        guard let view = await TerminalRegistry.shared.existingView(for: id) else {
+                            failed.append(source.title + ": terminal closed")
+                            continue
+                        }
+                        source.lines = try await view.textSnapshot().physical
+                    } catch {
+                        failed.append(source.title + ": " + error.localizedDescription)
+                        continue
+                    }
+                }
+                sources.append(source)
+            }
             // Existing files are never replaced: a taken name becomes "name 2.txt".
             let names = sources.map { String((($0.host + " - " + $0.title).replacingOccurrences(of: "/", with: "-")).prefix(120)) + ".txt" }
             let free = LocalFiles.uniqueNames(in: dir, for: names)
-            var failed: [String] = []
             for (s, name) in zip(sources, free) {
                 do {
                     let lines: [String]

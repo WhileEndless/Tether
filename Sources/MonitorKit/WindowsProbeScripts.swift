@@ -4,17 +4,44 @@ import Foundation
 /// OpenSSH). They print the same `@@section` format as `ProbeScripts`, so the same parsers read
 /// them. Arguments arrive as `$A` (see `PowerShell.prepare`).
 public enum WindowsProbeScripts {
-    /// Frames separated by `@@end`; `$A[0]` = interval in seconds. Static details only in the first frame.
+    /// Frames separated by `@@end`; `$A[0]` = interval in seconds. Static details only in the first frame;
+    /// disk (every 30 s) and GPU (every 10 s) probes are throttled like the POSIX stream.
+    /// Exits cleanly when the parent SSH process ends or stdout breaks.
     public static let systemStream = frameFunction + #"""
-Frame $true; '@@end'
-while ($true) { Start-Sleep -Seconds ([int]$A[0]); Frame $false; '@@end' }
+$script:hasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
+$script:lastDisk = [datetime]::MinValue
+$script:lastGpu = [datetime]::MinValue
+$script:diskLines = @()
+$script:gpuLines = @()
+$parent = [int]((Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction SilentlyContinue).ParentProcessId)
+function EmitFrame($first) {
+  try {
+    foreach ($line in @(Frame $first)) { [Console]::Out.WriteLine([string]$line) }
+    [Console]::Out.WriteLine('@@end')
+    [Console]::Out.Flush()
+  } catch { exit }
+}
+EmitFrame $true
+while ($true) {
+  Start-Sleep -Seconds ([math]::Max(1, [int]$A[0]))
+  if ($parent -gt 0 -and -not (Get-Process -Id $parent -ErrorAction SilentlyContinue)) { exit }
+  EmitFrame $false
+}
 """#
 
-    public static let system = frameFunction + "\nFrame $true\n"
+    public static let system = frameFunction + #"""
+$script:hasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
+$script:lastDisk = [datetime]::MinValue
+$script:lastGpu = [datetime]::MinValue
+$script:diskLines = @()
+$script:gpuLines = @()
+Frame $true
+"""#
 
     static let frameFunction = #"""
 function Net($s) { ($s -replace '\s+', '_') }
 function Frame($first) {
+  $now = Get-Date
   $os = Get-CimInstance Win32_OperatingSystem
   if ($first) {
     '@@uname'; $env:COMPUTERNAME; $os.Version; $env:PROCESSOR_ARCHITECTURE
@@ -40,18 +67,40 @@ function Frame($first) {
     foreach ($t in 'docker', 'podman', 'kubectl', 'oc') { if (Get-Command $t -ErrorAction SilentlyContinue) { $t } }
   }
   '@@conn'; $env:SSH_CONNECTION
-  '@@uptime'; [int64]((Get-Date) - $os.LastBootUpTime).TotalSeconds
+  '@@uptime'; [int64]($now - $os.LastBootUpTime).TotalSeconds
   '@@ncpu'; [Environment]::ProcessorCount
-  $load = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
-  if ($load -ne $null) { '@@cpupct'; "CPU usage: $load% user, 0% sys, $(100 - $load)% idle" }
+  $perf = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($perf -and $perf.Timestamp_Sys100NS) {
+    $idle = [uint64]$perf.PercentIdleTime
+    $total = [uint64]$perf.Timestamp_Sys100NS
+    $busy = if ($total -ge $idle) { $total - $idle } else { 0 }
+    '@@cpu'; "cpu $busy 0 0 $idle"
+    if ($first) {
+      Start-Sleep -Milliseconds 300
+      $perf2 = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($perf2 -and $perf2.Timestamp_Sys100NS) {
+        $idle2 = [uint64]$perf2.PercentIdleTime
+        $total2 = [uint64]$perf2.Timestamp_Sys100NS
+        $busy2 = if ($total2 -ge $idle2) { $total2 - $idle2 } else { 0 }
+        "cpu $busy2 0 0 $idle2"
+      }
+    }
+  } else {
+    $load = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+    if ($load -ne $null) { '@@cpupct'; "CPU usage: $load% user, 0% sys, $(100 - $load)% idle" }
+  }
   '@@meminfo'
   "MemTotal: $($os.TotalVisibleMemorySize) kB"; "MemAvailable: $($os.FreePhysicalMemory) kB"
   "SwapTotal: $($os.SizeStoredInPagingFiles) kB"; "SwapFree: $($os.FreeSpaceInPagingFiles) kB"
-  '@@disk'
-  Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | Where-Object { $_.Size -gt 0 } | ForEach-Object {
-    $used = $_.Size - $_.FreeSpace
-    "$($_.DeviceID) $([int64]($_.Size / 1024)) $([int64]($used / 1024)) $([int64]($_.FreeSpace / 1024)) $([int](100 * $used / $_.Size))% $($_.DeviceID)/"
+  if ($first -or ($now - $script:lastDisk).TotalSeconds -ge 30) {
+    $script:lastDisk = $now
+    $script:diskLines = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | Where-Object { $_.Size -gt 0 } | ForEach-Object {
+      $used = $_.Size - $_.FreeSpace
+      "$($_.DeviceID) $([int64]($_.Size / 1024)) $([int64]($used / 1024)) $([int64]($_.FreeSpace / 1024)) $([int](100 * $used / $_.Size))% $($_.DeviceID)/"
+    })
   }
+  '@@disk'
+  $script:diskLines
   '@@netdev'
   Get-NetAdapterStatistics -ErrorAction SilentlyContinue | ForEach-Object { "$(Net $_.Name) $($_.ReceivedBytes) $($_.SentBytes)" }
   if ($first) {
@@ -64,9 +113,13 @@ function Frame($first) {
     '@@netaddr'
     Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { "$(Net $_.InterfaceAlias) $($_.IPAddress)/$($_.PrefixLength)" }
   }
-  if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+  if ($script:hasNvidia) {
+    if ($first -or ($now - $script:lastGpu).TotalSeconds -ge 10) {
+      $script:lastGpu = $now
+      $script:gpuLines = @(nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid --format=csv,noheader,nounits 2>$null)
+    }
     '@@nvidia'
-    nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid --format=csv,noheader,nounits 2>$null
+    $script:gpuLines
   }
 }
 """#
@@ -76,11 +129,13 @@ function Frame($first) {
 $total = (Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize * 1024
 $cores = [Environment]::ProcessorCount
 $cpu = @{}
-Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction SilentlyContinue | ForEach-Object { $cpu[[int]$_.IDProcess] = $_.PercentProcessorTime }
-$owners = @{}
-try { Get-Process -IncludeUserName -ErrorAction Stop | ForEach-Object { $owners[$_.Id] = $_.UserName } } catch {}
-Get-Process | ForEach-Object {
-  $user = $owners[$_.Id]; if (-not $user) { $user = '-' }
+Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction SilentlyContinue | Where-Object { [int]$_.IDProcess -gt 0 } | ForEach-Object { $cpu[[int]$_.IDProcess] = $_.PercentProcessorTime }
+$procs = $null
+try { $procs = Get-Process -IncludeUserName -ErrorAction Stop } catch { $procs = Get-Process }
+$procs | ForEach-Object {
+  $user = $null
+  try { $user = $_.UserName } catch {}
+  if (-not $user) { $user = '-' }
   $user = (($user -split '\\')[-1]) -replace '\s+', '_'
   $c = 0; if ($cpu.ContainsKey($_.Id)) { $c = [math]::Round($cpu[$_.Id] / $cores, 1) }
   $m = [math]::Round(100 * $_.WorkingSet64 / $total, 1)

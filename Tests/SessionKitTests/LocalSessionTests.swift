@@ -476,6 +476,11 @@ final class ScreenSink: TerminalSink, TerminalDelegate {
         #expect(!session.heldInput.isEmpty)
         session.reconnectNow()
         try await wait("back online", timeout: 15) { session.phase.isOnline }
+        try await wait("target checked") { session.heldInputNeedsConfirmation || sink.text.contains("held-42") }
+        if session.heldInputNeedsConfirmation {
+            #expect(!sink.text.contains("held-42"))
+            session.sendHeldInput()
+        }
         try await wait("held text ran") { sink.text.contains("held-42") }
         #expect(session.heldInput.isEmpty && !sink.text.contains("dropped"))
     }

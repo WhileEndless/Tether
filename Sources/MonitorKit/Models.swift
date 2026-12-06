@@ -31,6 +31,9 @@ public struct CPUTimes: Hashable, Sendable {
 
 public struct SystemSnapshot: Sendable {
     public var timestamp = Date()
+    /// Server monotonic clock in seconds (e.g. Linux `/proc/uptime` or local `systemUptime`),
+    /// used to compute accurate network rates independent of SSH arrival jitter.
+    public var sampleClock: Double?
     public var hostname = ""
     public var kernel = ""
     public var osName = ""
@@ -203,7 +206,7 @@ public struct RemoteSessionPane: Hashable, Sendable {
 /// A coding agent running in a pane and the name of its session.
 public struct CodingAgent: Hashable, Sendable {
     public enum Kind: String, Sendable {
-        case claude, codex, opencode, cursor, gemini, aider
+        case claude, codex, opencode, cursor, gemini, aider, agy
         public var title: String {
             switch self {
             case .claude: "Claude Code"
@@ -212,6 +215,7 @@ public struct CodingAgent: Hashable, Sendable {
             case .cursor: "Cursor Agent"
             case .gemini: "Gemini CLI"
             case .aider: "Aider"
+            case .agy: "Antigravity"
             }
         }
     }
@@ -222,6 +226,8 @@ public struct CodingAgent: Hashable, Sendable {
     public var namedByUser = false
     /// Claude Code reports `busy` / `idle` / `waiting`.
     public var status: String?
+    /// True when `status` came from the agent's own status record (not inferred from a title spinner).
+    public var hasExplicitStatus = false
     /// What it waits for (Claude Code: "permission prompt", …) while `status` is `waiting`.
     public var waitingFor: String?
     /// When the agent last changed its status.
@@ -234,6 +240,7 @@ public struct CodingAgent: Hashable, Sendable {
         self.sessionName = sessionName
         self.namedByUser = namedByUser
         self.status = status
+        self.hasExplicitStatus = status != nil
     }
 
     public var isWorking: Bool { status == "busy" }
@@ -257,6 +264,7 @@ public struct CodingAgent: Hashable, Sendable {
         case .cursor: .cursor
         case .gemini: .gemini
         case .aider: .aider
+        case .agy: .agy
         }
     }
 
@@ -276,7 +284,7 @@ public struct CodingAgent: Hashable, Sendable {
 }
 
 extension CodingAgent.Kind {
-    static let allTitles: Set<String> = ["claude code", "claude", "codex", "opencode", "cursor agent", "gemini cli", "aider"]
+    static let allTitles: Set<String> = ["claude code", "claude", "codex", "opencode", "cursor agent", "gemini cli", "aider", "antigravity", "antigravity cli", "agy"]
 }
 
 public enum LogSource: Hashable, Sendable, CaseIterable, Identifiable {
@@ -420,9 +428,13 @@ public enum Exposure: String, Sendable, Comparable {
     case localOnly = "Local only"
 
     public static func of(address: String) -> Exposure {
-        let a = address.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if a.isEmpty || a == "*" || a == "0.0.0.0" || a == "::" || a.hasPrefix("0.0.0.0%") || a.hasPrefix("::%") { return .allInterfaces }
-        if a.hasPrefix("127.") || a == "::1" || a == "localhost" || a.hasPrefix("::ffff:127.") { return .localOnly }
+        let stripped = address.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        // Strip IPv6 zone suffixes (`[::]%lo`, `::%eth0`, `fe80::1%en0`) before matching.
+        let base = stripped.split(separator: "%", maxSplits: 1).first.map {
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        } ?? stripped
+        if base.isEmpty || base == "*" || base == "0.0.0.0" || base == "::" { return .allInterfaces }
+        if base.hasPrefix("127.") || base == "::1" || base == "localhost" || base.hasPrefix("::ffff:127.") { return .localOnly }
         return .interface
     }
 

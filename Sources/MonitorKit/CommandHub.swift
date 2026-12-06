@@ -53,6 +53,8 @@ public final class CommandHub {
     private var lastLook: Date?
 
     private var watcher: RemoteStream?
+    private var localWatchTask: Task<Void, Never>?
+    private var hasActiveWatcher: Bool { watcher != nil || localWatchTask != nil }
     /// The terminals the running watcher reports on, by its tab numbers.
     private var watched: [UUID] = []
     private var watchedAnchors: [ShellAnchor] = []
@@ -114,14 +116,39 @@ public final class CommandHub {
         }
     }
 
-    /// Waits until the next terminal is due (at most a second, so changes are noticed), or a wake.
+    /// Waits until the next terminal is due, or sleeps indefinitely until `wake()` when every
+    /// online terminal is idle and covered by the watcher.
     private func pause(generation: Int) async {
         guard self.generation == generation, !Task.isCancelled else { return }
         guard samplers.values.contains(where: \.isOnline) else { stop(); return }
         // Every pass must suspend, even when a sampler is due but the background throttle
         // prevents a look. An async function that returns immediately does not yield the actor.
-        let delay = Self.pauseInterval(backgrounded: backgrounded, lastLook: lastLook, now: Date())
-        let t = Task<Void, Never> { try? await Task.sleep(for: .seconds(delay)) }
+        let now = Date()
+        let nextDue = samplers.values.compactMap { $0.isOnline ? $0.timeUntilDue(at: now) : nil }.min()
+        let delay: TimeInterval?
+        if let nextDue {
+            if backgrounded, let lastLook {
+                let bgRemaining = max(0.05, 15 - now.timeIntervalSince(lastLook))
+                delay = max(nextDue, bgRemaining)
+            } else {
+                delay = max(0.05, nextDue)
+            }
+        } else if hasActiveWatcher {
+            // Every online terminal is idle and watched: sleep until a watcher event or wake().
+            delay = nil
+        } else if let retry = watcherRetryAt {
+            delay = max(1, retry.timeIntervalSince(now))
+        } else {
+            delay = 5
+        }
+        let t = Task<Void, Never> {
+            if let delay {
+                try? await Task.sleep(for: .seconds(delay))
+            } else {
+                // Effectively indefinite until cancelled by `wake()` or `stop()`.
+                try? await Task.sleep(for: .seconds(86_400))
+            }
+        }
         nap = t
         await withTaskCancellationHandler { await t.value } onCancel: { t.cancel() }
         if self.generation == generation { nap = nil }
@@ -151,6 +178,18 @@ public final class CommandHub {
             asked.append((s, s.lookToken))
         }
         guard !anchors.isEmpty else { return }
+        // For local POSIX tabs when no UI inspector is watching per-process sockets/nettop,
+        // sample directly via Darwin Mach/libproc with zero subprocesses.
+        let wantsDetailedNetwork = asked.contains { $0.0.isWatchedByUI }
+        if executor.target.isLocal, !wantsDetailedNetwork, anchors.allSatisfy({ if case .posix = $0 { true } else { false } }) {
+            let batchAnchors = anchors
+            let frames = await Task.detached(priority: .utility) {
+                LocalCommandProbe.sample(anchors: batchAnchors)
+            }.value
+            guard !Task.isCancelled else { return }
+            for ((s, token), frame) in zip(asked, frames) { s.took(frame, token: token, stderr: "") }
+            return
+        }
         let r = await executor.run(RemoteScript(ProbeScripts.command, windows: WindowsProbeScripts.command),
                                    arguments: anchors.flatMap(\.probeArguments), timeout: 20, purpose: "monitor")
         guard !Task.isCancelled else { return }
@@ -161,8 +200,13 @@ public final class CommandHub {
             asked.forEach { $0.0.lookFailed(why) }
             return
         }
-        let frames = ProbeParser.commandBatch(r.output, anchors: anchors)
-        let errors = DiagnosticLog.tail(r.errorOutput)
+        let output = r.output
+        let errOutput = r.errorOutput
+        let batchAnchors = anchors
+        let (frames, errors) = await Task.detached(priority: .utility) {
+            (ProbeParser.commandBatch(output, anchors: batchAnchors), DiagnosticLog.tail(errOutput))
+        }.value
+        guard !Task.isCancelled else { return }
         for ((s, token), frame) in zip(asked, frames) { s.took(frame, token: token, stderr: errors) }
     }
 
@@ -173,9 +217,10 @@ public final class CommandHub {
         let online = samplers.values.filter(\.isOnline).sorted { $0.id.uuidString < $1.id.uuidString }
         guard watchEnabled, !online.isEmpty else { stopWatcher(); return }
         if let retry = watcherRetryAt, Date() < retry { return }
-        // Anchors of idle terminals too (tmux is asked; plain shells know theirs): every 30 s or after a change.
-        if anchorsRefreshedAt == nil || Date().timeIntervalSince(anchorsRefreshedAt!) > 30 {
-            for s in online {
+        // Resolve anchors on startup, after an online/offline change, or for any tab without one
+        // yet (no 30 s idle tmux polling; watcher `.gone` invalidates `anchorsRefreshedAt`).
+        if anchorsRefreshedAt == nil || online.contains(where: { $0.knownAnchor == nil }) {
+            for s in online where anchorsRefreshedAt == nil || s.knownAnchor == nil {
                 guard !Task.isCancelled else { return }
                 _ = await s.resolveAnchor()
             }
@@ -184,15 +229,19 @@ public final class CommandHub {
         }
         let covered = online.filter { $0.knownAnchor != nil }
         let anchors = covered.compactMap(\.knownAnchor)
-        if watcher != nil && anchors == watchedAnchors && covered.map(\.id) == watched { return }
+        if hasActiveWatcher && anchors == watchedAnchors && covered.map(\.id) == watched { return }
         guard !Task.isCancelled else { return }
         stopWatcher()
         guard !anchors.isEmpty else { return }
+        if executor.target.isLocal, anchors.allSatisfy({ if case .posix = $0 { true } else { false } }) {
+            startLocalWatcher(covered: covered, anchors: anchors)
+            return
+        }
         guard await executor.backgroundWorkAllowed() else { return }
         let platform = await executor.resolvedPlatform(quiet: true)
         // Stopped (no terminals left, the Mac going to sleep) or another round started one while this
         // one waited: a watcher started now would run on with nobody to stop it.
-        guard !Task.isCancelled, watcher == nil else { return }
+        guard !Task.isCancelled, !hasActiveWatcher else { return }
         let s = RemoteStream(separator: "\n")
         watched = covered.map(\.id)
         watchedAnchors = anchors
@@ -220,10 +269,43 @@ public final class CommandHub {
             self.wake()
         }
         watcher = s
+        // Non-Linux remote hosts (macOS/BSD) fork `ps | awk` on each tick; pass `-m 1.5` to cap
+        // their polling pace while Linux keeps reading `/proc` with shell built-ins at `watchInterval`.
         let args = platform.isWindows ? anchors.flatMap(\.probeArguments)
-            : ["-i", Self.format(watchInterval)] + anchors.flatMap(\.probeArguments)
+            : ["-i", Self.format(watchInterval), "-m", "1.5"] + anchors.flatMap(\.probeArguments)
         s.start(executor: executor, script: RemoteScript(ProbeScripts.commandWatch, windows: WindowsProbeScripts.commandWatch),
                 platform: platform, arguments: args, purpose: "monitor")
+    }
+
+    /// Native in-process watcher for local POSIX shells: reads `proc_pidinfo(PROC_PIDTBSDINFO)` off
+    /// the main actor with zero subprocesses and notifies only when a tab's foreground state changes.
+    private func startLocalWatcher(covered: [CommandSampler], anchors: [ShellAnchor]) {
+        watched = covered.map(\.id)
+        watchedAnchors = anchors
+        let ids = watched
+        let pids: [Int] = anchors.compactMap { if case .posix(let pid) = $0 { pid } else { nil } }
+        let step = max(watchInterval, 0.5)
+        let taskGeneration = generation
+        localWatchTask = Task { [weak self] in
+            var previous: [WatchEvent?] = Array(repeating: nil, count: pids.count)
+            while !Task.isCancelled {
+                let events = await Task.detached(priority: .utility) {
+                    pids.map { LocalCommandProbe.watchEvent(forShellPid: $0) }
+                }.value
+                guard !Task.isCancelled, let self, self.generation == taskGeneration, self.watched == ids else { return }
+                var changed = false
+                for i in events.indices where events[i] != previous[i] {
+                    previous[i] = events[i]
+                    if let s = self.samplers[ids[i]] {
+                        s.watched(events[i])
+                        if events[i] == .gone { self.anchorsRefreshedAt = nil }
+                        changed = true
+                    }
+                }
+                if changed { self.wake() }
+                try? await Task.sleep(for: .seconds(step))
+            }
+        }
     }
 
     private func watcherSaid(_ line: String) {
@@ -235,6 +317,8 @@ public final class CommandHub {
 
     private func stopWatcher() {
         watcher?.stop()
+        localWatchTask?.cancel()
+        localWatchTask = nil
         // Its news no longer holds: those terminals are looked at by their own schedule again.
         for id in watched { samplers[id]?.watcherStopped() }
         watcher = nil

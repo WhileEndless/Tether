@@ -37,7 +37,8 @@ struct GPUPanel: View {
                 .disabled(gpus.isEmpty && processes.isEmpty)
             }
         }
-        .task {
+        .task(id: monitor.paused) {
+            guard !monitor.paused else { return }
             while !Task.isCancelled {
                 await monitor.refreshGPUProcesses()
                 try? await Task.sleep(for: .seconds(monitor.panelWait(5)))

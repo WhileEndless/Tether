@@ -46,8 +46,15 @@ final class AppLock {
         RecordingKeyStore.provideSealing()
         RecordingCrypto.encryptNew = settings.encryptRecordings
         if mode == .off {
-            installKey(RecordingKeyStore.trustedStoredKey())
-            work()
+            // Read the keychain and check recording headers off `@MainActor` (just like
+            // `unlockWithSystem`) so app launch never stalls scanning the Recordings folder.
+            Task { @MainActor in
+                let key = await Task.detached(priority: .userInitiated) {
+                    RecordingKeyStore.trustedStoredKey()
+                }.value
+                self.installKey(key)
+                work()
+            }
         } else {
             isLocked = true
             afterFirstUnlock.append(work)
@@ -71,21 +78,29 @@ final class AppLock {
     func unlockWithSystem(byUser: Bool = true) async {
         guard isLocked, canUseSystemUnlock, !unlocking, byUser || !screenAway else { return }
         // With a Tether password, Touch ID needs the keychain copy of the very same key.
+        // Check existence (metadata only) first; read the secret key only after Touch ID succeeds.
         unlocking = true
-        // The keychain and the recordings' headers are read in the background.
-        let password = mode == .password
-        let key = await Task.detached(priority: .userInitiated) {
-            password ? RecordingKeyStore.keychainCopyOfPasswordKey() : RecordingKeyStore.trustedStoredKey()
-        }.value
-        if password && key == nil { unlocking = false; return }
         defer { unlocking = false }
+        let password = mode == .password
+        if password {
+            let hasCopy = await Task.detached(priority: .userInitiated) {
+                RecordingKeyStore.hasKeychainCopyOfPasswordKey
+            }.value
+            guard hasCopy else { return }
+        }
         let ctx = LAContext()
         var error: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else { return }
         do {
             try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "unlock Tether")
-            didUnlock(key: key)
-        } catch {}
+        } catch {
+            return
+        }
+        let key = await Task.detached(priority: .userInitiated) {
+            password ? RecordingKeyStore.keychainCopyOfPasswordKey() : RecordingKeyStore.trustedStoredKey()
+        }.value
+        if password && key == nil { return }
+        didUnlock(key: key)
     }
 
     /// The Tether password. Returns false when it is wrong (and delays the next try).
@@ -147,6 +162,7 @@ final class AppLock {
         // question asked meanwhile is not answered from them (`AppModel.answer`).
         SecretGate.shared.lock()
         AppModel.shared.quickConnectPasswords.removeAll()
+        AppModel.shared.signIns.clearLateSaves()
         // What notifications showed of terminals' text goes from Notification Center too.
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         TerminalRegistry.shared.releaseEarlierOutput()

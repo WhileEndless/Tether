@@ -12,7 +12,8 @@ final class TmuxDriver {
         /// Output printed while disconnected: the last `rows` of history + the screen.
         case catchUp(info: TmuxPaneInfo, anchor: HistoryCatchUp.Anchor, rows: Int)
         /// The same look again with wrapped lines joined: what is added comes as the lines they were.
-        case catchUpJoined(info: TmuxPaneInfo, anchor: HistoryCatchUp.Anchor, rows: [[UInt8]], resume: HistoryCatchUp.Resume)
+        /// `skip` is the row offset into `rows`/`plain` where the joined capture starts.
+        case catchUpJoined(info: TmuxPaneInfo, anchor: HistoryCatchUp.Anchor, rows: [[UInt8]], plain: [String], skip: Int, resume: HistoryCatchUp.Resume)
         case activity
         case foreground
         /// The window's size now (it may follow another client of the session).
@@ -53,7 +54,7 @@ final class TmuxDriver {
     /// The terminal's real size; nil while it is not known yet (the view sends it once laid out).
     var size: () -> (cols: Int, rows: Int)? = { (80, 24) }
     /// The local screen's last used rows, to find where to continue after a reconnect.
-    var screenTail: () -> HistoryCatchUp.Anchor? = { nil }
+    var screenTail: (@escaping (HistoryCatchUp.Anchor?) -> Void) -> Void = { $0(nil) }
     /// Whether the local terminal shows its alternate screen now.
     var localOnAlternateScreen: () -> Bool = { false }
     /// The most history a catch-up may fetch (what the server keeps for Tether's sessions).
@@ -74,6 +75,8 @@ final class TmuxDriver {
     /// Told the position whenever tmux says it.
     var onPosition: (HistoryPosition) -> Void = { _ in }
     private var panePID: Int?
+    /// Last known shell PID of the active pane (from `TmuxPaneInfo`), updated on attach and pane switches.
+    var cachedPanePID: Int? { panePID }
 
     /// About how many rows the pane's history gained since `last` — only to size the first look
     /// (where to continue is always found by the rows themselves; when they are not in that look,
@@ -177,8 +180,9 @@ final class TmuxDriver {
             } else {
                 bufferedOutput.append((pane, data))
             }
-        case .commandReply(_, let success, let lines):
-            handleReply(success: success, lines: lines)
+        case .commandReply(let number, let success, let lines):
+            let flags = parser.consumeReplyFlags(for: number)
+            handleReply(success: success, lines: lines, flags: flags)
         case .exit(let reason):
             exited = true
             answerForegroundQueries(nil)
@@ -194,12 +198,17 @@ final class TmuxDriver {
         }
     }
 
-    private func handleReply(success: Bool, lines: [[UInt8]]) {
-        // tmux answers the command that started the client before ours. If the first reply is
-        // empty while we are waiting for pane info, it is that initial block.
+    private func handleReply(success: Bool, lines: [[UInt8]], flags: Int? = nil) {
+        // tmux answers the command that started the client before ours (with flags == 0). If the
+        // first reply while waiting for `paneInfo` is empty — or has flags == 0 and is not a valid
+        // paneInfo line (e.g. output from a user's attach hook) — skip that initial block so the
+        // pending FIFO stays synchronized.
         if !seenFirstReply {
             seenFirstReply = true
-            if case .paneInfo = pending.first, lines.isEmpty { return }
+            if case .paneInfo = pending.first {
+                if lines.isEmpty { return }
+                if flags == 0, TmuxPaneInfo(line: String(decoding: lines[0], as: UTF8.self)) == nil { return }
+            }
         }
         guard !pending.isEmpty else { return }
         let kind = pending.removeFirst()
@@ -232,16 +241,20 @@ final class TmuxDriver {
             } else if firstTime {
                 screenNeedsRedraw = true
             }
-            if firstTime && isReattach && !terminalIsEmpty && !info.alternateScreen, let anchor = screenTail() {
-                // Reconnected: add what the pane printed meanwhile, then continue live.
+            if firstTime && isReattach && !terminalIsEmpty && !info.alternateScreen {
                 restoring = true
-                // The first look: about as much as the history grew since this tab last asked (the
-                // margin covers a count a little off), else the last thousand rows. Further back in
-                // steps only when the rows seen last are not in it.
-                let added = Self.rowsAdded(since: last, now: info, sizeToSend: size())
-                let rows = min(info.historySize, added.map { $0 + Self.catchUpMargin } ?? Self.catchUpProbe)
-                send(TmuxCommands.capturePane(pane: info.paneID, historyLines: max(rows, 1), join: false),
-                     expect: .catchUp(info: info, anchor: anchor, rows: rows))
+                screenTail { [weak self] anchor in
+                    guard let self, !self.exited, self.paneID == info.paneID else { return }
+                    guard let anchor else {
+                        self.send(TmuxCommands.capturePane(pane: info.paneID, historyLines: 0, join: false),
+                                  expect: .capture(info: info, fullHistory: false))
+                        return
+                    }
+                    let added = Self.rowsAdded(since: last, now: info, sizeToSend: self.size())
+                    let rows = min(info.historySize, added.map { $0 + Self.catchUpMargin } ?? Self.catchUpProbe)
+                    self.send(TmuxCommands.capturePane(pane: info.paneID, historyLines: max(rows, 1), join: false),
+                              expect: .catchUp(info: info, anchor: anchor, rows: rows))
+                }
             } else if (firstTime && isReattach) || switched || redrawRequested {
                 redrawing = redrawRequested
                 redrawRequested = false
@@ -285,16 +298,23 @@ final class TmuxDriver {
         case .catchUp(let info, let anchor, let rows):
             let plain = lines.map(HistoryCatchUp.plainText)
             if success, let resume = HistoryCatchUp.resume(captured: plain, anchor: anchor.lines) {
-                // Something to add: asked once more with wrapped lines joined (one more round trip).
+                // Something to add: ask once more with wrapped lines joined, requesting only the
+                // tail around `resume.index` instead of re-transferring up to 100k unchanged rows.
                 if resume.index < lines.count {
                     // Output that came before this answer is in it; what comes from now on is kept
                     // (see `.catchUpJoined`).
                     bufferedOutput.removeAll()
-                    send(TmuxCommands.capturePane(pane: info.paneID, historyLines: max(rows, 1), join: true),
-                         expect: .catchUpJoined(info: info, anchor: anchor, rows: lines, resume: resume))
+                    let historyCount = max(lines.count - info.height, 0)
+                    // For large multi-thousand-row catch-ups (e.g. 10k/100k rows), only re-fetch
+                    // the joined tail around `resume.index` instead of transferring the full history twice.
+                    let skip = (rows > Self.catchUpProbe && resume.index > 64 && lines.count >= info.height)
+                        ? min(resume.index - 32, historyCount) : 0
+                    let joinedHistory = skip > 0 ? max(historyCount - skip, 0) : max(rows, 1)
+                    send(TmuxCommands.capturePane(pane: info.paneID, historyLines: joinedHistory, join: true),
+                         expect: .catchUpJoined(info: info, anchor: anchor, rows: lines, plain: plain, skip: skip, resume: resume))
                     return
                 }
-                addCaughtUp(info: info, anchor: anchor, rows: lines, joined: nil, resume: resume)
+                addCaughtUp(info: info, anchor: anchor, rows: lines, plain: plain, joined: nil, skip: 0, resume: resume)
             } else if success, let more = Self.nextCatchUp(after: rows, available: min(info.historySize, catchUpLimit)) {
                 // More was printed than this look covered: look further back, in steps.
                 send(TmuxCommands.capturePane(pane: info.paneID, historyLines: more, join: false),
@@ -318,8 +338,9 @@ final class TmuxDriver {
             restoring = false
             bufferedOutput.removeAll() // the capture already contains this output
             markReady()
-        case .catchUpJoined(let info, let anchor, let rows, let resume):
-            let joinedUsed = addCaughtUp(info: info, anchor: anchor, rows: rows, joined: success ? lines : nil, resume: resume)
+        case .catchUpJoined(let info, let anchor, let rows, let plain, let skip, let resume):
+            let joinedUsed = addCaughtUp(info: info, anchor: anchor, rows: rows, plain: plain,
+                                         joined: success ? lines : nil, skip: skip, resume: resume)
             restoring = false
             // The joined capture already contains what came meanwhile. Without it (it did not line
             // up: more was printed between the two answers), that output follows as it came.
@@ -333,9 +354,11 @@ final class TmuxDriver {
     /// Returns whether the joined lines were used.
     @discardableResult
     private func addCaughtUp(info: TmuxPaneInfo, anchor: HistoryCatchUp.Anchor, rows lines: [[UInt8]],
-                             joined: [[UInt8]]?, resume: HistoryCatchUp.Resume) -> Bool {
-        let plain = lines.map(HistoryCatchUp.plainText)
-        let tail = joined.flatMap { HistoryCatchUp.joinedLines(rows: plain, joined: $0, from: resume.index) }
+                             plain: [String], joined: [[UInt8]]?, skip: Int, resume: HistoryCatchUp.Resume) -> Bool {
+        let tail = joined.flatMap { j in
+            let rowSlice = skip > 0 ? Array(plain[skip...]) : plain
+            return HistoryCatchUp.joinedLines(rows: rowSlice, joined: j, from: resume.index - skip)
+        }
         let out = HistoryCatchUp.output(captured: tail ?? lines, from: tail == nil ? resume.index : 0,
                                         anchorRow: max(anchor.lastRow - resume.rowsBack, 0), cursorRow: anchor.cursorRow,
                                         height: info.height, cursor: (info.cursorX, info.cursorY),
@@ -361,8 +384,9 @@ final class TmuxDriver {
         Array((Self.modesOff + info.modes.sequence(cursorX: info.cursorX, cursorY: info.cursorY, height: info.height)).utf8)
     }
 
-    /// Mouse reporting, bracketed paste, focus reports and application keys off.
-    static let modesOff = "\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?2004l\u{1b}[?1004l\u{1b}[?1l\u{1b}>"
+    /// Mouse reporting (including SGR pixel mode 1016), synchronized output, Kitty keyboard mode,
+    /// bracketed paste, focus reports and application keys off.
+    static let modesOff = "\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1016l\u{1b}[?2004l\u{1b}[?1004l\u{1b}[?2026l\u{1b}[=0;1u\u{1b}[?1l\u{1b}>"
 
     private func flushBuffered() {
         let items = bufferedOutput

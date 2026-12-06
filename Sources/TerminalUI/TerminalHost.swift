@@ -107,12 +107,15 @@ public struct TerminalHost: NSViewRepresentable {
 
     public func updateNSView(_ container: Container, context: Context) {
         let changed = container.session !== session || container.wantsFocus != focused
+        let wasAttached = !container.subviews.isEmpty
         container.session = session
         container.isCurrent = isCurrent
         container.wantsFocus = focused
         if changed { container.focusRetriesRemaining = 2 }
         container.claim()
-        container.focusTerminal(takeBack: changed)
+        if changed || !wasAttached {
+            container.focusTerminal(takeBack: changed)
+        }
         if changed {
             // The first focus request may race the connection card and SwiftUI's final layout at
             // launch.  Retry after that transaction commits so a selected terminal is actually

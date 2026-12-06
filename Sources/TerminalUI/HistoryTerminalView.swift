@@ -1,6 +1,7 @@
 import AppKit
 import SwiftTerm
 import RecordingKit
+import SessionKit
 import TerminalText
 
 /// Earlier output than the live terminal holds, shown over it while the user scrolls back: a
@@ -111,6 +112,9 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         nativeBackgroundColor = live.theme.background
         selectedTextBackgroundColor = live.theme.selection
         optionAsMetaKey = live.optionAsMetaKey
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = live.theme.background.cgColor
     }
 
     // MARK: Sizes
@@ -142,6 +146,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// What a load replays, and where the rows of interest are.
     private struct Replay: Sendable {
         var data: Data
+        var lineBreaks = 0
         /// Where `data` starts in the recording.
         var start: Int
         var window: Window
@@ -162,6 +167,8 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         var base = 0
         /// The terminal it was worked out for.
         var shape: Shape?
+        /// The terminal dimensions in force at `start` (from the latest preceding `SizeMarker`).
+        var initialSize: (cols: Int, rows: Int)? = nil
         /// Positions whose rows a find needs (its matches' places in the recording).
         var findCuts: [Int] = []
     }
@@ -196,10 +203,20 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
               knowsTyping: live.historyIndex?()?.marks.isEmpty == false)
     }
 
+    // Each compactor allocates a terminal buffer and hands a replay to AppKit.
+    // Limit simultaneous completions when several tabs open their recordings together.
+    nonisolated private static let preparationQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "tether.history-prepare"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+
     /// Works out what `replay` leaves on a terminal of its own (off the main thread and off the
     /// recording's queue), then hands it to `then` on the main thread.
     nonisolated private static func prepare(_ replay: Replay, _ shape: Shape, then: @escaping @MainActor (Replay) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
+        preparationQueue.addOperation {
             var r = replay
             r.shape = shape
             for _ in 0..<6 {
@@ -211,16 +228,19 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
                     + r.findCuts.filter { $0 > r.start && $0 < end }
                 cuts.formUnion(wanted.compactMap { snap($0, in: r.data, start: r.start) })
                 cuts.insert(r.anchor)
+                cuts.insert(end)
                 if let s = r.liveStart { cuts.insert(s) }
                 r.compacted = ReplayCompactor.compact([UInt8](r.data), start: r.start, cuts: Array(cuts), cols: shape.cols,
                                                       rows: shape.rows, scrollback: shape.scrollback,
                                                       startsInAlternate: r.startsInAlternate, programsMayClear: shape.programsMayClear,
-                                                      keepRedraws: shape.keepRedraws, knowsTyping: shape.knowsTyping)
+                                                      keepRedraws: shape.keepRedraws, knowsTyping: shape.knowsTyping,
+                                                      initialSize: r.initialSize)
                 // At this width the lines read take more rows than the view keeps (it got narrower
                 // after they were read): the line asked for went from the top with the oldest rows.
                 // Fewer lines are kept, so it stays.
                 guard let c = r.compacted, c.rows[r.anchor] == nil, c.trimmedAway.contains(r.anchor), Self.shorten(&r) else { break }
             }
+            r.lineBreaks = Self.lineBreaks(in: r.data)
             let ready = r
             DispatchQueue.main.async { MainActor.assumeIsolated { then(ready) } }
         }
@@ -254,9 +274,17 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         max(Int(Double(live.historyWindowLines) / max(rowsPerLine, 1)), getTerminal().rows * 3)
     }
 
+    /// Adjacent wheel steps only need a neighborhood. Very dense redraws may leave
+    /// too few rows to scroll before another read; keep the larger window in that case.
+    private func browsingLines(rowsPerLine: Double) -> Int {
+        let full = windowLines(rowsPerLine: rowsPerLine)
+        if shown != nil, bufferRows < 2 * prefetchMargin { return full }
+        return min(full, max(4096, getTerminal().rows * 64))
+    }
+
     /// Rows per line in what is replayed now (1 before anything is).
     var rowsPerLine: Double {
-        guard let shown, shown.end > shown.start else { return live.rowsPerLine }
+        guard let shown, shown.end > shown.start else { return live.displayedRowsPerLine }
         let lines = max(replayedLines, 1)
         // Every row the replay made, those trimmed from its top included.
         return max(1, Double(bufferRows + getTerminal().buffer.totalLinesTrimmed) / Double(lines))
@@ -269,7 +297,12 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// dropped, how many of that line's rows it still shows (the history shows the whole line).
     func enter(liveLines: Int, liveTopOffset: Int, liveTopRows: Int?, done: @escaping (Bool) -> Void) {
         guard !loading, let reader = live.historyReader else { done(false); return }
-        let lines = windowLines(rowsPerLine: live.rowsPerLine)
+        let density = live.displayedRowsPerLine
+        let nearby = browsingLines(rowsPerLine: density)
+        // Keep the larger range if the live rows leave less than one prefetch margin in
+        // their half. Entering history must expose a useful earlier page as well as the seam.
+        let lines = liveTopOffset == 0 && liveLines + prefetchMargin < nearby / 2
+            ? nearby : windowLines(rowsPerLine: density)
         let chunk = max(min(live.historyChunkLines, lines / 2), 1)
         let rows = getTerminal().rows
         let index = live.historyIndex?()
@@ -293,6 +326,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             replay.base = base
             replay.startLine = Self.line(of: replay.start, index: index, base: base, snap: snap)
             replay.startsInAlternate = Self.alternateScreen(at: replay.start, snap: snap)
+            replay.initialSize = Self.sizeAt(replay.start, snap: snap)
             replay.findCuts = findCuts
             Self.prepare(replay, shape) { replay in
                 self?.whenCurrent(replay) { replay in
@@ -308,32 +342,40 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     func slide(up: Bool) {
         guard !loading, let shown, let reader = live.historyReader else { return }
         if up, shown.start == 0 { return }
-        let lines = windowLines(rowsPerLine: rowsPerLine)
+        let lines = browsingLines(rowsPerLine: rowsPerLine)
         let chunk = max(min(live.historyChunkLines, lines / 2), 1)
         let rows = getTerminal().rows
-        let liveLines = live.linesAboveCursor
+        let liveLines = live.displayedLinesAboveCursor
         let index = live.historyIndex?()
         // What stays of the window is in memory already (what it replayed): only the new chunk is
         // read from the recording.
         let held = replayed
+        let keepFromOffset = up ? nil : offsetAtTop
         let shape = self.shape
         let findCuts = live.findCutOffsets()
         loading = true
         let started = reader { [weak self] snap in
             let url = snap.url, total = snap.length
             let base = Self.base(index, url)
-            func breaks(_ d: Data) -> Int { d.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) } }
             var replay: Replay
             if up {
                 let before = snap.lines(endingAt: shown.start, count: chunk)
-                let keep = max(lines - breaks(before.data) - rows, rows)
+                let keep = max(lines - Self.lineBreaks(in: before.data) - rows, rows)
                 let rest = Self.kept(held, startingAt: shown.start, count: keep)
                 replay = Replay(data: before.data + rest.data, start: before.start, window: Window(start: before.start, end: rest.end),
                                 total: total, anchor: shown.start, liveStart: nil, marks: [])
             } else {
                 let after = snap.lines(startingAt: shown.end, count: chunk)
-                let keep = max(lines - breaks(after.data) - rows, rows)
-                let stays = Self.kept(held, endingAt: shown.end, count: keep)
+                let keep = max(lines - Self.lineBreaks(in: after.data) - rows, rows)
+                var stays = Self.kept(held, endingAt: shown.end, count: keep)
+                // Dense inline redraws at the tail of `held` can consume `keep` raw line breaks
+                // in only a few screen rows. Ensure `stays` still covers the currently visible top.
+                if let topOff = keepFromOffset, topOff >= shown.start, topOff < stays.start {
+                    let rel = topOff - shown.start
+                    if rel < held.count {
+                        stays = (topOff, held.subdata(in: (held.startIndex + rel)..<held.endIndex))
+                    }
+                }
                 replay = Replay(data: stays.data + after.data, start: stays.start, window: Window(start: stays.start, end: after.end),
                                 total: total, anchor: shown.end, liveStart: nil, marks: [])
             }
@@ -345,6 +387,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             replay.base = base
             replay.startLine = Self.line(of: replay.start, index: index, base: base, snap: snap)
             replay.startsInAlternate = Self.alternateScreen(at: replay.start, snap: snap)
+            replay.initialSize = Self.sizeAt(replay.start, snap: snap)
             // The line at the edge being scrolled past stays where it is on screen.
             replay.findCuts = findCuts
             Self.prepare(replay, shape) { replay in
@@ -363,9 +406,9 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     func show(offset: Int, indexed: Bool = false, skipLines: Int = 0, atTop: Bool = false, through: Int? = nil,
               done: ((Int) -> Void)? = nil) {
         guard !loading, let reader = live.historyReader else { return }
-        let lines = windowLines(rowsPerLine: shown == nil ? live.rowsPerLine : rowsPerLine)
+        let lines = windowLines(rowsPerLine: shown == nil ? live.displayedRowsPerLine : rowsPerLine)
         let rows = getTerminal().rows
-        let liveLines = live.linesAboveCursor
+        let liveLines = live.displayedLinesAboveCursor
         let index = live.historyIndex?()
         let shape = self.shape
         let findCuts = live.findCutOffsets()
@@ -374,8 +417,9 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             let url = snap.url, total = snap.length
             let base = Self.base(index, url)
             var at = min(max(indexed ? offset - base : offset, 0), total)
-            if skipLines > 0 {
-                let ahead = snap.lines(startingAt: at, count: skipLines)
+            let effectiveSkip = (indexed && offset < base) ? 0 : skipLines
+            if effectiveSkip > 0 {
+                let ahead = snap.lines(startingAt: at, count: effectiveSkip)
                 at = ahead.end
             }
             // From the start of the line at (or after) the position.
@@ -401,6 +445,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             replay.base = base
             replay.startLine = Self.line(of: replay.start, index: index, base: base, snap: snap)
             replay.startsInAlternate = Self.alternateScreen(at: replay.start, snap: snap)
+            replay.initialSize = Self.sizeAt(replay.start, snap: snap)
             replay.findCuts = findCuts
             Self.prepare(replay, shape) { replay in
                 self?.whenCurrent(replay) { replay in
@@ -434,13 +479,19 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         return index.removedLength(firstPart: RecordingParts.parts(of: url).first?.number)
     }
 
+    nonisolated private static func lineBreaks(in data: Data) -> Int {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            bytes.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) }
+        }
+    }
+
     /// The line number (in the whole session) at reader position `offset`, a line start.
     nonisolated private static func line(of offset: Int, index: RecordingIndex?, base: Int, snap: RecordingSnapshot) -> Int? {
         guard let index, index.isExact else { return nil }
         let checkpoint = index.checkpoint(before: offset + base)
         let from = checkpoint.offset - base
         guard from >= 0, from <= offset else { return nil }
-        return checkpoint.line + snap.bytes(from: from, to: offset).reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) }
+        return checkpoint.line + lineBreaks(in: snap.bytes(from: from, to: offset))
     }
 
     /// Drops half of what comes before the anchor and, when more comes after it, a quarter of
@@ -465,8 +516,9 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             let middle = data.startIndex + beforeCount / 2
             if let nl = data[middle..<anchor].firstIndex(of: 0x0a) ?? (data[anchor - 1] == 0x0a ? anchor - 1 : nil) {
                 let dropped = data[data.startIndex...nl]
-                r.startLine = r.startLine.map { $0 + dropped.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) } }
+                r.startLine = r.startLine.map { $0 + lineBreaks(in: dropped) }
                 r.startsInAlternate = alternateScreen(in: dropped, from: r.startsInAlternate)
+                if let lastSize = SizeMarker.last(in: [UInt8](dropped)[...]) { r.initialSize = lastSize }
                 r.start += dropped.count
                 r.window.start = r.start
                 data = data[(nl + 1)...]
@@ -480,24 +532,38 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         return changed
     }
 
-    /// Whether a full-screen program's screen is up at reader position `offset`: the last switch to
-    /// or from it in the output before (within a few megabytes).
+    /// The terminal size recorded most recently before `offset` (Tether writes a `SizeMarker`
+    /// on every resize and at least every 1 MiB, so a 2 MiB lookback always covers it).
+    nonisolated private static func sizeAt(_ offset: Int, snap: RecordingSnapshot) -> (cols: Int, rows: Int)? {
+        guard offset > 0 else { return nil }
+        let bytes = snap.bytes(from: max(offset - (2 << 20), 0), to: offset)
+        return SizeMarker.last(in: [UInt8](bytes)[...])
+    }
+
+    /// Whether a full-screen program's screen is up at reader position `offset`: scans backward
+    /// across chunks until the last switch to or from it is found (never truncating at 4 MiB for
+    /// long full-screen TUI sessions).
     nonisolated private static func alternateScreen(at offset: Int, snap: RecordingSnapshot) -> Bool {
         guard offset > 0 else { return false }
-        return alternateScreen(in: snap.bytes(from: max(offset - (4 << 20), 0), to: offset), from: false)
+        let step = 2 << 20
+        var end = offset
+        while end > 0 {
+            let start = max(end - step, 0)
+            let chunk = snap.bytes(from: start, to: min(end + 32, snap.length))
+            let found: Bool? = chunk.withUnsafeBytes { bytes in
+                ScrollbackRule.alternateScreenSwitches(in: bytes).last?.on
+            }
+            if let found { return found }
+            end = start
+        }
+        return false
     }
 
     /// Whether a full-screen program's screen is up after `before`, given whether it was before it.
-    nonisolated private static func alternateScreen(in before: Data, from: Bool) -> Bool {
-        var on = from, i = before.startIndex
-        let enters = ["\u{1b}[?1049h", "\u{1b}[?1047h", "\u{1b}[?47h"].map { Array($0.utf8) }
-        let leaves = ["\u{1b}[?1049l", "\u{1b}[?1047l", "\u{1b}[?47l"].map { Array($0.utf8) }
-        while let esc = before[i...].firstIndex(of: 0x1b) {
-            let rest = before[esc...]
-            if enters.contains(where: { rest.starts(with: $0) }) { on = true } else if leaves.contains(where: { rest.starts(with: $0) }) { on = false }
-            i = esc + 1
+    nonisolated static func alternateScreen(in before: Data, from initial: Bool) -> Bool {
+        before.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            ScrollbackRule.alternateScreenSwitches(in: bytes).last?.on ?? initial
         }
-        return on
     }
 
     /// The index's commands within a window, in reader positions.
@@ -603,17 +669,35 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// was at when it first reached each — the scale the scroller and the find's marks use. Output
     /// redrawn in place has many more line breaks than rows, so rows are not lines there.
     private var rowLines: [(row: Int, line: Double)] = []
+    var hasRowLines: Bool { !rowLines.isEmpty }
+
+    /// Rebuilds `rowLines` lazily if the recording index finished building after this chunk loaded.
+    func ensureRowLines() {
+        if rowLines.isEmpty, !offsetRows.isEmpty { noteRowLines() }
+    }
 
     private func noteRowLines() {
         guard let index = live.historyIndex?(), index.isExact, !index.checkpoints.isEmpty else { rowLines = []; return }
+        // Build in ascending byte-offset order so cursor-up redraws cannot poison earlier rows
+        // with later line numbers and create artificial cliffs/plateaus.
+        var byRow: [Int: Double] = [:]
+        var maxRowSeen = Int.min
+        for o in offsetRows {
+            let line = index.line(near: o.offset + indexBase)
+            if o.row > maxRowSeen {
+                byRow[o.row] = line
+                maxRowSeen = o.row
+            } else if byRow[o.row] == nil {
+                byRow[o.row] = line
+            }
+        }
         var out: [(row: Int, line: Double)] = []
+        out.reserveCapacity(byRow.count)
         var highest = -Double.infinity
-        for o in offsetRows.sorted(by: { ($0.row, $0.offset) < ($1.row, $1.offset) }) {
-            // Never back: a row lower down is not an earlier line.
-            let line = max(index.line(near: o.offset + indexBase), highest)
+        for row in byRow.keys.sorted() {
+            let line = max(byRow[row]!, highest)
             highest = line
-            if out.last?.row == o.row { continue }
-            out.append((o.row, line))
+            out.append((row, line))
         }
         rowLines = out
     }
@@ -651,26 +735,104 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// The row of the line a load kept or showed.
     private(set) var anchorRow = 0
 
+    /// While a replacement page is assembled the visible rows must remain readable by AppKit
+    /// and by callers. Suppressing invalidation alone still exposes a half-filled emulator.
+    private final class PagePreview: TerminalView {
+        override var canBecomeKeyView: Bool { false }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    private var preview: PagePreview?
+    var displayedPage: TerminalView {
+        if let preview, !preview.isHidden { return preview }
+        return self
+    }
+
+    private func keepDisplayedPage() {
+        guard !isHidden, shown != nil else { return }
+        let source = getTerminal()
+        let page: PagePreview
+        if let preview {
+            if !preview.isHidden { return } // a resize restarted preparation
+            page = preview
+        } else {
+            var options = TerminalOptions.default
+            options.scrollback = 0
+            page = PagePreview(frame: bounds, font: font, options: options)
+            page.setAccessibilityElement(false)
+            page.autoresizingMask = [.width, .height]
+            HistoryScroller.hideNativeScroller(of: page)
+            page.feed(text: "\u{1b}[?25l")
+            addSubview(page)
+            preview = page
+        }
+        page.frame = bounds
+        if page.font != font { page.font = font }
+        page.installColors(live.theme.ansi)
+        page.nativeForegroundColor = nativeForegroundColor
+        page.nativeBackgroundColor = nativeBackgroundColor
+        if page.selectedTextBackgroundColor != selectedTextBackgroundColor {
+            page.selectedTextBackgroundColor = selectedTextBackgroundColor
+        }
+        page.wantsLayer = true
+        page.layer?.isOpaque = false
+        page.layer?.backgroundColor = live.theme.background.cgColor
+        let target = page.getTerminal()
+        if target.cols != source.cols || target.rows != source.rows {
+            target.resize(cols: source.cols, rows: source.rows)
+        }
+        for row in 0..<source.rows {
+            guard let old = source.getLine(row: row), let new = target.getLine(row: row) else { continue }
+            new.copyFrom(line: old)
+            // Composed characters are interned in the terminal that received them.
+            for col in 0..<min(old.count, source.cols) where !old[col].isSimpleRune {
+                var cell = old[col]
+                target.updateCharData(&cell, char: source.getCharacter(for: old[col]), size: Int32(old[col].width))
+                new[col] = cell
+            }
+        }
+        page.selection.selectNone()
+        if selection.active {
+            let top = source.buffer.yDisp
+            let (a, b) = Position.compare(selection.start, selection.end) == .after
+                ? (selection.end, selection.start) : (selection.start, selection.end)
+            if a.row < top + source.rows, b.row >= top {
+                let start = a.row < top ? Position(col: 0, row: 0) : Position(col: a.col, row: a.row - top)
+                let end = b.row >= top + source.rows ? Position(col: source.cols, row: source.rows - 1) : Position(col: b.col, row: b.row - top)
+                page.selection.setSelection(start: start, end: end)
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        page.isHidden = false
+        page.needsDisplay = true
+        // Paint the frozen snapshot synchronously before resetting this terminal's buffer so a
+        // freshly created or resized preview never shows blank pixels while the next chunk feeds.
+        if window != nil { page.displayIfNeeded() }
+        CATransaction.commit()
+    }
+
     /// Puts `r` in: its rows are drawn a slice at a time (never holding the main thread long),
     /// while what was shown stays on screen; then the view is placed. `done` says whether it is in.
     private func apply(_ r: Replay, placement: Placement, partlyShownRows: Int? = nil, done: @escaping (Bool) -> Void = { _ in }) {
         notePlaced()
         var placement = placement
         if case .keepView(let up) = placement {
-            placement = .keep(offsetFromAnchor: up ? topInvariantRow - firstRowInvariant : topInvariantRow - cursorInvariantRow)
+            let endAnchor = offsetRows.last?.row ?? cursorInvariantRow
+            placement = .keep(offsetFromAnchor: up ? topInvariantRow - firstRowInvariant : topInvariantRow - endAnchor)
             keptRows = rowsText(at: topInvariantRow, count: 4)
         } else {
             keptRows = nil
         }
         let t = getTerminal()
         guard !r.data.isEmpty, let c = r.compacted else { giveUp(); done(false); return }
+        keepDisplayedPage()
         t.resetToInitialState()
         t.changeScrollback(live.historyWindowLines + live.historyWindowLines / 4)
         feeding = true
         resizedWhileFeeding = false
         holdingDisplay = true
         let resolved = placement
-        feedSlices(ImageSequenceFilter.filtered(c.bytes), from: 0) { [weak self] in
+        feedSlices(c.bytes) { [weak self] in
             guard let self else { return }
             // The view got another size while the rows were drawn: they (and where the rows of
             // interest are) are worked out again for it, the old frame still showing meanwhile.
@@ -687,34 +849,55 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
                 }
                 return
             }
-            self.feed(byteArray: Array("\u{1b}[?25l".utf8)[...])
+            self.getTerminal().feed(text: "\u{1b}[?25l")
             self.feeding = false
-            self.holdingDisplay = false
-            self.setNeedsDisplay(self.bounds)
+            // Keep `holdingDisplay = true` until `place(...)` scrolls to the target row, then
+            // reveal and invalidate once so the view never paints row 0 before jumping.
             let placed = self.place(r, c, placement: resolved, partlyShownRows: partlyShownRows)
             // Wheel steps taken while the rows were drawn go on from where the view now is.
             let held = self.heldWheel
             self.heldWheel = []
-            if placed, case .keep = resolved { for event in held { self.scrollWheel(with: event) } }
+            if placed, case .keep = resolved, !held.isEmpty {
+                for event in held { self.scrollWheel(with: event) }
+                if let lastEvent = held.last {
+                    if lastEvent.scrollingDeltaY > 0 { self.request(up: true) }
+                    else if lastEvent.scrollingDeltaY < 0 { self.request(up: false) }
+                }
+            }
             done(placed)
         }
     }
 
-    /// The most the main thread is held at a time while rows are drawn.
-    nonisolated(unsafe) static var sliceTime: TimeInterval = 0.03
+    /// Observes a replay boundary (used to exercise a resize before placement).
+    var onReplaySlice: (() -> Void)?
+    private var feedJobID: UUID?
 
-    private func feedSlices(_ bytes: [UInt8], from start: Int, then: @escaping () -> Void) {
-        let began = ProcessInfo.processInfo.systemUptime
-        var at = start
-        while at < bytes.count, ProcessInfo.processInfo.systemUptime - began < Self.sliceTime {
-            let end = min(at + 16 * 1024, bytes.count)
-            feed(byteArray: bytes[at..<end])
-            at = end
+    private func cancelFeedSlices() {
+        if let id = feedJobID {
+            OutputScheduler.shared.cancel(id: id)
+            feedJobID = nil
         }
-        if at >= bytes.count { then(); return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.owner != nil else { return }
-            self.feedSlices(bytes, from: at, then: then)
+    }
+
+    /// Several recordings may become ready together. Their replay shares the same budget
+    /// as live output, while the last complete viewport remains available between slices.
+    private func feedSlices(_ bytes: [UInt8], then: @escaping () -> Void) {
+        cancelFeedSlices()
+        let id = UUID()
+        feedJobID = id
+        var at = 0
+        OutputScheduler.shared.enqueue(id: id, visible: { [weak self] in self?.window != nil }) { [weak self] in
+            guard let self, self.owner != nil, self.feedJobID == id else { return false }
+            let end = min(at + 16_384, bytes.count)
+            // Feed the headless emulator directly while `holdingDisplay` is active: avoids
+            // per-slice SwiftTerm display timers, cursor layout and accessibility posts.
+            if at < end { self.getTerminal().feed(buffer: bytes[at..<end]) }
+            at = end
+            self.onReplaySlice?()
+            if at < bytes.count { return true }
+            self.feedJobID = nil
+            then()
+            return false
         }
     }
 
@@ -727,7 +910,10 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         notePlaced()
         // Worked out off the main thread (`prepare`): the rows of interest (the line kept in view,
         // the live terminal's first line, commands) are where it found them.
-        var rows: [Int: Int] = [r.start: 0]
+        var rows: [Int: Int] = [:]
+        if !c.trimmedAway.contains(r.start), c.rows[r.start] != nil || c.rows.isEmpty {
+            rows[r.start] = 0
+        }
         for (k, v) in c.rows { rows[k] = v }
 
         shown = r.window
@@ -735,7 +921,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         firstLine = r.startLine
         replayed = r.data
         firstRowInvariant = 0
-        replayedLines = r.data.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) }
+        replayedLines = r.lineBreaks
         anchorRow = rows[r.anchor] ?? 0
         seamMatched = false
         liveTop = r.liveStart.flatMap { s in rows[s].map { (alignedSeam(near: $0), live.linesDropped) } }
@@ -752,10 +938,11 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             if ranNothing(m) { return nil }
             return (rows[m.at].map { lineStart(at: $0, linesUp: m.up) } ?? rows[m.offset]).map { ($0, m) }
         }
+        indexBase = r.base
         offsetRows = rows.sorted { $0.key < $1.key }.map { (offset: $0.key, row: $0.value) }
         noteRowLines()
-        indexBase = r.base
         let trimmed = t.buffer.totalLinesTrimmed
+        isPlacing = true
         switch placement {
         case .keep(var offset):
             if let shownRows = partlyShownRows, !seamMatched {
@@ -773,6 +960,8 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         case .show: scrollTo(row: max(anchorRow - trimmed - t.rows / 3, 0))
         case .top: scrollTo(row: max(anchorRow - trimmed, 0))
         }
+        lastScrolledRow = t.buffer.yDisp
+        isPlacing = false
         if prefetching, case .keep = placement {
             let up = topInvariantRow - trimmed < prefetchMargin
             let down = bufferRows - t.rows - t.buffer.yDisp < prefetchMargin
@@ -787,22 +976,54 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             super.scrolled(source: t, yDisp: t.buffer.yDisp)
         }
         selection.selectNone()
+        holdingDisplay = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        setNeedsDisplay(bounds)
+        preview?.isHidden = true
+        CATransaction.commit()
         live.historyWindowChanged()
         onLoaded?(true)
         return true
     }
 
+    /// Cancels in-flight slice feeding and releases heavy retained buffers/preview views on discard.
+    func teardown() {
+        cancelFeedSlices()
+        replayed.removeAll(keepingCapacity: false)
+        preview?.removeFromSuperview()
+        preview = nil
+        heldWheel.removeAll(keepingCapacity: false)
+    }
+
     private func giveUp() {
+        cancelFeedSlices()
         guard owner != nil else { return }
         loading = false
+        feeding = false
+        holdingDisplay = false
+        preview?.isHidden = true
         retryAfter = ProcessInfo.processInfo.systemUptime + 1
         live.historyLoadFailed()
         onLoaded?(false)
     }
 
-    /// When Tether last placed the view itself (system uptime).
+    /// True while Tether is programmatically positioning this view (`place`, `placeView`, resize):
+    /// edge/seam callbacks do not fire for programmatic moves.
+    private var isPlacing = false
+    private var lastScrolledRow = 0
+    /// Kept for callers that call `notePlaced()` before an external `scrollTo(row:)`.
     private var placedAt: TimeInterval = 0
     func notePlaced() { placedAt = ProcessInfo.processInfo.systemUptime }
+
+    func placeView(row: Int) {
+        isPlacing = true
+        defer {
+            lastScrolledRow = getTerminal().buffer.yDisp
+            isPlacing = false
+        }
+        scrollTo(row: row)
+    }
 
     /// SwiftTerm reports a scroll per line scrolled: during a replay they are held, and the last
     /// position is reported once (a window of tens of thousands of rows would otherwise update the
@@ -873,7 +1094,8 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         }
         seamMatched = true
         if matches(at: row) { return row }
-        for d in 1...600 {
+        let radius = max(600, bufferRows)
+        for d in 1...radius {
             if matches(at: row - d) { return row - d }
             if matches(at: row + d) { return row + d }
         }
@@ -891,7 +1113,13 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// Shown again at the seam: the live terminal's line at `offset` rows from its top at the top.
     func showLiveTop(offset: Int) {
         guard let liveTop else { return }
-        scrollTo(row: max(liveTop.row - getTerminal().buffer.totalLinesTrimmed + offset, 0))
+        placeView(row: max(liveTop.row - getTerminal().buffer.totalLinesTrimmed + offset, 0))
+    }
+
+    /// The recording session line where the live seam sits, when known.
+    var liveSeamSessionLine: Double? {
+        guard let liveTop else { return nil }
+        return sessionLine(ofRow: liveTop.row)
     }
 
     // MARK: Scrolling
@@ -924,13 +1152,15 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// a load that could not start then starts as soon as it can.
     func request(up: Bool) {
         guard !queued, !loading, shown != nil else { return }
-        prefetchGainsLittle.remove(up)
         let t = getTerminal()
         if up { guard t.buffer.yDisp == 0, (shown?.start ?? 0) > 0 else { return } }
         else {
             if leaveIfLiveReached() { return }
             guard atBottom else { return }
         }
+        // The wheel monitor also asks inside the current part. Only reaching the edge
+        // allows another read after a prefetch gained too few visible rows.
+        prefetchGainsLittle.remove(up)
         queued = true
         let wait = NSEvent.pressedMouseButtons != 0 ? 0.25 : max(0, retryAfter - ProcessInfo.processInfo.systemUptime)
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
@@ -971,11 +1201,20 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
 
     func scrolled(source: TerminalView, position: Double) {
         live.historyScrolled()
-        guard !loading else { return }
-        // Tether just placed the view (a part shown, a match selected): being at an edge then is
-        // not the user going on past it (the wheel and the scroller still ask for more).
-        if ProcessInfo.processInfo.systemUptime - placedAt < 0.5 { return }
-        if position <= 0.0001 { request(up: true) } else if position >= 0.9999 { request(up: false) } else if !leaveIfLiveReached() {
+        let yDisp = getTerminal().buffer.yDisp
+        let movedDown = yDisp > lastScrolledRow
+        lastScrolledRow = yDisp
+        guard !loading, !isPlacing else { return }
+        // External callers (`TerminalFind`, `TetherTerminalView` command jumps) call `notePlaced()`
+        // right before `scrollTo(row:)`; ignore the immediate synchronous callback they produce.
+        if ProcessInfo.processInfo.systemUptime - placedAt < 0.05 { return }
+        if position <= 0.0001 {
+            request(up: true)
+        } else if position >= 0.9999 {
+            request(up: false)
+        } else if movedDown, leaveIfLiveReached() {
+            return
+        } else {
             prefetchIfNear()
         }
     }
@@ -1025,6 +1264,10 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// reading position. Reflow places are captured while the old grid is still intact.
     func remeasure(font newFont: NSFont) {
         pendingFrameWork?.cancel()
+        if feeding {
+            resizedWhileFeeding = true
+            return
+        }
         let size = pendingFrame ?? frame.size
         pendingFrame = nil
         resizePreservingPlaces(size, font: newFont)
@@ -1053,8 +1296,13 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         }
         // While a part is drawn the buffer is being replaced: `apply` makes it again for the new size.
         if feeding, newSize.width != frame.width { resizedWhileFeeding = true }
-        guard newSize.width != frame.width, shown != nil, !feeding else { super.setFrameSize(newSize); return }
+        guard newSize.width != frame.width, shown != nil, !feeding else {
+            super.setFrameSize(newSize)
+            live.scrollerNeedsUpdate(fast: true)
+            return
+        }
         resizePreservingPlaces(newSize)
+        live.scrollerNeedsUpdate(fast: true)
     }
 
     private func resizePreservingPlaces(_ newSize: NSSize, font newFont: NSFont? = nil) {
@@ -1067,9 +1315,15 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             + [liveTop.map { $0.row - trimmed } ?? -1, anchorRow - trimmed, t.buffer.yDisp]
         let places = ReflowPlaces(self, rows: rows)
         let oldCols = t.cols
-        // Narrower, the lines take more rows: room for all of them, so none is dropped from the top
-        // (the line looked at with them). The text takes no more memory, only more rows.
-        let room = (bufferRows + 1) * max(oldCols, 1) / 10 + t.rows
+        // Narrower, the lines take more rows: estimate the actual column ratio (rather than
+        // assuming 10 cols, which over-allocated ~240k rows for a 1-column resize).
+        let estimatedNewCols: Int = {
+            guard frame.width > 0, oldCols > 0 else { return 10 }
+            let ratio = newSize.width / frame.width
+            return max(Int((CGFloat(oldCols) * ratio).rounded(.down)), 10)
+        }()
+        let factor = estimatedNewCols < oldCols ? Int(ceil(Double(oldCols) / Double(estimatedNewCols))) + 1 : 2
+        let room = (bufferRows + 1) * factor + t.rows
         if room > t.options.scrollback { t.changeScrollback(room) }
         if let newFont {
             super.setFrameSize(.zero)
@@ -1083,6 +1337,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         guard getTerminal().cols != oldCols else { return }
         let now = places.rows(in: self)
         let newTrimmed = getTerminal().buffer.totalLinesTrimmed
+        firstRowInvariant = newTrimmed
         let k = offsetRows.count
         offsetRows = zip(offsetRows, now.prefix(k)).compactMap { o, r in r.map { (o.offset, $0 + newTrimmed) } }
         noteRowLines()
@@ -1090,7 +1345,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         let n = rows.count
         if let top = liveTop { liveTop = now[n - 3].map { ($0 + newTrimmed, top.liveDropped) } }
         if let a = now[n - 2] { anchorRow = a + newTrimmed }
-        if let top = now[n - 1] { scrollTo(row: top) }
+        if let top = now[n - 1] { placeView(row: top) }
         live.historyReflowed()
     }
 

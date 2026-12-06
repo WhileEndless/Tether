@@ -5,6 +5,7 @@ import ObjectiveC
 /// macOS 26.2 fixes it in the framework, so older systems alone receive the redraw.
 enum SwiftUIRenderRepair {
     static func install() {
+        guard #available(macOS 26.0, *) else { return }
         guard #unavailable(macOS 26.2) else { return }
         _ = installed
     }
@@ -16,11 +17,14 @@ enum SwiftUIRenderRepair {
     }()
 }
 
+private let contentsAreFlippedKey: NSString = "contentsAreFlipped"
+
 private extension CALayer {
-    @objc func tether_didChangeValue(forKey key: String) {
+    @objc func tether_didChangeValue(forKey key: NSString) {
         tether_didChangeValue(forKey: key)
         // A layer's flipped coordinate state can change before its ancestors are attached. Asking
         // Core Animation for one more draw happens after that transaction has settled.
-        if key == "contentsAreFlipped" { setNeedsDisplay() }
+        // Compare directly against a static NSString to avoid bridging every KVO key to Swift String.
+        if key === contentsAreFlippedKey || key.isEqual(to: "contentsAreFlipped") { setNeedsDisplay() }
     }
 }

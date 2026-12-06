@@ -4,6 +4,8 @@ import Foundation
 /// and writes changes back safely (with backups).
 public struct SSHConfigLibrary: Sendable {
     public private(set) var documents: [SSHConfigDocument]
+    private var entriesByPattern: [String: SSHHostEntry] = [:]
+    public private(set) var hosts: [SSHHostEntry] = []
     public let mainURL: URL
     /// Files that exist but could not be read at the last load (no file descriptor left, no
     /// permission, not UTF-8). Their hosts are kept from the load before, if there was one, and they
@@ -40,6 +42,7 @@ public struct SSHConfigLibrary: Sendable {
                                   uniquingKeysWith: { a, _ in a })
         Self.load(url: mainURL, depth: 0, into: &docs, visited: &visited, failed: &failed, previous: previous, read: read)
         documents = docs
+        indexHosts()
         unreadable = failed
     }
 
@@ -92,7 +95,8 @@ public struct SSHConfigLibrary: Sendable {
     }
 
     /// All concrete (non-wildcard) hosts across all files, first definition wins.
-    public var hosts: [SSHHostEntry] {
+    private mutating func indexHosts() {
+        entriesByPattern.removeAll(keepingCapacity: true)
         var seen = Set<String>()
         var out: [SSHHostEntry] = []
         for doc in documents {
@@ -100,15 +104,16 @@ public struct SSHConfigLibrary: Sendable {
                 guard let a = h.alias, !seen.contains(a) else { continue }
                 seen.insert(a)
                 out.append(h)
+                for pattern in h.patterns where entriesByPattern[pattern] == nil { entriesByPattern[pattern] = h }
             }
         }
-        return out
+        hosts = out
     }
 
     public var aliases: [String] { hosts.compactMap(\.alias) }
 
     public func entry(for alias: String) -> SSHHostEntry? {
-        hosts.first { $0.patterns.contains(alias) }
+        entriesByPattern[alias]
     }
 
     /// Index of the document that defines `alias`, or the main document for new hosts.
@@ -126,6 +131,7 @@ public struct SSHConfigLibrary: Sendable {
         try change(&doc)
         try Self.write(doc, backupDirectory: backupDirectory)
         documents[index] = doc
+        indexHosts()
     }
 
     /// Writes a document atomically with 0600 permissions, keeping a timestamped backup

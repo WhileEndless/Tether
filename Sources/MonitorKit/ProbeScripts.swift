@@ -43,21 +43,43 @@ if [ "$OS" = Linux ]; then
   echo "@@cpu"; head -n1 /proc/stat
   if [ "$1" = 1 ]; then sleep 0.4 2>/dev/null || sleep 1; head -n1 /proc/stat; fi
   echo "@@meminfo"; grep -E '^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):' /proc/meminfo
+  if [ -r /sys/fs/cgroup/memory.max ] || [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+    echo "@@cgroup"
+    if [ -r /sys/fs/cgroup/memory.max ]; then
+      echo "memmax=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)"
+      echo "memcur=$(cat /sys/fs/cgroup/memory.current 2>/dev/null)"
+      awk '$1 == "inactive_file" { print "meminact=" $2; exit }' /sys/fs/cgroup/memory.stat 2>/dev/null
+      [ -r /sys/fs/cgroup/cpu.max ] && echo "cpumax=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)"
+    else
+      echo "memmax=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)"
+      echo "memcur=$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null)"
+      awk '$1 == "total_inactive_file" { print "meminact=" $2; exit }' /sys/fs/cgroup/memory/memory.stat 2>/dev/null
+      q=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null); p=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null)
+      [ -n "$q" ] && [ -n "$p" ] && echo "cpumax=$q $p"
+    fi
+  fi
 elif [ "$OS" = Darwin ]; then
   echo "@@uptime"; b=$(sysctl -n kern.boottime | sed 's/^{ sec = \([0-9]*\).*/\1/'); echo $(( $(date +%s) - b ))
   echo "@@load"; sysctl -n vm.loadavg | tr -d '{}' | awk '{print $1, $2, $3}'
   [ -n "$NCPU" ] || NCPU=$(sysctl -n hw.ncpu)
   echo "@@ncpu"; echo "$NCPU"
-  echo "@@cpupct"; top -l 2 -n 0 -s 1 2>/dev/null | grep 'CPU usage' | tail -n1
+  echo "@@cpupct"; top -l 2 -n 0 -F -R -s 1 2>/dev/null | grep 'CPU usage' | tail -n1
   echo "@@darwinmem"; sysctl -n hw.memsize; vm_stat; echo "swap $(sysctl -n vm.swapusage)"
 fi
-# Disks change slowly, and df can be slow (network mounts): every half minute in a stream.
-if [ "${DISKNOW:-1}" = 1 ]; then echo "@@disk"; df -kP 2>/dev/null | tail -n +2; fi
+# Disks change slowly, and df can block on stale network mounts: guard with timeout and skip NFS/CIFS/SSHFS.
+if [ "${DISKNOW:-1}" = 1 ]; then
+  echo "@@disk"
+  if command -v timeout >/dev/null 2>&1; then
+    { timeout 5 df -kP -x nfs -x nfs4 -x cifs -x fuse.sshfs 2>/dev/null || timeout 5 df -kP 2>/dev/null; } | tail -n +2
+  else
+    df -kP 2>/dev/null | tail -n +2
+  fi
+fi
 echo "@@netdev"
 if [ -r /proc/net/dev ]; then
   tail -n +3 /proc/net/dev | tr ':' ' ' | awk '{print $1, $2, $10}'
 else
-  netstat -ibn 2>/dev/null | awk 'NR>1 && $3 ~ /Link/ {print $1, $7, $10}'
+  netstat -ibn 2>/dev/null | awk 'NR>1 && $3 ~ /Link/ && NF >= 10 { n=$1; sub(/\*$/, "", n); print n, $(NF-4), $(NF-1) }'
 fi
 if [ "$1" = 1 ]; then
   echo "@@netinfo"
@@ -84,7 +106,7 @@ elif [ -n "$HAS_AMDSYSFS" ]; then
   for d in /sys/class/drm/card*/device; do
     [ -r "$d/gpu_busy_percent" ] || continue
     t=$(cat "$d"/hwmon/hwmon*/temp1_input 2>/dev/null | head -n1)
-    p=$(cat "$d"/hwmon/hwmon*/power1_average 2>/dev/null | head -n1)
+    p=$(cat "$d"/hwmon/hwmon*/power1_average "$d"/hwmon/hwmon*/power1_input 2>/dev/null | head -n1)
     echo "$i|$(cat "$d/gpu_busy_percent")|$(cat "$d/mem_info_vram_used" 2>/dev/null)|$(cat "$d/mem_info_vram_total" 2>/dev/null)|$t|$p"
     i=$((i+1))
   done
@@ -135,8 +157,7 @@ if command -v ss >/dev/null 2>&1; then
     if (match($0, /users:\(\("[^"]+",pid=[0-9]+/)) { s=substr($0, RSTART+9, RLENGTH-9); split(s, a, "\",pid="); p=a[1]; pid=a[2] }
     print proto "\t" $5 "\t" p "\t" pid}'
 elif command -v lsof >/dev/null 2>&1; then
-  lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print "tcp\t" $9 "\t" $1 "\t" $2}'
-  lsof -nP -iUDP 2>/dev/null | awk 'NR>1 && $9 !~ /->/ {print "udp\t" $9 "\t" $1 "\t" $2}'
+  lsof -nP -iTCP -sTCP:LISTEN -iUDP 2>/dev/null | awk 'NR>1 { if ($8 == "TCP") print "tcp\t" $9 "\t" $1 "\t" $2; else if ($8 == "UDP" && $9 !~ /->/) print "udp\t" $9 "\t" $1 "\t" $2 }'
 else
   netstat -an -p tcp 2>/dev/null | awk '/LISTEN/ {print "tcp\t" $4 "\t\t"}'
 fi
@@ -265,18 +286,19 @@ export LC_ALL=C
 # Bounded: no more lines (or longer ones) than Tether reads, however many sessions there are.
 cap() { awk -v n="$1" 'length($0) <= 8192 { if (++c > n) exit; print }'; }
 echo "@@tmux"; tmux ls -F '#{session_name}|#{session_created}|#{session_attached}|#{session_windows}|#{session_activity}' 2>/dev/null | cap 500
-panes=$(tmux list-panes -a -F '#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_active}|#{pane_id}|#{pane_tty}|#{pane_current_command}|#{pane_current_path}' 2>/dev/null | cap 4000)
-echo "@@tmuxpanes"; printf '%s\n' "$panes"
-echo "@@tmuxtitles"; [ -n "$panes" ] && tmux list-panes -a -F '#{pane_id}|#{host}|#{pane_title}' 2>/dev/null | cap 4000
+panes=$(tmux list-panes -a -F '#{session_name}|||#{window_index}|||#{window_name}|||#{window_active}|||#{pane_active}|||#{pane_id}|||#{pane_tty}|||#{pane_current_command}|||#{host}|||#{pane_title}|||#{pane_current_path}' 2>/dev/null | cap 4000)
+echo "@@tmuxpanes"; [ -n "$panes" ] && printf '%s\n' "$panes" | awk -F'[|][|][|]' '{ print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 "\t" $11 }'
+echo "@@tmuxtitles"; [ -n "$panes" ] && printf '%s\n' "$panes" | awk -F'[|][|][|]' '{ print $6 "\t" $9 "\t" $10 }'
 # Foreground processes of tmux panes only (not every process on the host).
 fg=
 if [ -n "$panes" ]; then
-  TTYS=$(printf '%s\n' "$panes" | awk -F'|' '{ t = $7; sub(/^\/dev\//, "", t); sub(/^tty/, "", t); print t }')
+  OS=$(uname -s)
+  TTYS=$(printf '%s\n' "$panes" | awk -F'[|][|][|]' -v os="$OS" '{ t = $7; sub(/^\/dev\//, "", t); if (os == "Darwin") sub(/^tty/, "", t); print t }')
   # Only the panes' terminals are asked for (not every process on the host); ps without -t: all.
   TL=$(printf '%s\n' "$TTYS" | awk 'NF { printf "%s%s", s, $0; s = "," }')
   fg=$( { ps -t "$TL" -o pid=,tty=,stat=,args= 2>/dev/null || ps -A -o pid=,tty=,stat=,args= 2>/dev/null; } | cut -c 1-4096 | TTYS="$TTYS" awk '
-    BEGIN { n = split(ENVIRON["TTYS"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] = 1 }
-    $3 ~ /\+/ { t = $2; sub(/^tty/, "", t); if (t in want) print }')
+    BEGIN { n = split(ENVIRON["TTYS"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") { want[a[i]] = 1; k = a[i]; sub(/^tty/, "", k); want[k] = 1 } }
+    $3 ~ /\+/ { t = $2; k = t; sub(/^tty/, "", k); if ((t in want) || (k in want)) print }')
 fi
 echo "@@fg"; [ -n "$fg" ] && printf '%s\n' "$fg"
 # Coding agents in the foreground: the name of their session.
@@ -284,27 +306,66 @@ echo "@@fg"; [ -n "$fg" ] && printf '%s\n' "$fg"
 echo "@@agents"
 set -f
 sq() { printf '%s' "$1" | sed "s/'/''/g"; }
-pcwd() { readlink "/proc/$1/cwd" 2>/dev/null || lsof -n -P -w -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; }
+pcwd() {
+  c=$(readlink "/proc/$1/cwd" 2>/dev/null)
+  [ -n "$c" ] && { printf '%s' "$c"; return; }
+  c=$(printf '%s\n' "$panes" | awk -F'[|][|][|]' -v t="$2" '{ pt = $7; sub(/^\/dev\//, "", pt); sub(/^tty/, "", pt); k = t; sub(/^tty/, "", k); if (pt == k) { print $11; exit } }')
+  [ -n "$c" ] && { printf '%s' "$c"; return; }
+  lsof -n -P -w -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'
+}
 [ -n "$fg" ] && printf '%s\n' "$fg" | while read -r pid tty stat args; do
   [ -n "$args" ] || continue
   set -- $args
   prog=${1##*/}
-  case "$prog" in node|bun|sh|bash|python|python3) prog=${2:-}; prog=${prog##*/}; full=${2:-} ;; *) full=$1 ;; esac
+  full=$1
+  # Unwrap launcher / runtime wrappers (`env`, `caffeinate`, `timeout`, `stdbuf`, `node`, `uv`, ...).
+  nwrap=0
+  while [ "$nwrap" -lt 4 ] && [ $# -gt 0 ]; do
+    nwrap=$((nwrap + 1))
+    case "$prog" in
+      env)
+        shift
+        while [ $# -gt 0 ]; do case "$1" in -*|*=*) shift ;; *) break ;; esac; done
+        ;;
+      caffeinate|stdbuf|nohup)
+        shift
+        while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+        ;;
+      timeout)
+        shift
+        while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+        [ $# -gt 0 ] && shift
+        ;;
+      node|bun|deno|sh|bash|python|python3|npx|bunx|tsx|pnpm|yarn|uv|mise)
+        shift
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -m|run|exec|dlx) shift; break ;;
+            -*) shift ;;
+            *) break ;;
+          esac
+        done
+        ;;
+      *) break ;;
+    esac
+    prog=${1:-}; prog=${prog##*/}; full=${1:-}
+  done
   case "$prog|$full" in
     claude*|*/claude-code/*) kind=claude ;;
     codex*|*/codex/*) kind=codex ;;
     opencode*|.opencode*|*/opencode*) kind=opencode ;;
     cursor-agent*|cursor*agent*) kind=cursor ;;
-    gemini*) kind=gemini ;;
-    aider*) kind=aider ;;
+    gemini*|*/gemini-cli/*) kind=gemini ;;
+    aider*|*/aider/*) kind=aider ;;
+    agy*|*/agy/*|antigravity*|*/antigravity*) kind=agy ;;
     *) continue ;;
   esac
   case $kind in
   claude)
     f="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/$pid.json"
     [ -r "$f" ] && awk '{ for (i = 1; i <= 5; i++) { k = (i == 1 ? "name" : i == 2 ? "nameSource" : i == 3 ? "status" : i == 4 ? "tmux" : "waitingFor")
-        if (match($0, "\"" k "\":\"([^\"\\\\]|\\\\.)*\"")) o = o (o == "" ? "" : ",") substr($0, RSTART, RLENGTH) }
-        if (match($0, "\"statusUpdatedAt\":[0-9.]+")) o = o (o == "" ? "" : ",") substr($0, RSTART, RLENGTH) }
+        if (match($0, "\"" k "\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]|\\\\.)*\"")) o = o (o == "" ? "" : ",") substr($0, RSTART, RLENGTH) }
+        if (match($0, "\"statusUpdatedAt\"[[:space:]]*:[[:space:]]*[0-9.]+")) o = o (o == "" ? "" : ",") substr($0, RSTART, RLENGTH) }
         END { print "'"$pid"'|claude|json|{" o "}" }' "$f"
     echo "$pid|claude|found|" ;;
   codex)
@@ -316,7 +377,7 @@ pcwd() { readlink "/proc/$1/cwd" 2>/dev/null || lsof -n -P -w -a -p "$1" -d cwd 
     db=$(ls -t "$d" 2>/dev/null | grep '^state_[0-9]*\.sqlite$' | head -n 1)
     if [ -n "$db" ] && command -v sqlite3 >/dev/null 2>&1; then
       db="$d/$db"
-      if [ -n "$id" ]; then w="id = '$(sq "$id")'"; else w="cwd = '$(sq "$(pcwd "$pid")")' AND archived = 0 ORDER BY updated_at DESC LIMIT 1"; fi
+      if [ -n "$id" ]; then w="id = '$(sq "$id")'"; else w="cwd = '$(sq "$(pcwd "$pid" "$tty")")' AND archived = 0 ORDER BY updated_at DESC LIMIT 1"; fi
       sqlite3 -readonly "$db" "SELECT replace(coalesce(nullif(name, ''), title), char(10), ' ') FROM threads WHERE $w" 2>/dev/null |
         head -n 1 | sed "s/^/$pid|codex|title|/"
     fi
@@ -325,11 +386,13 @@ pcwd() { readlink "/proc/$1/cwd" 2>/dev/null || lsof -n -P -w -a -p "$1" -d cwd 
     db="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
     id=$(printf '%s\n' "$args" | awk '{ for (i = 1; i <= NF; i++) { if (($i == "-s" || $i == "--session") && i < NF) print $(i + 1); else if ($i ~ /^--session=/) print substr($i, 11) } }' | head -n 1)
     if [ -r "$db" ] && command -v sqlite3 >/dev/null 2>&1; then
-      if [ -n "$id" ]; then w="id = '$(sq "$id")'"; else w="directory = '$(sq "$(pcwd "$pid")")' AND parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 1"; fi
+      if [ -n "$id" ]; then w="id = '$(sq "$id")'"; else w="directory = '$(sq "$(pcwd "$pid" "$tty")")' AND parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 1"; fi
       sqlite3 -readonly "$db" "SELECT replace(title, char(10), ' ') FROM session WHERE $w" 2>/dev/null |
         head -n 1 | sed "s/^/$pid|opencode|title|/"
     fi
     echo "$pid|opencode|found|" ;;
+  agy|cursor|gemini|aider)
+    echo "$pid|$kind|found|" ;;
   esac
 done
 set +f

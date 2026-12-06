@@ -24,5 +24,5 @@ public enum StaleMouseTracking {
     }
 
     /// Turns every mouse tracking mode and encoding off (fed to the terminal on this Mac only).
-    public static let reset = Array("\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1005l\u{1b}[?1006l\u{1b}[?1015l".utf8)
+    public static let reset = Array("\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1005l\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1016l".utf8)
 }

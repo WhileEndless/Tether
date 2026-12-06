@@ -24,12 +24,20 @@ final class HangWatch: @unchecked Sendable {
 
     func start() {
         guard lock.withLock({ let was = started; started = true; return !was }) else { return }
+        // 2 s interval with generous tolerance allows macOS timer coalescing / App Nap while
+        // still detecting main-thread stalls past 4 s.
+        let pulse = Timer(timeInterval: 2.0, repeats: true) { [self] _ in
+            lock.withLock { answered = ProcessInfo.processInfo.systemUptime }
+        }
+        pulse.tolerance = 0.5
+        for mode: RunLoop.Mode in [.common, .modalPanel, .eventTracking] {
+            RunLoop.main.add(pulse, forMode: mode)
+        }
         let thread = Thread { [self] in
             while true {
-                Thread.sleep(forTimeInterval: 0.5)
-                DispatchQueue.main.async { [self] in lock.withLock { answered = ProcessInfo.processInfo.systemUptime } }
+                Thread.sleep(forTimeInterval: 2.0)
                 let silent = ProcessInfo.processInfo.systemUptime - lock.withLock { answered }
-                if silent > 2.5 { sample(reason: "not answering for \(Int(silent)) s") }
+                if silent > 4.0 { sample(reason: "not answering for \(Int(silent)) s") }
             }
         }
         thread.name = "hang watch"

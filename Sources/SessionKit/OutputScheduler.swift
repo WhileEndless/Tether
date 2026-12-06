@@ -12,7 +12,10 @@ public final class OutputScheduler {
     }
     private var jobs: [Job] = []
     private var scheduled = false
-    private var visiblePass = true
+    private var draining = false
+    /// Prioritize visible tabs 4:1 over hidden tabs whenever both have queued output, so
+    /// background tabs never consume half of the main-thread UI budget while still progressing.
+    private var visibleStreak = 0
 
     public func enqueue(id: UUID, visible: @escaping () -> Bool, step: @escaping () -> Bool) {
         guard !jobs.contains(where: { $0.id == id }) else { return }
@@ -23,7 +26,10 @@ public final class OutputScheduler {
     public func cancel(id: UUID) { jobs.removeAll { $0.id == id } }
 
     private func schedule() {
-        guard !scheduled, !jobs.isEmpty else { return }
+        // Never schedule while `drain()` is still inside its 4 ms slice: otherwise a job that
+        // re-enqueues itself schedules a +1 ms timer that is already overdue when `drain()` yields,
+        // leaving 0 ms for AppKit input events. `drain()` calls `schedule()` once after yielding.
+        guard !draining, !scheduled, !jobs.isEmpty else { return }
         scheduled = true
         // A small gap also gives AppKit sources a chance to run during sustained output.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.001) { [weak self] in self?.drain() }
@@ -31,14 +37,22 @@ public final class OutputScheduler {
 
     private func drain() {
         scheduled = false
+        draining = true
         let start = DispatchTime.now().uptimeNanoseconds
         while !jobs.isEmpty {
-            let index = visiblePass ? jobs.firstIndex(where: { $0.visible() }) ?? 0 : 0
-            visiblePass.toggle()
+            let index: Int
+            if visibleStreak < 4, let vis = jobs.firstIndex(where: { $0.visible() }) {
+                index = vis
+                visibleStreak += 1
+            } else {
+                index = 0
+                visibleStreak = 0
+            }
             let job = jobs.remove(at: index)
             if job.step() { jobs.append(job) }
             if DispatchTime.now().uptimeNanoseconds - start >= 4_000_000 { break }
         }
+        draining = false
         schedule()
     }
 }

@@ -2,23 +2,30 @@ import Foundation
 
 /// Builds tmux commands to be written to a control mode client (one per line).
 public enum TmuxCommands {
+    private static let hexTable: [String] = {
+        let digits = Array("0123456789abcdef")
+        return (0..<256).map { String([digits[$0 >> 4], digits[$0 & 0x0f]]) }
+    }()
+
     /// Sends raw bytes to a pane using hex notation, which avoids all quoting issues.
     /// Large inputs (pastes) are split into several commands.
     public static func sendKeys(pane: String, bytes: some Collection<UInt8>, chunkSize: Int = 512) -> String {
         guard !bytes.isEmpty else { return "" }
+        let prefix = "send-keys -t \(pane) -H"
         var out = ""
-        var chunk: [String] = []
-        chunk.reserveCapacity(chunkSize)
-        func flush() {
-            guard !chunk.isEmpty else { return }
-            out += "send-keys -t \(pane) -H \(chunk.joined(separator: " "))\n"
-            chunk.removeAll(keepingCapacity: true)
-        }
+        out.reserveCapacity(bytes.count * 3 + (bytes.count / max(chunkSize, 1) + 1) * (prefix.count + 2))
+        var count = 0
         for b in bytes {
-            chunk.append(String(format: "%02x", b))
-            if chunk.count == chunkSize { flush() }
+            if count == 0 { out += prefix }
+            out += " "
+            out += hexTable[Int(b)]
+            count += 1
+            if count == chunkSize {
+                out += "\n"
+                count = 0
+            }
         }
-        flush()
+        if count > 0 { out += "\n" }
         return out
     }
 

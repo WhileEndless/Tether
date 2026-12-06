@@ -52,9 +52,13 @@ struct SSHKeysSection: View {
             Text("When ssh asks for a key's passphrase, Tether answers with the one it keeps (after Touch ID, if that is on in Passwords), or asks you and can remember it.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        .onAppear { keys = KeySetup.existingKeys() }
+        .task {
+            keys = await Task.detached(priority: .userInitiated) { KeySetup.existingKeys() }.value
+        }
         .sheet(item: $editing) { key in
-            PassphraseSheet(key: key) { keys = KeySetup.existingKeys() }
+            PassphraseSheet(key: key) {
+                Task { keys = await Task.detached(priority: .userInitiated) { KeySetup.existingKeys() }.value }
+            }
         }
     }
 }
@@ -72,10 +76,10 @@ private struct PassphraseSheet: View {
     @State private var remember = true
     @State private var working = false
     @State private var error: String?
+    @State private var savedOld = false
 
     private var account: String { CredentialKey.passphraseItem(keyPath: key.privateKeyURL.path) }
     private var hasOld: Bool { key.isEncrypted == true }
-    private var savedOld: Bool { hasOld && PasswordVault.hasPassword(for: account) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -104,6 +108,11 @@ private struct PassphraseSheet: View {
                     .prominentGlassButtonStyle()
                     .disabled(working || new != again || (!hasOld && new.isEmpty))
             }
+        }
+        .task(id: key.privateKeyURL) {
+            guard hasOld else { savedOld = false; return }
+            let item = account
+            savedOld = await Task.detached(priority: .userInitiated) { PasswordVault.hasPassword(for: item) }.value
         }
         .padding(20)
         .frame(width: 440)

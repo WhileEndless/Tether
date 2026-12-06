@@ -178,7 +178,9 @@ public final class SealedPasswordCache: @unchecked Sendable {
     /// A password held for a moment elsewhere (Quick Connect), sealed like the hand-offs (by the
     /// Secure Enclave, or a key in memory where there is none).
     public func seal(_ password: String) -> Data {
-        handOffSealer.seal(Data(password.utf8)) ?? Data()
+        var raw = Data(password.utf8)
+        defer { raw.resetBytes(in: 0..<raw.count) }
+        return handOffSealer.seal(raw) ?? Data()
     }
 
     /// The password `seal` made.
@@ -223,7 +225,9 @@ public final class SealedPasswordCache: @unchecked Sendable {
     /// one is also handed to the same connection's further sign-ins for `handOffTime`.
     /// `named`: the user@host ssh named in its question.
     public func offer(_ password: String, login: String, token: String, source: Source, named: String? = nil) {
-        guard lock.withLock({ handsOffLocked }), let sealed = handOffSealer.seal(Data(password.utf8)) else { return }
+        var raw = Data(password.utf8)
+        defer { raw.resetBytes(in: 0..<raw.count) }
+        guard lock.withLock({ handsOffLocked }), let sealed = handOffSealer.seal(raw) else { return }
         lock.withLock {
             guard let key = key(token: token, login: login) else { return }
             let entry = Entry(sealed: sealed, source: source, login: login, named: named)

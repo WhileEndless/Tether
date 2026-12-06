@@ -98,11 +98,12 @@ struct LogsPanel: View {
             newText += 1   // the newest lines are at the bottom: shown
         }
         .task(id: LoadKey(source: source, level: level)) { load() }
-        .task(id: follow) {
-            while follow && !Task.isCancelled {
+        .task(id: "\(follow)-\(monitor.paused)") {
+            guard follow, !monitor.paused else { return }
+            while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(max(model.settings.monitorRefreshInterval, 2)))
-                // No window visible: skipped.
-                if !monitor.paused { await monitor.loadLogs(source, lines: model.settings.logLines, level: level) }
+                guard !Task.isCancelled, !monitor.paused else { break }
+                await monitor.loadLogs(source, lines: model.settings.logLines, level: level)
             }
         }
     }

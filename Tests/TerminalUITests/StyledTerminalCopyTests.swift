@@ -26,6 +26,21 @@ import TetherCore
         String(decoding: try #require(pasteboard.data(forType: .html)), as: UTF8.self)
     }
 
+    @Test func largeSelectionProvidesTheSameTextInDeferredRichFormats() throws {
+        let view = terminal(columns: 160)
+        let line = String(repeating: "abc", count: 50)
+        let expected = Array(repeating: line, count: 240).joined(separator: "\n")
+        view.feed(byteArray: Array(expected.replacingOccurrences(of: "\n", with: "\r\n").utf8)[...])
+        view.selection.setSelection(start: .init(col: 0, row: 0), end: .init(col: 150, row: 239))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        #expect(StyledTerminalCopy.write(from: view, theme: .basicDark, to: board))
+        let plain = try #require(board.string(forType: .string))
+        #expect(plain == expected)
+        #expect(try styledText(on: board).string == plain)
+        #expect(try html(on: board).contains(line))
+    }
+
     @Test func copiesPlainAndRichVersionsOfOrdinaryOutput() throws {
         let view = terminal()
         view.feed(byteArray: Array("left plain \u{1b}[1;3;4;9;31mwarn\u{1b}[0m \u{1b}[38;2;0;128;255;48;5;232mcolor\u{1b}[0m right".utf8)[...])

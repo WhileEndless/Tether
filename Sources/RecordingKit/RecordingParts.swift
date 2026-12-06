@@ -17,6 +17,9 @@ public enum RecordingParts {
     /// Held while a recording starts a new part, and while readers take the list of parts with
     /// the file being written (so they never see one without the other).
     static let rotation = NSLock()
+    /// Monotonic counter incremented under `rotation` whenever a part is added or removed, letting
+    /// readers verify consistency without a second directory scan.
+    nonisolated(unsafe) static var rotationGeneration: UInt64 = 0
 
     public struct Part: Sendable {
         public var url: URL

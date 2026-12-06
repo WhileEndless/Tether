@@ -70,8 +70,8 @@ public final class DeferredWrites: @unchecked Sendable {
     public static let shared = DeferredWrites()
     private let queue = DispatchQueue(label: "tether.deferred-writes", qos: .utility)
     private let lock = NSLock()
-    private var pending: [URL: Data] = [:]
-    /// When the pending writes are due (the soonest asked for), and which scheduling is current.
+    private var pending: [URL: (data: Data, due: DispatchTime)] = [:]
+    /// When the next scheduled wake-up fires, and which scheduling generation is current.
     private var due: DispatchTime?
     private var generation = 0
     public static let defaultDelay: TimeInterval = 1.5
@@ -81,17 +81,25 @@ public final class DeferredWrites: @unchecked Sendable {
     func schedule(_ data: Data, to url: URL, within delay: TimeInterval = defaultDelay, replacing: Bool = true) {
         let when = DispatchTime.now() + delay
         lock.lock()
-        if replacing || pending[url] == nil { pending[url] = data }
-        // Writes asked for meanwhile are gathered: switching tabs quickly writes once.
-        let reschedule = due.map { when < $0 } ?? true
-        if reschedule { due = when; generation += 1 }
-        let mine = generation
-        lock.unlock()
-        if reschedule {
-            queue.asyncAfter(deadline: when) {
+        if replacing {
+            let nextDue = pending[url].map { min($0.due, when) } ?? when
+            pending[url] = (data, nextDue)
+        } else if pending[url] == nil {
+            pending[url] = (data, when)
+        }
+        let nextWake = pending.values.map(\.due).min()
+        let reschedule = nextWake.map { w in due.map { w < $0 } ?? true } ?? false
+        if reschedule, let nextWake {
+            due = nextWake
+            generation += 1
+            let mine = generation
+            lock.unlock()
+            queue.asyncAfter(deadline: nextWake) {
                 guard self.lock.withLock({ self.generation == mine }) else { return }
-                self.writePending()
+                self.writePending(onlyDue: true)
             }
+        } else {
+            lock.unlock()
         }
     }
 
@@ -100,12 +108,35 @@ public final class DeferredWrites: @unchecked Sendable {
         queue.async { self.written[url] = nil }     // written directly (`save`): compare afresh
     }
 
-    private func writePending() {
+    private func writePending(onlyDue: Bool = false) {
+        let now = DispatchTime.now()
         lock.lock()
-        let batch = pending
-        pending = [:]
-        due = nil
+        var batch: [URL: Data] = [:]
+        if onlyDue {
+            for (url, entry) in pending where entry.due <= now {
+                batch[url] = entry.data
+                pending[url] = nil
+            }
+        } else {
+            for (url, entry) in pending { batch[url] = entry.data }
+            pending = [:]
+        }
+        let nextWake = pending.values.map(\.due).min()
+        due = nextWake
+        let mine: Int?
+        if nextWake != nil {
+            generation += 1
+            mine = generation
+        } else {
+            mine = nil
+        }
         lock.unlock()
+        if let nextWake, let mine {
+            queue.asyncAfter(deadline: nextWake) {
+                guard self.lock.withLock({ self.generation == mine }) else { return }
+                self.writePending(onlyDue: true)
+            }
+        }
         var failed: [URL: Data] = [:]
         for (url, data) in batch where written[url] != data {
             if (try? data.write(to: url, options: [.atomic])) != nil { written[url] = data } else { failed[url] = data }
@@ -114,7 +145,7 @@ public final class DeferredWrites: @unchecked Sendable {
         // unless a newer state came meanwhile.
         guard !failed.isEmpty else { return }
         lock.lock()
-        for (url, data) in failed where pending[url] == nil { pending[url] = data }
+        for (url, data) in failed where pending[url] == nil { pending[url] = (data, DispatchTime.now() + Self.retryDelay) }
         lock.unlock()
         for (url, data) in failed { schedule(data, to: url, within: Self.retryDelay, replacing: false) }
     }

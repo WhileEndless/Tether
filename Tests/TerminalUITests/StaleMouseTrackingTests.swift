@@ -75,4 +75,32 @@ import TetherCore
         other.dropStaleMouseTracking()
         #expect(other.getTerminal().mouseMode != .off)
     }
+
+    @Test func modifiedReturnSendsNewlineSequencesWhenSwiftTermWouldDropThem() {
+        // Option+Return when optionAsMeta is off (Tether's default)
+        #expect(TetherTerminalView.modifiedReturnBytes(keyCode: 36, flags: [.option], optionAsMeta: false, kittyFlags: []) == [0x1b, 0x0d])
+        #expect(TetherTerminalView.modifiedReturnBytes(keyCode: 36, flags: [.option], optionAsMeta: false, kittyFlags: [.disambiguate]) == Array("\u{1b}[13;3u".utf8))
+        // When optionAsMeta is on, SwiftTerm already handles Option+Return
+        #expect(TetherTerminalView.modifiedReturnBytes(keyCode: 36, flags: [.option], optionAsMeta: true, kittyFlags: []) == nil)
+        // Ctrl+Return in legacy mode sends LF instead of being dropped
+        #expect(TetherTerminalView.modifiedReturnBytes(keyCode: 36, flags: [.control], optionAsMeta: false, kittyFlags: []) == [0x0a])
+        // Plain Return and Shift+Return stay with SwiftTerm
+        #expect(TetherTerminalView.modifiedReturnBytes(keyCode: 36, flags: [], optionAsMeta: false, kittyFlags: []) == nil)
+        #expect(TetherTerminalView.modifiedReturnBytes(keyCode: 36, flags: [.shift], optionAsMeta: false, kittyFlags: []) == nil)
+    }
+
+    @Test func osc9ProgressBarIsParsedSeparatelyFromNotifications() {
+        let set = TetherTerminalView.parseOSC9Progress(Array("4;1;42".utf8)[...])
+        #expect(set == Terminal.ProgressReport(state: .set, progress: 42))
+        let ind = TetherTerminalView.parseOSC9Progress(Array("4;3".utf8)[...])
+        #expect(ind == Terminal.ProgressReport(state: .indeterminate, progress: nil))
+        let clear = TetherTerminalView.parseOSC9Progress(Array("4;0".utf8)[...])
+        #expect(clear == Terminal.ProgressReport(state: .remove, progress: nil))
+        #expect(TetherTerminalView.parseOSC9Progress(Array("Build complete".utf8)[...]) == nil)
+    }
+
+    @Test func staleMouseResetIncludesSGRPixelMode() {
+        let text = String(decoding: StaleMouseTracking.reset, as: UTF8.self)
+        #expect(text.contains("\u{1b}[?1016l"))
+    }
 }

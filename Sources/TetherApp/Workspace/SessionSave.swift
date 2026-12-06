@@ -57,40 +57,29 @@ enum SessionSave {
             let contents = options.contents
             let format = options.format
             AppPaths.defaults.set(format.rawValue, forKey: formatKey)
-            // The screen and the recording's length are taken at the same moment (on the main
-            // thread, where output arrives), so nothing is saved twice or mixed in from later.
-            var snapshot: (url: URL, length: Int)?
-            var start = 0
-            var lines: [String] = []
-            switch contents {
-            case .whole:
-                // With a recording, the text comes from it alone, as the terminal showed it: each
-                // line once (the screen keeps every redraw of programs such as Claude Code). Without
-                // one (a private tab, recording off), from the screen.
-                snapshot = session.recordingSnapshot()
-                if snapshot == nil, let view { lines = view.logicalText().lines }
-            case .terminal:
-                lines = view?.logicalText().lines ?? []
-            case .lastCommand:
-                if let lastMark, let snap = session.recordingSnapshot() {
-                    snapshot = snap
-                    start = lastMark
-                } else {
-                    lines = view?.lastCommandText() ?? []
+            // Register the selected source boundary while handling the save gesture.
+            let from = contents == .lastCommand ? lastMark ?? 0 : 0
+            let write: @Sendable ((url: URL, length: Int)?, [String]) -> Void = { source, lines in
+                Task.detached(priority: .utility) {
+                    do {
+                        if format == .raw, let source {
+                            try SessionExport.writeRaw(recording: source.url, from: from, length: source.length, to: url)
+                        } else {
+                            try SessionExport.writeText(recording: source?.url, from: from, length: source?.length, dropLast: 0, lines: lines, to: url)
+                        }
+                    } catch {
+                        _ = await MainActor.run { NSAlert(error: error).runModal() }
+                    }
                 }
             }
-            let source = snapshot
-            let from = start
-            Task.detached(priority: .utility) {
-                do {
-                    if format == .raw, let source {
-                        try SessionExport.writeRaw(recording: source.url, from: from, length: source.length, to: url)
-                    } else {
-                        try SessionExport.writeText(recording: source?.url, from: from, length: source?.length, dropLast: 0, lines: lines, to: url)
-                    }
-                } catch {
-                    _ = await MainActor.run { NSAlert(error: error).runModal() }
-                }
+            if contents == .whole || (contents == .lastCommand && lastMark != nil) {
+                if session.withRecordingLength({ write(($0, $1), []) }) { return }
+            }
+            guard let view else { write(nil, []); return }
+            let snapshot = view.requestTextSnapshot(lastCommandOnly: contents == .lastCommand)
+            Task {
+                do { write(nil, try await snapshot().logical) }
+                catch { NSAlert(error: error).runModal() }
             }
         }
         if let window = NSApp.keyWindow {

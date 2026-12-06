@@ -33,22 +33,97 @@ public enum ReplayCompactor {
 
     /// `cuts`: positions (as `data` is placed at `start`) whose rows are wanted; `scrollback`: the
     /// rows the history view keeps above its screen; `knowsTyping`: the recording notes where the
-    /// user typed (command marks), also when `data` starts after the last one.
+    /// user typed (command marks), also when `data` starts after the last one; `initialSize`: the
+    /// terminal dimensions in force at `start` (from an earlier `SizeMarker`), when different from
+    /// the current view's size.
     public static func compact(_ data: [UInt8], start: Int, cuts: [Int], cols: Int, rows screenRows: Int,
                                scrollback: Int, startsInAlternate: Bool, programsMayClear: Bool,
-                               keepRedraws: Bool = false, knowsTyping: Bool = false) -> Result {
-        let data = ImageSequenceFilter.filtered(data)   // the same length: `cuts` still match
+                               keepRedraws: Bool = false, knowsTyping: Bool = false,
+                               initialSize: (cols: Int, rows: Int)? = nil) -> Result {
+        // Both filters keep exact byte lengths so `cuts` offsets remain aligned.
+        let data = ScrollbackRule.neutralizeSynchronizedOutput(ImageSequenceFilter.filtered(data))
+        let targetCols = max(cols, 2)
+        let targetRows = max(screenRows, 1)
+        let startCols = max(initialSize?.cols ?? targetCols, 2)
+        let startRows = max(initialSize?.rows ?? targetRows, 1)
         let sink = Sink()
         var options = TerminalOptions.default
-        options.cols = max(cols, 2)
-        options.rows = max(screenRows, 1)
+        options.cols = startCols
+        options.rows = startRows
         options.scrollback = max(scrollback, 0)
         let t = Terminal(delegate: sink, options: options)
         t.registerOscHandler(code: 7771) { _ in }
         var found: [Int: Int] = [start: 0]
         var columns: [Int: Int] = [:]
-        var context = ScrollbackRule.Context(keepRedraws: keepRedraws, knowsTyping: knowsTyping, readsMarkers: true)
-        func feed(_ bytes: ArraySlice<UInt8>) {
+        // Mid-stream slices start with `typedSinceClear = 0` so the first inline agent redraw in
+        // a history window is not mistaken for a user `clear` command.
+        var context = ScrollbackRule.Context(keepRedraws: keepRedraws, knowsTyping: knowsTyping,
+                                             readsMarkers: true, typedSinceClear: start == 0 ? 1 : 0)
+        func lineCount() -> Int {
+            var lo = t.buffer.totalLinesTrimmed, hi = lo + 4_000_000
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if t.getScrollInvariantLine(row: mid) != nil { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
+        func cursorRow() -> Int { lineCount() - t.rows + t.getCursorLocation().y }
+
+        func resizeTerminal(cols newCols: Int, rows newRows: Int) {
+            let newCols = max(newCols, 2), newRows = max(newRows, 1)
+            guard newCols != t.cols || newRows != t.rows else { return }
+            let oldCols = t.cols
+            let needsRemap = !t.isCurrentBufferAlternate && newCols != oldCols && !found.isEmpty
+            var savedPlaces: [(key: Int, logical: Int, colOffset: Int)] = []
+            if needsRemap {
+                let trimmed = t.buffer.totalLinesTrimmed
+                let total = lineCount()
+                if total > trimmed {
+                    var logicalOfRow = [Int](repeating: 0, count: total - trimmed)
+                    var startOfRow = [Int](repeating: trimmed, count: total - trimmed)
+                    var logical = -1
+                    var curStart = trimmed
+                    for r in trimmed..<total {
+                        if t.getScrollInvariantLine(row: r)?.isWrapped != true {
+                            logical += 1
+                            curStart = r
+                        }
+                        logicalOfRow[r - trimmed] = max(logical, 0)
+                        startOfRow[r - trimmed] = curStart
+                    }
+                    savedPlaces.reserveCapacity(found.count)
+                    for (k, r) in found where r >= trimmed && r < total {
+                        let idx = r - trimmed
+                        savedPlaces.append((k, logicalOfRow[idx], (r - startOfRow[idx]) * oldCols))
+                    }
+                }
+            }
+            t.resize(cols: newCols, rows: newRows)
+            if needsRemap, !savedPlaces.isEmpty {
+                let newTrimmed = t.buffer.totalLinesTrimmed
+                let newTotal = lineCount()
+                var logicalStarts: [Int] = []
+                for r in newTrimmed..<newTotal {
+                    if t.getScrollInvariantLine(row: r)?.isWrapped != true {
+                        logicalStarts.append(r)
+                    }
+                }
+                if !logicalStarts.isEmpty {
+                    var remapped: [Int: Int] = [:]
+                    remapped.reserveCapacity(savedPlaces.count)
+                    for p in savedPlaces {
+                        let idx = min(max(p.logical, 0), logicalStarts.count - 1)
+                        let baseRow = logicalStarts[idx]
+                        let nextStart = idx + 1 < logicalStarts.count ? logicalStarts[idx + 1] : newTotal
+                        let extraRows = min(p.colOffset / max(newCols, 1), max(nextStart - baseRow - 1, 0))
+                        remapped[p.key] = baseRow + extraRows
+                    }
+                    found = remapped
+                }
+            }
+        }
+
+        func feedRaw(_ bytes: ArraySlice<UInt8>) {
             ScrollbackRule.feed(bytes, terminal: t, programsMayClear: programsMayClear, context: &context) { piece in
                 let before = t.buffer.totalLinesTrimmed
                 let lines = lineCount()
@@ -60,18 +135,24 @@ public enum ReplayCompactor {
                    t.buffer.totalLinesTrimmed < before || lineCount() < lines - t.rows { found.removeAll() }
             }
         }
-        func lineCount() -> Int {
-            var lo = t.buffer.totalLinesTrimmed, hi = lo + 4_000_000
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if t.getScrollInvariantLine(row: mid) != nil { lo = mid + 1 } else { hi = mid }
+
+        func feed(_ bytes: ArraySlice<UInt8>) {
+            var rest = bytes
+            while let (range, size) = SizeMarker.find(in: rest) {
+                if range.lowerBound > rest.startIndex {
+                    feedRaw(rest[rest.startIndex..<range.lowerBound])
+                }
+                ScrollbackRule.flush(context: &context) { t.feed(buffer: $0) }
+                resizeTerminal(cols: size.cols, rows: size.rows)
+                rest = rest[range.upperBound...]
             }
-            return lo
+            if !rest.isEmpty { feedRaw(rest) }
         }
-        func cursorRow() -> Int { lineCount() - t.rows + t.getCursorLocation().y }
 
         if startsInAlternate { t.feed(text: "\u{1b}[?1049h") }
-        let sorted = Set(cuts).filter { $0 > start && $0 < start + data.count }.sorted()
+        let endOffset = start + data.count
+        let wantsEnd = cuts.contains(endOffset)
+        let sorted = Set(cuts).filter { $0 > start && $0 < endOffset }.sorted()
         var from = 0
         var waiting: [Int] = []
         func feedPiece(to: Int) {
@@ -102,14 +183,23 @@ public enum ReplayCompactor {
             }
         }
         feedPiece(to: data.count)
+        ScrollbackRule.flush(context: &context) { t.feed(buffer: $0) }
         if t.isCurrentBufferAlternate { t.feed(text: "\u{1b}[?1049l\u{1b}[?1047l\u{1b}[?47l") }
         for w in waiting { found[w] = cursorRow() }
+        if wantsEnd {
+            found[endOffset] = cursorRow()
+            columns[endOffset] = t.getCursorLocation().x
+        }
+        if t.cols != targetCols || t.rows != targetRows {
+            resizeTerminal(cols: targetCols, rows: targetRows)
+        }
 
         let first = t.buffer.totalLinesTrimmed
-        // Down to the cursor, and to what a program keeps below it (an agent's footer).
+        // Down to the cursor, and to what a program keeps below it (an agent's footer, including
+        // tinted padding rows).
         var lastUsed = lineCount() - 1
         while lastUsed > cursorRow(), let line = t.getScrollInvariantLine(row: lastUsed),
-              line.translateToString(trimRight: true).allSatisfy({ $0 == " " }) { lastUsed -= 1 }
+              ScrollbackRule.isBlank(line) { lastUsed -= 1 }
         let last = max(cursorRow(), lastUsed, first)
         var rows: [Int: Int] = [:]
         for (k, r) in found where r >= first { rows[k] = r - first }
@@ -125,29 +215,46 @@ public enum ReplayCompactor {
         // A cell nothing was written to, or one erased with the default colours, shows nothing.
         let blankBackground: (Attribute) -> Bool = { a in
             (a.bg == .defaultInvertedColor || a.bg == .defaultColor) && !a.style.contains(.inverse) && a.underlineStyle == .none
-                && !a.style.contains(.underline)
+                && !a.style.contains(.underline) && !a.style.contains(.crossedOut)
+        }
+        func visibleEnd(of line: BufferLine) -> Int {
+            var end = min(line.count, t.cols)
+            while end > 0 {
+                let cell = line[end - 1]
+                let ch = t.getCharacter(for: cell)
+                if ch != "\0" || !blankBackground(cell.attribute) || cell.width == 0 { break }
+                end -= 1
+            }
+            return end
         }
         var row = from
         while row <= through, let line = t.getScrollInvariantLine(row: row) {
             let next = row < through ? t.getScrollInvariantLine(row: row + 1) : nil
-            let continues = next?.isWrapped == true
+            let nextHasContent = next.map { visibleEnd(of: $0) > 0 } ?? false
+            let continues = next?.isWrapped == true && nextHasContent
             let width = min(line.count, t.cols)
             // A row the next one continues is drawn in full (so the terminal wraps there too);
             // otherwise up to its last cell that shows something.
-            var end = width
-            if !continues {
-                while end > 0 {
-                    let cell = line[end - 1]
-                    let ch = t.getCharacter(for: cell)
-                    // Only cells nothing was written to: a space a program printed is kept (copying
-                    // and finding see it, as in the terminal).
-                    if ch != "\0" || !blankBackground(cell.attribute) || cell.width == 0 { break }
-                    end -= 1
-                }
-            }
-            for col in 0..<end {
+            let end = continues ? width : visibleEnd(of: line)
+            let wideWrapsNext = continues && end == t.cols && end > 0
+                && t.getCharacter(for: line[end - 1]) == "\0"
+                && blankBackground(line[end - 1].attribute)
+                && (next.map { $0.count > 0 && $0[0].width == 2 } ?? false)
+            let limit = wideWrapsNext ? end - 1 : end
+            for col in 0..<limit {
                 let cell = line[col]
-                if cell.width == 0 { continue }
+                // Only skip the trailing half of a 2-column glyph; an orphaned width-0 cell
+                // occupies one column in SwiftTerm's renderer and must emit a space so right-hand
+                // box borders and wraps stay aligned.
+                if cell.width == 0 {
+                    if col > 0 && line[col - 1].width == 2 { continue }
+                    if cell.attribute != current {
+                        out += sgr(cell.attribute)
+                        current = cell.attribute
+                    }
+                    out.append(" ")
+                    continue
+                }
                 if cell.attribute != current {
                     out += sgr(cell.attribute)
                     current = cell.attribute
@@ -198,19 +305,11 @@ public enum ReplayCompactor {
         return "\u{1b}[" + p.joined(separator: ";") + "m"
     }
 
-    /// Where a full-screen program's screen is left (after `ESC[?1049l` and the like) in `bytes[from..<to]`.
+    /// Where a full-screen program's screen is left (after `ESC[?1049l`, including multi-parameter
+    /// sequences such as `ESC[?1000;1002;1006;1049l`) in `bytes[from..<to]`.
     static func leaveSequences(in bytes: [UInt8], from: Int, to: Int) -> [Int] {
-        let leaves = ["\u{1b}[?1049l", "\u{1b}[?1047l", "\u{1b}[?47l"].map { Array($0.utf8) }
-        var found: [Int] = []
-        var i = from
-        while i < to {
-            if bytes[i] == 0x1b, let leave = leaves.first(where: { i + $0.count <= to && bytes[i..<(i + $0.count)].elementsEqual($0) }) {
-                found.append(i + leave.count)
-                i += leave.count
-            } else {
-                i += 1
-            }
+        bytes.withUnsafeBytes { raw in
+            ScrollbackRule.alternateScreenSwitches(in: raw, from: from, to: to).compactMap { $0.on ? nil : $0.end }
         }
-        return found
     }
 }

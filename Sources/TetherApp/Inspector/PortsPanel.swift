@@ -183,6 +183,7 @@ private struct ForwardRow: View {
     let target: ConnectionTarget
     let onEdit: () -> Void
     let onUsePort: (Int) -> Void
+    @State private var suggestedFreePort: Int?
 
     var body: some View {
         let status = model.forwards.status(of: forward)
@@ -234,6 +235,14 @@ private struct ForwardRow: View {
             .fixedSize()
         }
         .animation(.snappy, value: status)
+        .task(id: "\(status)-\(forward.listenPort)-\(forward.bindAddress)") {
+            guard case .failed = status, forward.listensLocally else { suggestedFreePort = nil; return }
+            let port = forward.listenPort, bind = forward.bindAddress
+            suggestedFreePort = await Task.detached(priority: .userInitiated) {
+                guard !LocalPorts.isFree(port, address: bind) else { return nil }
+                return LocalPorts.nextFree(from: port + 1, address: bind)
+            }.value
+        }
     }
 
     /// The state in words, coloured, with what can be done about a failure.
@@ -254,8 +263,7 @@ private struct ForwardRow: View {
                     Label(msg, systemImage: "exclamationmark.triangle.fill").uiFont(.caption).foregroundStyle(.red).lineLimit(3)
                     HStack(spacing: 10) {
                         Button("Try Again") { Task { await model.forwards.start(forward, on: target) } }
-                        if forward.listensLocally, !LocalPorts.isFree(forward.listenPort, address: forward.bindAddress),
-                           let free = LocalPorts.nextFree(from: forward.listenPort + 1, address: forward.bindAddress) {
+                        if let free = suggestedFreePort {
                             Button("Use Port \(String(free))") { onUsePort(free) }
                         }
                     }
@@ -282,6 +290,8 @@ private struct ForwardEditor: View {
     let running: Bool
     let onSave: (PortForward) -> Void
     @State private var showsAdvanced = false
+    @State private var listenPortInUse = false
+    @State private var suggestedFreePort: Int?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -337,6 +347,18 @@ private struct ForwardEditor: View {
         }
         .frame(width: 520, height: 600)
         .onAppear { showsAdvanced = draft.customBind != nil }
+        .task(id: "\(draft.listenPort)-\(draft.bindAddress)-\(draft.purpose.rawValue)-\(running)") {
+            guard let f = draft.forward, f.listensLocally, !running else {
+                listenPortInUse = false; suggestedFreePort = nil; return
+            }
+            let port = f.listenPort, bind = f.bindAddress
+            let (inUse, free) = await Task.detached(priority: .userInitiated) {
+                let busy = !LocalPorts.isFree(port, address: bind)
+                return (busy, busy ? LocalPorts.nextFree(from: port + 1, address: bind) : nil)
+            }.value
+            listenPortInUse = inUse
+            suggestedFreePort = free
+        }
     }
 
     @ViewBuilder private var fields: some View {
@@ -378,11 +400,11 @@ private struct ForwardEditor: View {
             Label(problem, systemImage: "info.circle").uiFont(.callout).foregroundStyle(.secondary)
         } else if let f = draft.forward {
             Label(f.sentence(server: server), systemImage: "arrow.right.circle.fill").uiFont(.callout)
-            if f.listensLocally, !running, !LocalPorts.isFree(f.listenPort, address: f.bindAddress) {
+            if f.listensLocally, !running, listenPortInUse {
                 HStack {
                     Label("Port \(String(f.listenPort)) is in use on this Mac.", systemImage: "exclamationmark.triangle.fill")
                         .uiFont(.caption).foregroundStyle(.orange)
-                    if let free = LocalPorts.nextFree(from: f.listenPort + 1, address: f.bindAddress) {
+                    if let free = suggestedFreePort {
                         Button("Use \(String(free))") { draft.listenPort = String(free); draft.listenPortEdited() }
                             .controlSize(.small)
                     }

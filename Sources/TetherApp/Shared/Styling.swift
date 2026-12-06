@@ -73,19 +73,33 @@ struct StatusDot: View {
     }
 }
 
-extension Int64 {
-    var byteString: String {
+private enum Formatters {
+    static let byteLock = NSLock()
+    nonisolated(unsafe) static let byteCount: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .file
         f.allowsNonnumericFormatting = false   // "0 bytes", not "Zero KB"
-        return f.string(fromByteCount: self)
+        return f
+    }()
+    nonisolated(unsafe) static let byteRate: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+    static let hostName: String = ProcessInfo.processInfo.hostName
+}
+
+extension Int64 {
+    var byteString: String {
+        Formatters.byteLock.withLock { Formatters.byteCount.string(fromByteCount: self) }
     }
 }
 
 extension Double {
     /// "1.2 MB/s" for a bytes-per-second value.
     var rateString: String {
-        self < 1 ? "0 B/s" : ByteCountFormatter.string(fromByteCount: Int64(self), countStyle: .file) + "/s"
+        guard self >= 1 else { return "0 B/s" }
+        return Formatters.byteLock.withLock { Formatters.byteRate.string(fromByteCount: Int64(self)) } + "/s"
     }
 }
 
@@ -235,5 +249,5 @@ var localMachineName: String {
     #if DEBUG
     if let demo = DemoMode.localMachineName { return demo }
     #endif
-    return ProcessInfo.processInfo.hostName
+    return Formatters.hostName
 }

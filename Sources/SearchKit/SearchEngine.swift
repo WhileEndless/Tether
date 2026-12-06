@@ -58,6 +58,9 @@ public struct SearchSource: Identifiable, Sendable, Hashable {
     /// For recordings of live sessions: output its recorder still keeps in memory (it follows what
     /// is on disk), searched too, so nothing has to be written early for a search.
     public var pendingOutput = Data()
+    /// Exact byte length already on disk when `pendingOutput` was snapshotted, so concurrent
+    /// flushes during a search never cause `pendingOutput` bytes to be searched twice.
+    public var writtenLength: Int?
     /// For recordings: before this position, only the parts that can hold a match are laid out as
     /// the terminal showed them (`SearchEngine.forEachLine(skipping:)`); nil: all of it. A find in a
     /// terminal sets it to some way before the end, so what memory holds is always laid out in full.
@@ -129,19 +132,65 @@ public enum SearchEngine {
     }
 
     /// Like `search`, but also reports which source is being searched (for progress bars).
+    /// Searches multiple recording sources concurrently (bounded to at most 4 workers) so
+    /// multi-session and archive searches scale across CPU cores.
     public static func events(_ query: SearchQuery, in sources: [SearchSource]) -> AsyncThrowingStream<Event, Error> {
         AsyncThrowingStream { continuation in
             let task = Task.detached(priority: .userInitiated) {
                 do {
                     let regex = try query.makeRegex()
+                    let maxConcurrent = min(max(ProcessInfo.processInfo.activeProcessorCount / 2, 2), 4)
+                    if sources.count <= 1 || maxConcurrent <= 1 {
+                        var total = 0
+                        for (i, source) in sources.enumerated() {
+                            try Task.checkCancellation()
+                            continuation.yield(.searching(index: i, total: sources.count, source: source))
+                            let matches = try searchSource(source, regex: regex, query: query, remaining: query.limit - total)
+                            total += matches.count
+                            if !matches.isEmpty { continuation.yield(.found(Progress(source: source, matches: matches))) }
+                            if total >= query.limit { break }
+                        }
+                        continuation.finish()
+                        return
+                    }
                     var total = 0
-                    for (i, source) in sources.enumerated() {
-                        try Task.checkCancellation()
-                        continuation.yield(.searching(index: i, total: sources.count, source: source))
-                        let matches = try searchSource(source, regex: regex, query: query, remaining: query.limit - total)
-                        total += matches.count
-                        if !matches.isEmpty { continuation.yield(.found(Progress(source: source, matches: matches))) }
-                        if total >= query.limit { break }
+                    var nextIndex = 0
+                    try await withThrowingTaskGroup(of: (Int, SearchSource, [SearchMatch]).self) { group in
+                        while nextIndex < min(maxConcurrent, sources.count) {
+                            let i = nextIndex
+                            let source = sources[i]
+                            nextIndex += 1
+                            continuation.yield(.searching(index: i, total: sources.count, source: source))
+                            let limit = query.limit
+                            group.addTask {
+                                let matches = try searchSource(source, regex: regex, query: query, remaining: limit)
+                                return (i, source, matches)
+                            }
+                        }
+                        while let (_, source, matches) = try await group.next() {
+                            try Task.checkCancellation()
+                            if !matches.isEmpty {
+                                let room = max(query.limit - total, 0)
+                                let kept = matches.count > room ? Array(matches.prefix(room)) : matches
+                                total += kept.count
+                                if !kept.isEmpty { continuation.yield(.found(Progress(source: source, matches: kept))) }
+                            }
+                            if total >= query.limit {
+                                group.cancelAll()
+                                break
+                            }
+                            if nextIndex < sources.count {
+                                let i = nextIndex
+                                let nextSource = sources[i]
+                                nextIndex += 1
+                                continuation.yield(.searching(index: i, total: sources.count, source: nextSource))
+                                let remaining = query.limit - total
+                                group.addTask {
+                                    let matches = try searchSource(nextSource, regex: regex, query: query, remaining: remaining)
+                                    return (i, nextSource, matches)
+                                }
+                            }
+                        }
                     }
                     continuation.finish()
                 } catch {
@@ -155,13 +204,15 @@ public enum SearchEngine {
     public static func searchSource(_ source: SearchSource, regex: NSRegularExpression, query: SearchQuery,
                              remaining: Int, progress: ((Int) -> Void)? = nil,
                              partial: (([SearchMatch]) -> Void)? = nil) throws -> [SearchMatch] {
-        if let l = source.lines {
-            return match(l, sourceID: source.id, regex: regex, context: query.contextLines, limit: remaining)
+        var matcher = LineMatcher(sourceID: source.id, regex: regex, context: query.contextLines, limit: remaining)
+        if let lines = source.lines {
+            for line in lines {
+                if !matcher.add(line) { break }
+            }
+            if let error = matcher.error { throw error }
+            return matcher.finish()
         }
         guard case .recording(let url, _) = source.kind else { return [] }
-        // Line by line as the recording is read: a long recording is never held as text in memory,
-        // and reading stops once enough matches are found.
-        var matcher = LineMatcher(sourceID: source.id, regex: regex, context: query.contextLines, limit: remaining)
         // The end of a live session's recording is also in memory (searched there): the last lines
         // are held back until the end shows how many of them to leave out (`HistorySeam`).
         let hold = source.skipTrailingLines > 0 ? source.skipTrailingLines * 2 + HistorySeam.margin : 0
@@ -176,12 +227,13 @@ public enum SearchEngine {
                 if let partial, matcher.soFar.count > told { told = matcher.soFar.count; partial(matcher.soFar) }
             }
         }
-        try forEachLine(url, pending: source.pendingOutput, skipping: quick, progress: report, skipped: { lastSkipped = $0 }) { line, offset in
+        try forEachLine(url, pending: source.pendingOutput, writtenLength: source.writtenLength, skipping: quick, progress: report, skipped: { lastSkipped = $0 }) { line, offset in
             if hold > 0 {
                 return held.push(line, offset: offset) { matcher.add($0.line, offset: $0.offset) }
             }
             return matcher.add(line, offset: offset)
         }
+        if let error = matcher.error { throw error }
         if hold > 0 {
             let tail = held.rest
             // Looked at quickly, the place where memory starts must have been laid out in full: if
@@ -193,7 +245,10 @@ public enum SearchEngine {
                 return try searchSource(full, regex: regex, query: query, remaining: remaining, progress: progress, partial: partial)
             }
             let drop = HistorySeam.overlap(tail: tail.map(\.line), memoryHead: source.memoryHead, expected: source.skipTrailingLines)
-            for item in tail.dropLast(drop) where matcher.add(item.line, offset: item.offset) {}
+            for item in tail.dropLast(drop) {
+                if !matcher.add(item.line, offset: item.offset) { break }
+            }
+            if let error = matcher.error { throw error }
         }
         return matcher.finish()
     }
@@ -204,6 +259,7 @@ public enum SearchEngine {
         let regex: NSRegularExpression
         let context: Int
         let limit: Int
+        private(set) var error: Error?
         private var index = 0
         private var recent: [String] = []
         /// Matches still collecting the lines after them.
@@ -229,10 +285,12 @@ public enum SearchEngine {
             }
             open = stillOpen
             if result.count < limit {
-                let found = regex.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
+                let found: [NSRange]
+                do { found = try BufferSearch.ranges(in: text, regex: regex) }
+                catch { self.error = error; return false }
                 if !found.isEmpty {
                     result.append(SearchMatch(sourceID: sourceID, line: index, text: text,
-                                              ranges: found.map(\.range).filter { $0.length > 0 }, before: recent, after: [],
+                                              ranges: found.filter { $0.length > 0 }, before: recent, after: [],
                                               offset: offset))
                     if context > 0 { open.append(result.count - 1) }
                 }
@@ -289,13 +347,24 @@ public enum SearchEngine {
     /// time a long recording takes. Laying out starts afresh a little before a piece that can, and
     /// stops again two pieces after. `progress` is told the position about every 256 KB.
     public static func forEachLine(_ url: URL, key: SymmetricKey? = RecordingCrypto.key, pending: Data = Data(),
+                                   writtenLength: Int? = nil,
                                    skipping quick: Prefilter? = nil, progress: ((Int) -> Void)? = nil,
                                    skipped: ((Int) -> Void)? = nil,
                                    _ body: (String, Int) throws -> Bool) throws {
         let layout = LineLayout(quick: quick, progress: progress, skipped: skipped)
         try withoutActuallyEscaping(body) { body in
             let lines: (String, Int, Int) throws -> Bool = { line, offset, _ in try body(line, offset) }
-            try RecordingReader.forEachChunk(of: url, key: key) { try layout.take($0, lines) }
+            var diskBytes = 0
+            try RecordingReader.forEachChunk(of: url, key: key) { chunk in
+                if let cap = writtenLength {
+                    let remaining = cap - diskBytes
+                    guard remaining > 0 else { return false }
+                    diskBytes += min(chunk.count, remaining)
+                    let slice = remaining < chunk.count ? Data(chunk[chunk.startIndex..<(chunk.startIndex + remaining)]) : chunk
+                    return try layout.take(slice, lines) && diskBytes < cap
+                }
+                return try layout.take(chunk, lines)
+            }
             if !layout.stopped, !pending.isEmpty { try layout.take(pending, lines) }
             try layout.finish(lines)
         }
@@ -521,7 +590,7 @@ public enum SearchEngine {
                 i += 1
             }
             let s = String(decoding: out, as: UTF8.self)
-            return regex.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil
+            return (try? BufferSearch.ranges(in: s, regex: regex, limit: 1).isEmpty) != true
         }
     }
 }

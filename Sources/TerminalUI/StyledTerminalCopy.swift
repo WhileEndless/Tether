@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftTerm
 import TetherCore
 
@@ -35,14 +36,22 @@ enum StyledTerminalCopy {
                       to pasteboard: NSPasteboard) -> Bool {
         let style = Style(view: view, theme: theme, includeBackground: includeBackground)
         let text = NSMutableAttributedString()
+        var styles: [Attribute: [NSAttributedString.Key: Any]] = [:]
         guard readSelection(in: view, append: { run, attribute in
-            text.append(NSAttributedString(string: run, attributes: style.attributes(for: attribute)))
-        }), text.length > 0,
-              let rtf = try? text.data(from: NSRange(location: 0, length: text.length),
-                                       documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) else { return false }
+            if styles[attribute] == nil { styles[attribute] = style.attributes(for: attribute) }
+            text.append(NSAttributedString(string: run, attributes: styles[attribute]))
+        }), text.length > 0 else { return false }
         let item = NSPasteboardItem()
-        guard item.setData(rtf, forType: .rtf), item.setData(html(from: text), forType: .html),
-              item.setString(text.string, forType: .string) else { return false }
+        guard item.setString(text.string, forType: .string) else { return false }
+        let frozen = text.copy() as! NSAttributedString
+        if text.length > 32768 {
+            let provider = RichCopyProvider(frozen)
+            item.setDataProvider(provider, forTypes: [.html, .rtf])
+        } else {
+            guard let rtf = try? frozen.data(from: NSRange(location: 0, length: frozen.length),
+                                              documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]),
+                  item.setData(rtf, forType: .rtf), item.setData(html(from: frozen), forType: .html) else { return false }
+        }
         pasteboard.clearContents()
         return pasteboard.writeObjects([item])
     }
@@ -55,12 +64,31 @@ enum StyledTerminalCopy {
         var string = ""
         var previous: String?
         var hasColors = false
+        var ansiCache: [ObjectIdentifier: String] = [:]
         guard readSelection(in: view, append: { run, attribute in
-            let color = rgbChannels(palette.foreground(for: attribute)).map { "\(escape)[38;2;\($0.0);\($0.1);\($0.2)m" }
+            let color: String?
+            if let ns = palette.foreground(for: attribute) {
+                let id = ObjectIdentifier(ns)
+                if let cached = ansiCache[id] {
+                    color = cached
+                } else if let rgb = rgbChannels(ns) {
+                    let s = "\(escape)[38;2;\(rgb.0);\(rgb.1);\(rgb.2)m"
+                    ansiCache[id] = s
+                    color = s
+                } else {
+                    color = nil
+                }
+            } else {
+                color = nil
+            }
             if color != previous {
                 if let color {
+                    if !hasColors {
+                        // Start with the destination's defaults before applying the first color.
+                        string.insert(contentsOf: reset, at: string.startIndex)
+                        hasColors = true
+                    }
                     string += color
-                    hasColors = true
                 } else {
                     string += reset
                 }
@@ -69,41 +97,87 @@ enum StyledTerminalCopy {
             string += run
         }), !string.isEmpty else { return false }
         if previous != nil { string += reset }
-        // Start with the destination's defaults before applying the copied foreground colors.
-        if hasColors { string = reset + string }
         let item = NSPasteboardItem()
         guard item.setString(string, forType: .string) else { return false }
         pasteboard.clearContents()
         return pasteboard.writeObjects([item])
     }
 
-    private static func html(from text: NSAttributedString) -> Data {
+    /// Each pasteboard item owns its frozen selection. A late encoder can only supply its own
+    /// item, including when another app or terminal has already replaced the clipboard.
+    private final class RichCopyProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
+        private let ready = DispatchGroup()
+        private let formats = OSAllocatedUnfairLock(initialState: [NSPasteboard.PasteboardType: Data]())
+
+        private let selection: NSAttributedString
+
+        init(_ frozen: NSAttributedString) {
+            selection = frozen
+            super.init()
+            ready.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let frozen = selection
+                var result = [NSPasteboard.PasteboardType.html: StyledTerminalCopy.html(from: frozen)]
+                result[.rtf] = try? frozen.data(from: NSRange(location: 0, length: frozen.length),
+                                                 documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+                let encoded = result
+                formats.withLock { $0 = encoded }
+                ready.leave()
+            }
+        }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            ready.wait()
+            if let data = formats.withLock({ $0[type] }) { item.setData(data, forType: type) }
+        }
+    }
+
+    private nonisolated static func html(from text: NSAttributedString) -> Data {
         let contents = text.string as NSString
         var html = "<meta charset=\"utf-8\"><div style=\"white-space:pre-wrap\">"
+        html.reserveCapacity(text.length * 2 + 64)
+        var colorCache: [ObjectIdentifier: String] = [:]
+        var fontCache: [ObjectIdentifier: [String]] = [:]
+        func cachedCSSColor(_ value: Any?) -> String? {
+            guard let ns = value as? NSColor else { return nil }
+            let id = ObjectIdentifier(ns)
+            if let hit = colorCache[id] { return hit }
+            guard let css = cssColor(ns) else { return nil }
+            colorCache[id] = css
+            return css
+        }
         // Browser editors often insert only the fragment. Keep each run's styles inline so
         // they don't depend on a stylesheet or class declarations in the document head.
         text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, range, _ in
             var styles: [String] = []
             if let font = attributes[.font] as? NSFont {
-                if let family = font.familyName {
-                    let escaped = family.replacingOccurrences(of: "\\", with: "\\\\")
-                        .replacingOccurrences(of: "'", with: "\\27 ")
-                        .replacingOccurrences(of: "\r", with: "\\d ")
-                        .replacingOccurrences(of: "\n", with: "\\a ")
-                    styles.append("font-family:'\(escaped)',monospace")
+                let fid = ObjectIdentifier(font)
+                if let cached = fontCache[fid] {
+                    styles.append(contentsOf: cached)
+                } else {
+                    var fStyles: [String] = []
+                    if let family = font.familyName {
+                        let escaped = family.replacingOccurrences(of: "\\", with: "\\\\")
+                            .replacingOccurrences(of: "'", with: "\\27 ")
+                            .replacingOccurrences(of: "\r", with: "\\d ")
+                            .replacingOccurrences(of: "\n", with: "\\a ")
+                        fStyles.append("font-family:'\(escaped)',monospace")
+                    }
+                    fStyles.append("font-size:\(font.pointSize)pt")
+                    let traits = font.fontDescriptor.symbolicTraits
+                    if traits.contains(.bold) { fStyles.append("font-weight:bold") }
+                    if traits.contains(.italic) { fStyles.append("font-style:italic") }
+                    fontCache[fid] = fStyles
+                    styles.append(contentsOf: fStyles)
                 }
-                styles.append("font-size:\(font.pointSize)pt")
-                let traits = NSFontManager.shared.traits(of: font)
-                if traits.contains(.boldFontMask) { styles.append("font-weight:bold") }
-                if traits.contains(.italicFontMask) { styles.append("font-style:italic") }
             }
-            if let color = cssColor(attributes[.foregroundColor]) { styles.append("color:\(color)") }
-            if let color = cssColor(attributes[.backgroundColor]) { styles.append("background-color:\(color)") }
+            if let color = cachedCSSColor(attributes[.foregroundColor]) { styles.append("color:\(color)") }
+            if let color = cachedCSSColor(attributes[.backgroundColor]) { styles.append("background-color:\(color)") }
             var decorations: [String] = []
             if attributes[.underlineStyle] != nil { decorations.append("underline") }
             if attributes[.strikethroughStyle] != nil { decorations.append("line-through") }
             if !decorations.isEmpty { styles.append("text-decoration:\(decorations.joined(separator: " "))") }
-            if let color = cssColor(attributes[.underlineColor]) { styles.append("text-decoration-color:\(color)") }
+            if let color = cachedCSSColor(attributes[.underlineColor]) { styles.append("text-decoration-color:\(color)") }
 
             let fragment = escapeHTML(contents.substring(with: range)).replacingOccurrences(of: "\n", with: "<br>")
             html += "<span style=\"\(escapeHTML(styles.joined(separator: ";")))\">\(fragment)</span>"
@@ -112,18 +186,18 @@ enum StyledTerminalCopy {
         return Data(html.utf8)
     }
 
-    private static func cssColor(_ value: Any?) -> String? {
+    private nonisolated static func cssColor(_ value: Any?) -> String? {
         guard let (red, green, blue) = rgbChannels(value as? NSColor) else { return nil }
         return String(format: "#%02x%02x%02x", red, green, blue)
     }
 
-    private static func rgbChannels(_ value: NSColor?) -> (Int, Int, Int)? {
+    private nonisolated static func rgbChannels(_ value: NSColor?) -> (Int, Int, Int)? {
         guard let color = value?.usingColorSpace(.sRGB) else { return nil }
         func channel(_ value: CGFloat) -> Int { Int((min(max(value, 0), 1) * 255).rounded()) }
         return (channel(color.redComponent), channel(color.greenComponent), channel(color.blueComponent))
     }
 
-    private static func escapeHTML(_ value: String) -> String {
+    private nonisolated static func escapeHTML(_ value: String) -> String {
         value.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")

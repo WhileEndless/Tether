@@ -194,8 +194,18 @@ public final class TransferItem: Identifiable {
     }
 
     /// A failed transfer can be sent again from the start (with the same rules: nothing is overwritten).
+    var destinationNeedsChecking = false
+
+    func checkDestinationAfterDisconnect() {
+        guard direction == .upload, !target.isLocal, case .failed(let reason) = state,
+              TransferFailure.waitsForConnection(reason),
+              stage == .finishing || stage == .movingIntoPlace || stage == .removingTemporary || progress >= 1 else { return }
+        destinationNeedsChecking = true
+        state = .failed("The connection ended before the destination confirmed the upload. Check the files on \(target.displayName) before starting another upload.")
+    }
+
     public var canRetry: Bool {
-        if case .failed = state { return !retrying }
+        if case .failed = state { return !retrying && !destinationNeedsChecking }
         return false
     }
 
@@ -886,7 +896,7 @@ public final class TransferManager {
         // longer each time — who waits for it (a preview, a drop in Finder, an upload bar) hears
         // only how the last try ends. Never overwriting: each try picks free names again.
         let tries = automaticTries[key, default: 0]
-        if case .failed(let why) = item.state, tries < Self.automaticTryLimit, !quitting, TransferFailure.waitsForConnection(why) {
+        if case .failed(let why) = item.state, item.canRetry, tries < Self.automaticTryLimit, !quitting, TransferFailure.waitsForConnection(why) {
             automaticTries[key] = tries + 1
             item.retriedByItself = true
             // Once the host can be reached again: at once when it signs in (or the network comes
@@ -1420,6 +1430,7 @@ final class ScpJob: TransferJob {
     private var exitedCleanly = false
     private var finished = false
     private var lastProgress = ""
+    private var lastUIUpdate: TimeInterval = 0
     private var watchdog: StallWatchdog?
     /// A copy on this Mac prints no progress: it never waits for a server.
     var hasMoved: Bool { watchdog?.isWarm ?? true }
@@ -1546,20 +1557,32 @@ final class ScpJob: TransferJob {
         let fields = line.split(separator: " ", omittingEmptySubsequences: true)
         if let pctIndex = fields.firstIndex(where: { $0.hasSuffix("%") }), let pct = Double(fields[pctIndex].dropLast()) {
             let file = fields[..<pctIndex].joined(separator: " ")
-            if file != item.currentFile, !item.currentFile.isEmpty { item.filesDone += 1 }
-            item.progress = pct / 100
-            item.currentFile = file
             let moved = fields.count > pctIndex + 1 ? String(fields[pctIndex + 1]) : ""
-            if fields.count > pctIndex + 1 { item.transferred = moved }
-            if fields.count > pctIndex + 2 { item.speed = String(fields[pctIndex + 2]) }
-            if fields.count > pctIndex + 3 { item.eta = String(fields[pctIndex + 3]) }
+            let progress = "\(file)|\(pct)|\(moved)"
+            let changedFile = file != item.currentFile
+            if changedFile, !item.currentFile.isEmpty { item.filesDone += 1 }
             // The meter is redrawn every second also when nothing moves ("- stalled -"): only a
             // change in what was copied counts.
-            let progress = "\(file)|\(pct)|\(moved)"
             if progress != lastProgress {
                 lastProgress = progress
                 item.lastActivity = Date()
                 watchdog?.activity(warm: true)
+            }
+            // Throttle `@Observable` UI mutations to ~6 Hz (always publishing file switches & 100%).
+            let now = ProcessInfo.processInfo.systemUptime
+            guard changedFile || pct >= 100 || now - lastUIUpdate >= 0.15 else { return }
+            lastUIUpdate = now
+            let newProgress = pct / 100
+            if item.progress != newProgress { item.progress = newProgress }
+            if changedFile { item.currentFile = file }
+            if fields.count > pctIndex + 1, item.transferred != moved { item.transferred = moved }
+            if fields.count > pctIndex + 2 {
+                let speed = String(fields[pctIndex + 2])
+                if item.speed != speed { item.speed = speed }
+            }
+            if fields.count > pctIndex + 3 {
+                let eta = String(fields[pctIndex + 3])
+                if item.eta != eta { item.eta = eta }
             }
         }
     }
@@ -1601,7 +1624,8 @@ final class ScpJob: TransferJob {
             item.state = .failed(TransferFailure.message(lines.suffix(3).joined(separator: "\n"), host: item.target.displayName,
                                                          fallback: Self.describe(status)))
         }
-        if !succeeded { cleanUp() }
+        item.checkDestinationAfterDisconnect()
+        if !succeeded && !item.destinationNeedsChecking { cleanUp() }
         onFinish(self)
     }
 

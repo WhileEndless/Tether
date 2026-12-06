@@ -222,6 +222,10 @@ public final class AskPassBridge: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var handler: AskPassHandler?
     private var cancelHandler: (@Sendable (String) -> Void)?
+    private var activeWorkers = 0
+    private static let maxConcurrentWorkers = 32
+    /// Canonical path of `tether-askpass`, resolved once when the bridge starts.
+    private var expectedHelperPath: String?
 
     public var helperPath: String? {
         let dir = Bundle.main.executableURL?.deletingLastPathComponent()
@@ -252,8 +256,11 @@ public final class AskPassBridge: @unchecked Sendable {
         }
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
         let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) } }
-        guard bound == 0, listen(fd, 16) == 0 else { close(fd); return }
+        guard bound == 0 else { close(fd); return }
         chmod(path, 0o600)
+        guard listen(fd, 16) == 0 else { close(fd); unlink(path); return }
+        let resolvedHelper = helperPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        lock.withLock { expectedHelperPath = resolvedHelper }
         listenFD = fd
         Thread.detachNewThread { [weak self] in self?.acceptLoop(fd) }
     }
@@ -463,21 +470,44 @@ public final class AskPassBridge: @unchecked Sendable {
                 case .stop: return
                 }
             }
-            // Only accept peers running as the same user, and only processes Tether started (ssh runs
-            // the helper): another program of the same user that read a token from a process
-            // environment cannot ask for a saved password.
+            // Only accept peers running as the same user, descending from Tether, and executing our
+            // own `tether-askpass` binary: another program spawned by ssh (such as a ProxyCommand,
+            // LocalCommand or Match exec) cannot connect directly to request a saved password.
             var uid: uid_t = 0, gid: gid_t = 0
             guard getpeereid(client, &uid, &gid) == 0, uid == getuid(), let peer = Self.peerPID(client),
-                  Self.isDescendant(peer, of: getpid()) else { close(client); continue }
+                  Self.isDescendant(peer, of: getpid()),
+                  self.peerIsHelper(peer) else { close(client); continue }
             // Answering a helper that is already gone (its ssh ended while the prompt was up) must
             // fail quietly: by default the write raises SIGPIPE, which ends the whole app.
             var on: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            // Bound how long a peer can stall waiting to send its one-line request or take a reply.
+            var timeout = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             // Not handed down to processes Tether starts: a child holding it would keep the helper's
             // end looking alive, and a prompt whose ssh has ended would not go away.
             _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-            Thread.detachNewThread { [weak self] in self?.serve(client, peer: peer) }
+            let admitted = lock.withLock { () -> Bool in
+                guard activeWorkers < Self.maxConcurrentWorkers else { return false }
+                activeWorkers += 1
+                return true
+            }
+            guard admitted else { close(client); continue }
+            Thread.detachNewThread { [weak self] in
+                defer { self?.lock.withLock { self?.activeWorkers = max(0, (self?.activeWorkers ?? 1) - 1) } }
+                self?.serve(client, peer: peer)
+            }
         }
+    }
+
+    /// The connecting process runs Tether's own `tether-askpass` binary.
+    private func peerIsHelper(_ pid: pid_t) -> Bool {
+        let expected = lock.withLock { expectedHelperPath }
+            ?? helperPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        guard let expected, let actual = AskingProcess.executablePath(pid) else { return false }
+        let resolvedActual = URL(fileURLWithPath: actual).resolvingSymlinksInPath().path
+        return resolvedActual == expected
     }
 
     /// The connecting process descends from Tether (Tether → ssh → [ssh for a jump host …] → helper).
@@ -602,6 +632,7 @@ public final class AskPassBridge: @unchecked Sendable {
     private func reply(_ fd: Int32, _ answer: String?) {
         let obj: [String: Any] = answer.map { ["ok": true, "answer": $0] } ?? ["ok": false]
         guard var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        defer { data.resetBytes(in: 0..<data.count) }
         data.append(0x0a)
         data.withUnsafeBytes { _ = write(fd, $0.baseAddress, $0.count) }
     }

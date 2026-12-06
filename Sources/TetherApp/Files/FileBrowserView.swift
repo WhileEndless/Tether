@@ -28,9 +28,11 @@ final class FileBrowserModel {
     var searchMode: FileSearchQuery.Mode = .name { didSet { recomputeVisible() } }
     /// A search of the folder and the folders below it, shown instead of the folder's listing.
     private(set) var search: SearchState? { didSet { recomputeVisible() } }
+    @ObservationIgnored private var filterTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
 
     struct SearchState: Equatable {
+        let id = UUID()
         var query: FileSearchQuery
         /// The folder searched (the one shown).
         var folder: String
@@ -47,8 +49,11 @@ final class FileBrowserModel {
     var selection = Set<RemoteFile.ID>()
 
     /// Directory listings per host and path, shared by every browser (tabs and the host panel).
-    private static var cache: [String: (directory: String, files: [RemoteFile])] = [:]
+    private static var cacheSerial = 0
+    private static var cache: [String: (directory: String, files: [RemoteFile], serial: Int)] = [:]
+    private var invalidatedBefore = 0
     private var loadToken = 0
+    private(set) var pendingPath: String?
 
     init(target: ConnectionTarget, fs: RemoteFileSystem) {
         self.target = target
@@ -75,10 +80,10 @@ final class FileBrowserModel {
     /// How many views show this browser now (a tab, the inspector).
     @ObservationIgnored private(set) var shownCount = 0
     /// A view shows it: a listing that failed while it was in the background tries again.
-    func shown() {
+    func shown(initialPath: String? = nil) {
         shownCount += 1
         if shownCount == 1, error != nil || directory.isEmpty, !loading, !refreshing {
-            Task { await load(directory.isEmpty ? requested : directory, pushHistory: false) }
+            Task { await load(directory.isEmpty ? initialPath ?? requested : directory, pushHistory: false) }
         }
     }
     func hidden() { shownCount = max(0, shownCount - 1) }
@@ -95,6 +100,11 @@ final class FileBrowserModel {
 
     /// Stops what this browser has under way on the server.
     func stopWork() {
+        loadToken += 1
+        loading = false
+        refreshing = false
+        pendingPath = nil
+        stopSearch()
         listing?.cancel()
         listing = nil
         searchTask?.cancel()
@@ -105,24 +115,43 @@ final class FileBrowserModel {
     private(set) var missingFolder: String?
 
     private func recomputeVisible() {
+        filterTask?.cancel()
         if let search {
             // Grouped by folder, as found below the one searched.
-            visibleFiles = search.results.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            visibleFiles = search.results
             return
         }
-        var list = showHidden ? files : files.filter { !$0.isHidden }
         let text = filterText.trimmingCharacters(in: .whitespaces)
-        if !text.isEmpty {
-            switch searchMode {
-            case .name: list = list.filter { $0.name.localizedCaseInsensitiveContains(text) }
-            case .pattern: list = list.filter { fnmatch(text, $0.name, FNM_CASEFOLD) == 0 }
-            case .content: break   // only the server can tell (↩)
+        let list = files, hidden = showHidden, mode = searchMode
+        if list.count < 1000 {
+            visibleFiles = Self.filtered(list, text: text, hidden: hidden, mode: mode)
+        } else {
+            let work = Task.detached(priority: .userInitiated) {
+                Self.filtered(list, text: text, hidden: hidden, mode: mode)
+            }
+            filterTask = Task {
+                let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+                if !Task.isCancelled { visibleFiles = result }
             }
         }
-        visibleFiles = list.sorted { a, b in
-            if a.isDirectory != b.isDirectory { return a.isDirectory }
-            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+    }
+
+    nonisolated private static func filtered(_ files: [RemoteFile], text: String, hidden: Bool,
+                                             mode: FileSearchQuery.Mode) -> [RemoteFile] {
+        var result: [RemoteFile] = []
+        for (index, file) in files.enumerated() {
+            if index.isMultiple(of: 128) && Task.isCancelled { break }
+            if !hidden && file.isHidden { continue }
+            if !text.isEmpty {
+                switch mode {
+                case .name: if !file.name.localizedCaseInsensitiveContains(text) { continue }
+                case .pattern: if fnmatch(text, file.name, FNM_CASEFOLD) != 0 { continue }
+                case .content: break
+                }
+            }
+            result.append(file)
         }
+        return result
     }
 
     /// The rows shown with these ids (the folder's, or the search's).
@@ -138,18 +167,21 @@ final class FileBrowserModel {
         let query = FileSearchQuery(text: text, mode: searchMode, includeHidden: showHidden)
         let folder = directory
         selection = []
-        search = SearchState(query: query, folder: folder)
+        let request = SearchState(query: query, folder: folder)
+        search = request
         let fs = self.fs
         searchTask = Task { [weak self] in
             do {
                 let found = try await fs.search(query, in: folder)
-                guard let self, self.search?.query == query, self.search?.folder == folder, self.search?.running == true else { return }
-                self.search?.results = found.files
+                guard !Task.isCancelled else { return }
+                let sorted = await Task.detached { found.files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending } }.value
+                guard let self, !Task.isCancelled, self.search?.id == request.id else { return }
+                self.search?.results = sorted
                 self.search?.truncated = found.truncated
                 self.search?.running = false
             } catch is CancellationError {
             } catch {
-                guard let self, self.search?.query == query, self.search?.running == true else { return }
+                guard let self, !Task.isCancelled, self.search?.id == request.id else { return }
                 self.search?.error = error.localizedDescription
                 self.search?.running = false
             }
@@ -179,9 +211,15 @@ final class FileBrowserModel {
     /// Shows a directory: instantly from the cache when it was visited before, then refreshed in the
     /// background. A refresh keeps the selection and scroll position (rows keep their identity).
     func load(_ path: String?, pushHistory: Bool = true) async {
+        if (loading || refreshing), pendingPath == path { return }
+        pendingPath = path
+        loading = false
+        refreshing = false
         if directory.isEmpty { requested = path }
         loadToken += 1
         let token = loadToken
+        Self.cacheSerial += 1
+        let serial = Self.cacheSerial
         let previous = directory
         if let cached = Self.cache[cacheKey(path)] {
             show(cached.directory, cached.files, from: previous, pushHistory: pushHistory)
@@ -190,7 +228,7 @@ final class FileBrowserModel {
             loading = true
         }
         defer {
-            if token == loadToken { loading = false; refreshing = false }
+            if token == loadToken { loading = false; refreshing = false; pendingPath = nil }
         }
         missingFolder = nil
         // The view's first listing (a folder restored from the last run, or remembered) and the
@@ -215,13 +253,25 @@ final class FileBrowserModel {
         }
         listing = work
         do {
-            let r = try await work.value
+            var r = try await work.value
+            guard token == loadToken else { return }
+            let unsorted = r.files
+            r.files = await Task.detached {
+                unsorted.sorted { a, b in
+                    if a.isDirectory != b.isDirectory { return a.isDirectory }
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                }
+            }.value
+            guard token == loadToken else { return }
             if let missing = r.insteadOf, token == loadToken { note(movedFrom: missing, to: r.directory) }
             // Bounded: a listing of a big folder can be megabytes, and every folder visited on every
             // host would otherwise stay for as long as Tether runs.
             if Self.cache.count > 64 { Self.cache.removeAll() }
-            Self.cache[cacheKey(path)] = (r.directory, r.files)
-            Self.cache[cacheKey(r.directory)] = (r.directory, r.files)
+            if serial > invalidatedBefore {
+                for key in [cacheKey(path), cacheKey(r.directory)] where (Self.cache[key]?.serial ?? 0) < serial {
+                    Self.cache[key] = (r.directory, r.files, serial)
+                }
+            }
             // The user may have navigated elsewhere meanwhile.
             guard token == loadToken else { return }
             show(r.directory, r.files, from: previous, pushHistory: pushHistory && directory != r.directory)
@@ -263,7 +313,9 @@ final class FileBrowserModel {
             history.append(previous)
             forwardHistory.removeAll()   // a new path forgets where Forward would have gone
         }
-        if dir != directory {
+        let changedDirectory = dir != directory
+        if changedDirectory {
+            visibleFiles = []
             let first = directory.isEmpty
             directory = dir
             selection = []
@@ -272,7 +324,7 @@ final class FileBrowserModel {
             if !first { endSearch() }
         }
         // Only replace the list when it changed, so the table keeps its scroll position.
-        if list != files {
+        if changedDirectory || list != files {
             files = list
             if search == nil {
                 let ids = Set(list.map(\.id))
@@ -286,6 +338,7 @@ final class FileBrowserModel {
 
     /// Forgets cached listings of a host (after changes made elsewhere).
     static func invalidate(_ target: ConnectionTarget) {
+        for browser in live.allObjects where browser.target.key == target.key { browser.invalidatedBefore = cacheSerial }
         cache = cache.filter { !$0.key.hasPrefix(target.key + "|") }
     }
 
@@ -350,6 +403,7 @@ struct FileBrowserView: View {
     @State private var bulk: BulkAction?
     @State private var notice: Notice?
     @State private var width: CGFloat = 1000
+    @State private var findHost = FileBrowserFindHost()
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -362,16 +416,14 @@ struct FileBrowserView: View {
         }
         .onAppear {
             if let external {
-                if external.directory.isEmpty, external.error == nil, !external.loading { Task { await external.load(initialPath) } }
-                external.shown()
+                external.shown(initialPath: initialPath)
                 return
             }
             guard own == nil else { own?.shown(); return }
             let b = FileBrowserModel(target: target, fs: RemoteFileSystem(executor: model.executor(for: target)))
             own = b
-            b.shown()
             let requested = model.fileBrowserRequests.removeValue(forKey: target.key)
-            Task { await b.load(initialPath ?? requested) }   // nil: the home folder
+            b.shown(initialPath: initialPath ?? requested)
         }
         .onDisappear {
             browser?.hidden()
@@ -408,6 +460,7 @@ struct FileBrowserView: View {
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
+        .background(FileBrowserFindAnchor(host: findHost, role: .container, standalone: standalone, onFocus: { searchFocused = true }))
         .quickLookPreview($previewURL)
         .overlay(alignment: .bottom) {
             if let notice {
@@ -454,8 +507,10 @@ struct FileBrowserView: View {
             Button("Delete", role: .destructive) {
                 let items = deleting
                 Task {
-                    for f in items {
-                        do { try await b.fs.delete(f.path) } catch { b.error = error.localizedDescription }
+                    do {
+                        try await b.fs.delete(items.map(\.path))
+                    } catch {
+                        b.error = error.localizedDescription
                     }
                     await b.load(b.directory, pushHistory: false)
                 }
@@ -522,6 +577,10 @@ struct FileBrowserView: View {
             searchField(b)
             }
             searchStatus(b)
+            if b.loading, !b.files.isEmpty {
+                Text("Opening \(b.pendingPath ?? "home folder")…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if b.refreshing {
                 Text("Showing cached listing — refreshing…")
                     .font(.caption).foregroundStyle(.secondary)
@@ -687,7 +746,7 @@ struct FileBrowserView: View {
         .background(FileListKeys(copy: {
             let items = b.items(b.selection)
             if items.isEmpty { NSSound.beep() } else { copyItems(items) }
-        }, paste: { paste(into: b) }, find: { searchFocused = true }, standalone: standalone))
+        }, paste: { paste(into: b) }, find: { findHost.focusSearch() }, standalone: standalone))
         .onKeyPress(.delete) {
             let items = b.items(b.selection)
             if !items.isEmpty { deleting = items }
@@ -735,7 +794,10 @@ struct FileBrowserView: View {
                 .textFieldStyle(.plain)
                 .focused($searchFocused)
                 .onSubmit { b.runSearch() }
-                .onExitCommand { b.endSearch() }
+                .onExitCommand {
+                    b.endSearch()
+                    searchFocused = false
+                }
                 .help("Typing filters this folder; ↩ searches the folders below it too (on the server). Esc ends the search.")
             if !b.filterText.isEmpty || b.search != nil {
                 Button { b.endSearch() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
@@ -746,6 +808,7 @@ struct FileBrowserView: View {
         .padding(.horizontal, 6)
         .frame(height: 24)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+        .background(FileBrowserFindAnchor(host: findHost, role: .searchField, standalone: standalone, onFocus: { searchFocused = true }))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
         .frame(width: standalone ? 260 : 200)
     }
@@ -801,10 +864,18 @@ struct FileBrowserView: View {
         return "in " + parent.dropFirst(base.count)
     }
 
+    @MainActor private static let folderIcon: NSImage = NSWorkspace.shared.icon(for: .folder)
+    @MainActor private static var extensionIconCache: [String: NSImage] = [:]
+
     private func icon(for f: RemoteFile) -> NSImage {
-        if f.isDirectory { return NSWorkspace.shared.icon(for: .folder) }
-        let type = UTType(filenameExtension: f.fileExtension) ?? .data
-        return NSWorkspace.shared.icon(for: type)
+        if f.isDirectory { return Self.folderIcon }
+        let ext = f.fileExtension.lowercased()
+        if let cached = Self.extensionIconCache[ext] { return cached }
+        let type = UTType(filenameExtension: ext) ?? .data
+        let image = NSWorkspace.shared.icon(for: type)
+        if Self.extensionIconCache.count > 256 { Self.extensionIconCache.removeAll() }
+        Self.extensionIconCache[ext] = image
+        return image
     }
 
     /// Lets the user drag remote files to Finder: they are downloaded when dropped. SwiftUI asks
@@ -919,10 +990,10 @@ struct FileBrowserView: View {
     ///   - from: the server the files were copied on (a paste through this Mac), for the notices.
     ///   - missing: items of that paste that could not be downloaded (said with the outcome).
     ///   - after: runs once when the upload has ended or will not happen.
-    private func uploadSafely(_ urls: [URL], into b: FileBrowserModel, from: String? = nil, missing: Int = 0,
+    private func uploadSafely(_ urls: [URL], into b: FileBrowserModel, directory: String? = nil, from: String? = nil, missing: Int = 0,
                               after: (() -> Void)? = nil) {
         guard !urls.isEmpty else { after?(); return }
-        let dir = b.directory
+        let dir = directory ?? b.directory
         let fs = b.fs
         let transfers = model.transfers
         // Checking names and counting a large folder can take a while: shown above the list
@@ -1007,6 +1078,7 @@ struct FileBrowserView: View {
     /// A drop on the list: rows dragged from a file manager (Tether's own type, read before any
     /// file is asked for, so nothing is downloaded for it), otherwise files from Finder.
     private func drop(_ providers: [NSItemProvider], into b: FileBrowserModel) -> Bool {
+        let directory = b.directory
         let remote = providers.filter { $0.hasItemConformingToTypeIdentifier(RemoteClipboard.typeIdentifier) }
         guard remote.isEmpty else {
             let group = DispatchGroup()
@@ -1021,10 +1093,10 @@ struct FileBrowserView: View {
             }
             group.notify(queue: .main) {
                 guard let clip = RemoteClipboard.merge(clips.sorted { $0.key < $1.key }.map(\.value)) else { return }
-                let action = FilePaste.decideDrop(clip, into: target, directory: b.directory)
+                let action = FilePaste.decideDrop(clip, into: target, directory: directory)
                 // Dropped back where they came from: nothing to do, and nothing to say.
                 if case .nothing = action { return }
-                perform(action, into: b)
+                perform(action, into: b, directory: directory)
             }
             return true
         }
@@ -1041,13 +1113,13 @@ struct FileBrowserView: View {
             }
         }
         group.notify(queue: .main) {
-            uploadSafely(urls.sorted { $0.key < $1.key }.map(\.value), into: b)
+            uploadSafely(urls.sorted { $0.key < $1.key }.map(\.value), into: b, directory: directory)
         }
         return true
     }
 
-    private func perform(_ action: FilePaste, into b: FileBrowserModel, move: Bool = false) {
-        let dir = b.directory
+    private func perform(_ action: FilePaste, into b: FileBrowserModel, directory: String? = nil, move: Bool = false) {
+        let dir = directory ?? b.directory
         switch action {
         case .onServer(let paths):
             let fs = b.fs
@@ -1075,11 +1147,11 @@ struct FileBrowserView: View {
                     show("Nothing arrived from \(clip.target.displayName), so nothing was pasted — see Transfers", isError: true, ended: true)
                     return
                 }
-                uploadSafely(urls, into: b, from: clip.target.displayName, missing: max(clip.items.count - urls.count, 0),
+                uploadSafely(urls, into: b, directory: dir, from: clip.target.displayName, missing: max(clip.items.count - urls.count, 0),
                              after: { AppModel.removeTemporaryCopy(madeHere) })
             }
         case .upload(let urls):
-            uploadSafely(urls, into: b)
+            uploadSafely(urls, into: b, directory: dir)
         case .nothing(let why):
             show(why, isError: true)
         }
@@ -1571,6 +1643,149 @@ struct FileListKeys: NSViewRepresentable {
             guard !isHiddenOrHasHiddenAncestor, !table.isHiddenOrHasHiddenAncestor else { return false }
             let area = table.enclosingScrollView ?? table
             return convert(bounds, to: nil).intersects(area.convert(area.bounds, to: nil))
+        }
+    }
+}
+
+/// Routes Find (⌘F) directly to a `FileBrowserView`'s search `NSTextField` — even when the folder
+/// is empty or loading (no `NSTableView` yet), when focus is on the path bar or toolbar, or when
+/// SwiftUI's `@FocusState` fell out of sync with AppKit's `firstResponder`.
+@MainActor
+final class FileBrowserFindHost {
+    private static let live = NSHashTable<FileBrowserFindHost>.weakObjects()
+    weak var containerView: NSView?
+    weak var searchAnchorView: NSView?
+    var standalone = false
+    var onFocus: (() -> Void)?
+
+    func register() { Self.live.add(self) }
+    func unregister() { Self.live.remove(self) }
+
+    /// Focuses the file browser's search box in `window` when the keyboard is inside a file
+    /// browser or when no terminal is shown (a Files tab or standalone Files window).
+    static func find(in window: NSWindow, terminalShown: Bool) -> Bool {
+        let hosts = live.allObjects.filter { host in
+            guard let v = host.containerView, v.window === window, !v.isHiddenOrHasHiddenAncestor else { return false }
+            return !v.bounds.isEmpty
+        }
+        if let focused = hosts.first(where: { $0.contains(window.firstResponder) }) {
+            focused.focusSearch()
+            return true
+        }
+        guard !terminalShown, let host = hosts.first(where: \.standalone) ?? hosts.first else { return false }
+        host.focusSearch()
+        return true
+    }
+
+    func contains(_ responder: NSResponder?) -> Bool {
+        guard let container = containerView, let window = container.window,
+              !container.isHiddenOrHasHiddenAncestor else { return false }
+        let targetView: NSView? = if let text = responder as? NSTextView, let delegateView = text.delegate as? NSView {
+            delegateView
+        } else {
+            responder as? NSView
+        }
+        guard let view = targetView, view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
+        let containerRect = container.convert(container.bounds, to: nil)
+        let viewRect = view.convert(view.bounds, to: nil)
+        return containerRect.intersects(viewRect)
+    }
+
+    func focusSearch() {
+        onFocus?()
+        guard let anchor = searchAnchorView, let window = anchor.window,
+              let field = searchTextField(in: window, overlapping: anchor) else { return }
+        window.makeFirstResponder(field)
+        if let editor = field.currentEditor() {
+            editor.selectAll(nil)
+        } else {
+            DispatchQueue.main.async { [weak field] in
+                field?.currentEditor()?.selectAll(nil)
+            }
+        }
+    }
+
+    private func searchTextField(in window: NSWindow, overlapping anchor: NSView) -> NSTextField? {
+        guard !anchor.isHiddenOrHasHiddenAncestor else { return nil }
+        let target = anchor.convert(anchor.bounds, to: nil)
+        func walk(_ view: NSView) -> NSTextField? {
+            guard !view.isHiddenOrHasHiddenAncestor else { return nil }
+            if let field = view as? NSTextField, field.isEditable, field.isEnabled,
+               field.convert(field.bounds, to: nil).intersects(target) {
+                return field
+            }
+            for sub in view.subviews {
+                if let found = walk(sub) { return found }
+            }
+            return nil
+        }
+        return window.contentView.flatMap(walk)
+    }
+}
+
+private struct FileBrowserFindAnchor: NSViewRepresentable {
+    enum Role { case container, searchField }
+    let host: FileBrowserFindHost
+    let role: Role
+    let standalone: Bool
+    let onFocus: () -> Void
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: AnchorView, context: Context) {
+        view.host = host
+        view.role = role
+        host.standalone = standalone
+        host.onFocus = onFocus
+        view.syncRegistration()
+    }
+
+    static func dismantleNSView(_ view: AnchorView, coordinator: ()) {
+        view.detach()
+    }
+
+    final class AnchorView: NSView {
+        weak var host: FileBrowserFindHost?
+        var role: Role = .container
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncRegistration()
+        }
+
+        func syncRegistration() {
+            guard let host else { return }
+            switch role {
+            case .container:
+                if window != nil {
+                    host.containerView = self
+                    host.register()
+                } else if host.containerView === self {
+                    host.containerView = nil
+                    host.unregister()
+                }
+            case .searchField:
+                if window != nil {
+                    host.searchAnchorView = self
+                } else if host.searchAnchorView === self {
+                    host.searchAnchorView = nil
+                }
+            }
+        }
+
+        func detach() {
+            guard let host else { return }
+            switch role {
+            case .container:
+                if host.containerView === self { host.containerView = nil }
+                host.unregister()
+            case .searchField:
+                if host.searchAnchorView === self { host.searchAnchorView = nil }
+            }
         }
     }
 }

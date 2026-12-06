@@ -43,20 +43,16 @@ struct TabStatusIcon: View {
             return .waiting(agent.kind, why)
         }
         if session.attention != nil { return .attention(attentionHelp) }
-        let activity = commandActivity
         if let kind = model.agentKind(of: session) {
-            // Claude provides an exact idle/busy state. Codex does not currently expose an
-            // equivalent live status record, so retain its identity while deriving its motion
-            // from the foreground command's actual output, CPU and I/O activity.
-            // Terminal output is already observed by the session itself. It remains a valid,
-            // zero-cost live signal even when the optional CPU/I/O command sampler is disabled.
-            // This matters for Codex and other CLIs that have no passive lifecycle record.
-            let liveTerminalActivity = session.outputActive || activity.isWorking
-            let working = session.agent.map {
-                $0.activity == .working || (($0.activity == .idle || $0.activity == .active) && liveTerminalActivity)
-            } ?? liveTerminalActivity
+            // Explicit agent lifecycle states (OSC 7501, Claude session JSON) are authoritative:
+            // never override `.idle`/`.done` with background CPU/I/O from language servers or
+            // stray TUI repaints. Agents with no status feed (`.active` / nil) use live visible
+            // terminal output rather than process-tree CPU/I/O.
+            // Checked before `commandActivity` so agent tabs do not subscribe to `sampler.samples`.
+            let working = AgentActivity.isWorking(reported: session.agent?.activity, outputActive: session.outputActive)
             return .agent(kind, working: working)
         }
+        let activity = commandActivity
         if let tool = model.containerTool(of: session) {
             return .tool(tool.kind, working: activity.isWorking, doing: tool.doing)
         }
@@ -160,15 +156,15 @@ struct TabStatusIcon: View {
         case .idle?: false
         default: nil
         }
-        let latest = sampler?.latest
-        let io = [latest?.received, latest?.sent, latest?.read, latest?.written].compactMap { $0 }.reduce(0, +)
+        let summary = sampler?.activitySummary
         return TabActivity.decide(running: running, foreground: session.foregroundName, outputActive: session.outputActive,
-                                  cpu: latest?.cpu, io: latest == nil ? nil : io,
+                                  cpu: summary?.cpuPercent.map(Double.init),
+                                  io: summary.map { $0.ioBusy ? 20_000 : 0 },
                                   cpuThreshold: model.settings.workingCPUThreshold)
     }
 
     private var commandName: String {
-        model.commandSamplers[session.id]?.frame?.leader?.name ?? session.foregroundName ?? "The command"
+        model.commandSamplers[session.id]?.leaderName ?? session.foregroundName ?? "The command"
     }
 
     private var attentionHelp: String {

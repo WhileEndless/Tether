@@ -149,7 +149,6 @@ struct WorkspaceWindow: View {
             if model.sessions.selectedID != id { model.sessions.selectedID = id }
             if let session = state.session { model.sessionShown(session) } else { model.refreshPromptPanel() }
         }
-        .onChange(of: model.settings) { _, _ in model.settingsChanged() }
         .onChange(of: columnVisibility) { _, visibility in lastShowSidebar = visibility != .detailOnly }
         .onChange(of: showInspector) { _, shown in lastShowInspector = shown }
         .onChange(of: inspectorWidth) { _, w in lastInspectorWidth = w }

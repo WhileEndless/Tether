@@ -16,11 +16,16 @@ extension AppModel {
     /// The keychain item for `prompt`, with the program asking right now (asked fresh from tmux), so
     /// saving and filling always agree on it.
     func currentCredentialKey(for prompt: PasswordPrompt, in session: TerminalSession) async -> String {
+        await currentCredential(for: prompt, in: session).key
+    }
+
+    /// Resolves both the foreground process and its keychain item together (one round-trip).
+    private func currentCredential(for prompt: PasswordPrompt, in session: TerminalSession) async -> (key: String, process: ForegroundProcess?) {
         let process = await session.foregroundProcess()
         let program = process == nil ? await session.foregroundCommand() ?? session.activity?.command : nil
         let key = CredentialKey.remote(prompt, hostKey: session.descriptor.target.key, process: process, program: program)
         resolvedCredentials[session.id] = (prompt, key)
-        return key
+        return (key, process)
     }
 
     func hasSavedPassword(for session: TerminalSession) -> Bool {
@@ -48,7 +53,10 @@ extension AppModel {
                   session.passwordPrompt == prompt else { return }
             // Reading the keychain can wait for macOS's dialog: still the same program asking?
             if localKey, await refuseUnlessReadingLocally(prompt, in: session) { return }
-            session.send(Array((password + "\r").utf8)[...])
+            if !localKey, await refuseUnlessLocalTTYReadsSecret(in: session, showAlert: byUser) { return }
+            var bytes = Array((password + "\r").utf8)
+            defer { bytes.withUnsafeMutableBytes { if let base = $0.baseAddress { memset_s(base, $0.count, 0, $0.count) } } }
+            guard session.sendSecret(bytes[...]) else { return }
             lastFilled[session.id] = Date()
         }
     }
@@ -61,12 +69,15 @@ extension AppModel {
         Task {
             // Whose password is it (sudo's caller, su's target user, …)? Also tells the bar whether
             // one is saved for exactly that.
-            let key = await currentCredentialKey(for: prompt, in: session)
-            // Automatically only for sudo (the user's own password), and only while sudo itself is
-            // waiting — its "[sudo] password for alice:" or, on macOS, plain "Password:". su (often
-            // root) and other prompts are filled with a click: a process name alone proves little.
+            let resolved = await currentCredential(for: prompt, in: session)
+            let key = resolved.key
+            // Automatically only for genuine setuid-root `sudo` (euser == root), so an unprivileged
+            // program spoofing argv[0]/comm as "sudo" can never trigger silent auto-fill.
             guard settings.autoFillPasswordPrompts, prompt.kind == .sudo || prompt.kind == .generic,
-                  key.hasPrefix("sudo:"), PasswordVault.hasPassword(for: key),
+                  key.hasPrefix("sudo:"),
+                  resolved.process?.command == "sudo",
+                  resolved.process?.effectiveUser == "root",
+                  PasswordVault.hasPassword(for: key),
                   case .waiting = await passwordTarget(for: PasswordPrompt(kind: .sudo, text: prompt.text), in: session),
                   session.passwordPrompt == prompt else { return }
             autoFillVerified(prompt, key: key, in: session)
@@ -147,6 +158,22 @@ extension AppModel {
         return true
     }
 
+    /// On a local terminal, refuses to type any password if the TTY currently has echo enabled
+    /// (for example, `sudo` timed out and returned to the shell right before the password was sent).
+    private func refuseUnlessLocalTTYReadsSecret(in session: TerminalSession, showAlert: Bool) async -> Bool {
+        guard session.descriptor.target == .local,
+              case .posix(let pid)? = await session.shellAnchor(),
+              let tty = LocalTTY.path(ofProcess: Int32(pid)),
+              LocalTTY.isReadingSecret(path: tty) == false else { return false }
+        if showAlert {
+            let alert = NSAlert()
+            alert.messageText = "The password was not typed"
+            alert.informativeText = "This terminal has input echo enabled, so the password would have appeared on screen instead of being read by a password prompt."
+            alert.runModal()
+        }
+        return true
+    }
+
     /// ⌥⌘P: fill the saved password, or open the secure entry sheet when there is none.
     func fillOrEnterPassword(in session: TerminalSession, state: WindowState?) {
         guard session.passwordPrompt != nil else { return }
@@ -159,8 +186,11 @@ extension AppModel {
         let prompt = session.passwordPrompt
         Task {
             if let prompt, await refuseIfShell(prompt, in: session) { return }
+            if await refuseUnlessLocalTTYReadsSecret(in: session, showAlert: true) { return }
             if save, let prompt { Credentials.save(password, for: await currentCredentialKey(for: prompt, in: session)) }
-            session.send(Array((password + "\r").utf8)[...])
+            var bytes = Array((password + "\r").utf8)
+            defer { bytes.withUnsafeMutableBytes { if let base = $0.baseAddress { memset_s(base, $0.count, 0, $0.count) } } }
+            _ = session.sendSecret(bytes[...])
         }
     }
 

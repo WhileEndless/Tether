@@ -114,20 +114,31 @@ public struct HostProbe: Equatable, Sendable {
     }
 
     nonisolated static func verifiedLocalPrograms() -> Set<String> {
+        let candidates = TransferCompression.methods.compactMap(\.program).compactMap { program in
+            ArchiveJob.localPath(program).map { (program, $0) }
+        }
+        guard !candidates.isEmpty else { return [] }
+        let lock = NSLock()
         var found = Set<String>()
-        for program in TransferCompression.methods.compactMap(\.program) {
-            guard let path = ArchiveJob.localPath(program) else { continue }
+        DispatchQueue.concurrentPerform(iterations: candidates.count) { i in
+            let (program, path) = candidates[i]
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             p.arguments = ["-c", #"[ "$(printf x | "$1" -1 -c 2>/dev/null | "$1" -d -c 2>/dev/null)" = x ]"#, "sh", path]
             p.standardInput = FileHandle.nullDevice
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { continue }
-            let deadline = Date().addingTimeInterval(5)
-            while p.isRunning, Date() < deadline { usleep(10_000) }
-            if p.isRunning { p.terminate(); continue }
-            if p.terminationStatus == 0 { found.insert(program) }
+            let done = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in done.signal() }
+            guard (try? p.run()) != nil else { p.terminationHandler = nil; return }
+            if done.wait(timeout: .now() + 5) == .timedOut {
+                p.terminate()
+                _ = done.wait(timeout: .now() + 1)
+                return
+            }
+            if p.terminationStatus == 0 {
+                lock.withLock { _ = found.insert(program) }
+            }
         }
         return found
     }

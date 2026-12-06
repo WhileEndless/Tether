@@ -16,9 +16,25 @@ public enum PasteboardFiles {
         return urls.filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
-    /// True when the pasteboard carries image data but no text (pasting text always wins).
+    private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif", "tif", "tiff"]
+
+    /// True when the pasteboard carries image data without real text. Browsers and chat apps often
+    /// put a bare image URL or image filename alongside the image on "Copy Image"; real text (a
+    /// selection with text and images, or a link copied without image data) still pastes as text.
     public static func hasImageOnly(_ pasteboard: NSPasteboard) -> Bool {
-        pasteboard.string(forType: .string) == nil && pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
+        guard pasteboard.canReadObject(forClasses: [NSImage.self], options: nil) else { return false }
+        guard let text = pasteboard.string(forType: .string) else { return true }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        // Multi-line or multi-word text is always real text, never an image-copy placeholder.
+        guard !trimmed.contains(where: \.isWhitespace) else { return false }
+        if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            // Browser "Copy Image" adds the image URL as text alongside the PNG/TIFF payload.
+            if Self.imageExtensions.contains(url.pathExtension.lowercased()) { return true }
+            if pasteboard.types?.contains(.URL) == true || pasteboard.types?.contains(.html) == true { return true }
+        }
+        let ext = (trimmed as NSString).pathExtension.lowercased()
+        return Self.imageExtensions.contains(ext) && !trimmed.contains("/")
     }
 
     /// What pasting should upload: copied files first, otherwise an image saved as PNG.
@@ -47,22 +63,21 @@ public enum PasteboardFiles {
             data = nil
         }
         guard let data, let dir = prepareStaging() else { return nil }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyyMMdd-HHmmss"
-        var url = dir.appendingPathComponent("pasted-image-\(f.string(from: now)).png")
+        let stamp = Self.timestampString(now)
         var n = 1
-        while FileManager.default.fileExists(atPath: url.path) {
+        var url = dir.appendingPathComponent("pasted-image-\(stamp).png")
+        var fd: Int32 = -1
+        while n < 10_000 {
+            // Created with mode 0600 (never readable by others, not even for a moment), and never
+            // over a file that appeared meanwhile; retry on EEXIST so concurrent saves never fail.
+            fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            if fd >= 0 { break }
+            guard errno == EEXIST else { return nil }
             n += 1
-            url = dir.appendingPathComponent("pasted-image-\(f.string(from: now))-\(n).png")
+            url = dir.appendingPathComponent("pasted-image-\(stamp)-\(n).png")
         }
+        guard fd >= 0 else { return nil }
         do {
-            // Readable by this user only (also once uploaded: scp keeps the mode, and a shared /tmp
-            // would show it to everyone).
-            // Created with that mode (never readable by others, not even for a moment), and never over
-            // a file that appeared meanwhile.
-            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-            guard fd >= 0 else { return nil }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             try handle.write(contentsOf: data)
             return url
@@ -109,7 +124,20 @@ public enum PasteboardFiles {
         }
     }
 
-    /// Creates the staging directory and removes week-old leftovers.
+    private static func timestampString(_ date: Date) -> String {
+        var t = time_t(date.timeIntervalSince1970)
+        var tm = Darwin.tm()
+        localtime_r(&t, &tm)
+        return String(format: "%04d%02d%02d-%02d%02d%02d",
+                      Int(tm.tm_year) + 1900, Int(tm.tm_mon) + 1, Int(tm.tm_mday),
+                      Int(tm.tm_hour), Int(tm.tm_min), Int(tm.tm_sec))
+    }
+
+    private static let cleanupLock = NSLock()
+    nonisolated(unsafe) private static var lastCleanupAt: TimeInterval = 0
+
+    /// Creates the staging directory and schedules throttled background cleanup of week-old leftovers
+    /// (never scanning the directory synchronously on `@MainActor` during paste/drop).
     private static func prepareStaging() -> URL? {
         let dir = stagingDirectory
         let fm = FileManager.default
@@ -118,7 +146,15 @@ public enum PasteboardFiles {
         } catch {
             return nil
         }
-        removeOldFiles()
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldClean: Bool = cleanupLock.withLock {
+            guard now - lastCleanupAt >= 3600 else { return false }
+            lastCleanupAt = now
+            return true
+        }
+        if shouldClean {
+            DispatchQueue.global(qos: .utility).async { removeOldFiles() }
+        }
         return dir
     }
 }

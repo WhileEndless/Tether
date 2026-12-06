@@ -78,6 +78,7 @@ extension AppModel {
         let prep = transfers.beginPreparation(.upload, target: target,
                                               title: "Upload \(files.count) item\(files.count == 1 ? "" : "s") to \(target.displayName)")
         batch.preparation = prep
+        let startedAt = Date()
         // Once, however the upload ends (a folder problem hands it on to the sheet instead).
         var ended = false
         let finishedUploading: () -> Void = {
@@ -142,8 +143,13 @@ extension AppModel {
                 let arrived = items.flatMap { $0.entries.map(\.to) }
                 if arrived.count == batch.paths.count { batch.paths = arrived }
                 // Typed only while the upload's bar is still up: a retry long after must not type
-                // into whatever the terminal is doing by then.
-                if error == nil && pastePaths && shown { batch.copiedInstead = !self.typePaths(batch.paths, into: session) }
+                // into whatever the terminal is doing by then. A quick upload (e.g. a pasted
+                // screenshot) into the visible tab also types into full-screen bracketed-paste
+                // prompts such as coding agents (`now: true`).
+                let immediate = Date().timeIntervalSince(startedAt) < 15 && session.isOnScreen
+                if error == nil && pastePaths && shown {
+                    batch.copiedInstead = !self.typePaths(batch.paths, into: session, now: immediate)
+                }
                 batch.error = error
                 FileBrowserModel.invalidate(target)
                 finishedUploading()

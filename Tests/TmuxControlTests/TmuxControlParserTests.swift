@@ -35,6 +35,17 @@ import Testing
         ])
     }
 
+    @Test func fragmentedLongRecordKeepsEveryByteAcrossSplitTerminator() {
+        var p = TmuxControlParser()
+        _ = p.feed(bytes("\u{1b}P1000p%output %1 before\n\u{1b}]0;"))
+        let chunk = [UInt8](repeating: 97, count: 2048)
+        for _ in 0..<512 { #expect(p.feed(chunk).isEmpty) }
+        #expect(p.feed([0x1b]).isEmpty)
+        let events = p.feed(bytes("\\%output %1 after\n"))
+        let osc = bytes("\u{1b}]0;") + [UInt8](repeating: 97, count: 1 << 20) + [0x1b, 0x5c]
+        #expect(events == [.passthrough(osc), .output(pane: "%1", data: bytes("after"))])
+    }
+
     @Test func commandReplyCollectsLines() {
         var p = TmuxControlParser()
         _ = p.feed(bytes("\u{1b}P1000p"))

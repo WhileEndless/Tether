@@ -154,4 +154,95 @@ import TerminalText
         #expect(text.contains { $0.hasPrefix("used 4%") })
         #expect(text.contains { $0.hasPrefix("file-a") }, "each clear of the paste kept its screen")
     }
+
+    /// A recording with size markers replays each stretch at the width it was printed at, then
+    /// resizes to the viewing width so box-drawing borders and wrapped rows stay aligned.
+    @Test func sizeMarkersReplayAtOriginalWidthAndReflowCutRows() {
+        let wideBox = "╭" + String(repeating: "─", count: 58) + "╮\r\n"
+        let resizeTo40 = String(decoding: SizeMarker.bytes(cols: 40, rows: 12), as: UTF8.self)
+        let narrowLine = "after-resize-line\r\n"
+        let raw = Array((wideBox + "before-resize\r\n" + resizeTo40 + narrowLine).utf8)
+        let cutBefore = Array(wideBox.utf8).count
+        let cutAfter = Array((wideBox + "before-resize\r\n" + resizeTo40).utf8).count
+
+        let r = ReplayCompactor.compact(raw, start: 0, cuts: [cutBefore, cutAfter], cols: 40, rows: 12,
+                                        scrollback: 200, startsInAlternate: false, programsMayClear: false,
+                                        initialSize: (cols: 60, rows: 12))
+        let (t, _) = terminal(cols: 40, rows: 12, scrollback: 200)
+        t.feed(byteArray: r.bytes)
+        let lines = cells(t).map { $0.components(separatedBy: "#").last ?? "" }
+        #expect(lines.contains { $0.contains("before-resize") })
+        #expect(lines.contains { $0.contains("after-resize-line") })
+        #expect(r.rows[cutBefore] != nil)
+        #expect(r.rows[cutAfter] != nil)
+        if let rb = r.rows[cutBefore], let ra = r.rows[cutAfter] {
+            #expect(ra > rb)
+        }
+    }
+
+    /// Combined multi-parameter DECSET/DECRST (used by modern TUIs like Claude Code and Codex)
+    /// are detected identically to single-parameter `?1049h` / `?1049l`.
+    @Test func combinedAlternateScreenSwitchesAreDetected() {
+        let bytes = Array("normal\r\n\u{1b}[?2004;1049hFULLSCREEN\u{1b}[?1000;1006;1049lback\r\n".utf8)
+        let switches = bytes.withUnsafeBytes { ScrollbackRule.alternateScreenSwitches(in: $0) }
+        #expect(switches.count == 2)
+        #expect(switches[0].on == true)
+        #expect(switches[1].on == false)
+        #expect(ScrollbackRule.containsAlternateEnter(bytes) == true)
+
+        let r = ReplayCompactor.compact(bytes, start: 0, cuts: [], cols: 40, rows: 8, scrollback: 100,
+                                        startsInAlternate: false, programsMayClear: false)
+        let (t, _) = terminal(cols: 40, rows: 8, scrollback: 100)
+        t.feed(byteArray: r.bytes)
+        let text = cells(t).map { $0.components(separatedBy: "#").last ?? "" }.joined(separator: "\n")
+        #expect(text.contains("normal"))
+        #expect(text.contains("back"))
+        #expect(!text.contains("FULLSCREEN"))
+    }
+
+    /// Synchronized output markers (`CSI ? 2026 h/l`) are neutralized in place without changing
+    /// byte offsets so background headless replays never stall on a main-queue timer.
+    @Test func synchronizedOutputIsNeutralizedInPlace() {
+        let input = Array("a\u{1b}[?2026hb\u{1b}[?2026lc".utf8)
+        let out = ScrollbackRule.neutralizeSynchronizedOutput(input)
+        #expect(out.count == input.count)
+        let s = String(decoding: out, as: UTF8.self)
+        #expect(!s.contains("2026"))
+        #expect(s.hasPrefix("a\u{1b}[?"))
+        #expect(s.hasSuffix("c"))
+    }
+
+    /// `EscapeState` stays `isInside` across split multi-byte UTF-8 sequences so injected recording
+    /// markers never corrupt box-drawing or emoji characters.
+    @Test func escapeStateTracksIncompleteUTF8() {
+        var state = EscapeState()
+        let box = Array("╭".utf8) // 3-byte UTF-8
+        #expect(box.count == 3)
+        state.feed(box[0..<1])
+        #expect(state.isInside == true)
+        state.feed(box[1..<2])
+        #expect(state.isInside == true)
+        state.feed(box[2..<3])
+        #expect(state.isInside == false)
+
+        let emoji = Array("🚀".utf8) // 4-byte UTF-8
+        #expect(emoji.count == 4)
+        state.feed(emoji[0..<2])
+        #expect(state.isInside == true)
+        state.feed(emoji[2..<4])
+        #expect(state.isInside == false)
+    }
+
+    /// Tinted blank status bars (common in AI CLI footers) are preserved rather than trimmed as
+    /// empty trailing rows.
+    @Test func tintedBlankStatusRowIsPreserved() {
+        let raw = Array("top\r\n\u{1b}[48;2;30;35;45m          \u{1b}[0m\r\n".utf8)
+        let r = ReplayCompactor.compact(raw, start: 0, cuts: [], cols: 30, rows: 6, scrollback: 100,
+                                        startsInAlternate: false, programsMayClear: false)
+        let (t, _) = terminal(cols: 30, rows: 6, scrollback: 100)
+        t.feed(byteArray: r.bytes)
+        let line1 = t.getScrollInvariantLine(row: 1)
+        #expect(line1 != nil)
+        #expect(line1.map { !ScrollbackRule.isBlank($0) } == true)
+    }
 }

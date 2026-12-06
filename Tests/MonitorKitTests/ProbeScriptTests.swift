@@ -185,6 +185,8 @@ import TestSupport
         try script("claude", #"printf '{"pid":%s,"name":"Fix login","nameSource":"user","status":"idle","peerToken":"t"}' $$ > "$CLAUDE_CONFIG_DIR/sessions/$$.json""#)
         try script("codex", "")
         try script("opencode", "")
+        try script("agy", "")
+        try script("gemini", "")
         let sqlite = fm.isExecutableFile(atPath: "/usr/bin/sqlite3")
         func sql(_ db: String, _ statements: String) {
             BoundedProcess.run("/usr/bin/sqlite3", [dir.appendingPathComponent(db).path, statements], timeout: 10)
@@ -216,6 +218,8 @@ import TestSupport
         tmuxRun(["new-session", "-d", "-s", "agents", "-c", dir.appendingPathComponent("app").path, "\(bin)/claude"])
         tmuxRun(["new-window", "-t", "agents", "-c", dir.appendingPathComponent("api").path, "\(bin)/codex"])
         tmuxRun(["new-window", "-t", "agents", "-c", dir.appendingPathComponent("docs").path, "\(bin)/opencode"])
+        tmuxRun(["new-window", "-t", "agents", "-c", dir.appendingPathComponent("app").path, "\(bin)/agy"])
+        tmuxRun(["new-window", "-t", "agents", "-c", dir.appendingPathComponent("app").path, "\(bin)/gemini"])
         // The fake agents write their session files as they start: look until they are all seen
         // (a busy machine, with the other tests running, can take a few seconds).
         var out = ""
@@ -223,7 +227,7 @@ import TestSupport
             Thread.sleep(forTimeInterval: 0.4)
             out = try run(ProbeScripts.remoteSessions, [], seconds: 20, environment: env)
             let found = ProbeParser.remoteSessions(out).first { $0.name == "agents" }?.panes.compactMap(\.agent) ?? []
-            if found.count == 3, found.first?.sessionName != nil { break }
+            if found.count == 5, found.first?.sessionName != nil { break }
         }
         #expect(!out.contains("peerToken"))
         let sessions = ProbeParser.remoteSessions(out)
@@ -233,9 +237,9 @@ import TestSupport
         #expect(session?.activePane?.commandLine == "sleep 300")
         #expect(session?.activePane?.path == dir.path)
         let agents = sessions.first { $0.name == "agents" }?.panes.compactMap(\.agent) ?? []
-        #expect(agents.map(\.kind) == [.claude, .codex, .opencode], "output: \(out.suffix(600))")
+        #expect(agents.map(\.kind) == [.claude, .codex, .opencode, .agy, .gemini], "output: \(out.suffix(600))")
         #expect(agents.first?.sessionName == "Fix login" && agents.first?.namedByUser == true)
-        if sqlite && agents.count == 3 {
+        if sqlite && agents.count == 5 {
             #expect(agents[1].sessionName == "Refactor parser")
             #expect(agents[2].sessionName == "Write the changelog")
         }

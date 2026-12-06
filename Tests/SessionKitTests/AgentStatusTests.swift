@@ -48,9 +48,16 @@ import TetherCore
 
     @Test func statusQueryIsAnsweredThroughTheTerminal() {
         let s = TerminalSession(descriptor: SessionDescriptor(target: .local, persistence: .off)) { SessionConfiguration(settings: AppSettings()) }
-        s.terminalOSC(code: 7501, payload: Array("state=blocked:kind=question".utf8))
+        s.terminalOSC(code: 7501, payload: Array("state=blocked:kind=question:app=agy".utf8))
+        #expect(s.agent?.kind == .agy)
         #expect(s.agent?.activity == .waiting("has a question"))
-        #expect(s.attention != nil)
+        if case .message(let n) = s.attention {
+            #expect(n.fromAgent == true)
+        } else {
+            Issue.record("expected agent notification")
+        }
+        s.terminalOSC(code: 7501, payload: Array("state=clear".utf8))
+        #expect(s.agent == nil)
     }
 
     @Test func tmuxPassthroughIsUnwrapped() {
@@ -98,8 +105,42 @@ import TetherCore
     @Test func agentsAndShellsAreRecognised() {
         #expect(AgentKind(program: "claude") == .claude)
         #expect(AgentKind(program: "/usr/local/bin/codex") == .codex)
+        #expect(AgentKind(program: "agy") == .agy)
+        #expect(AgentKind(program: "/usr/local/bin/antigravity") == .agy)
+        #expect(AgentKind(program: "antigravity-cli.exe") == .agy)
         #expect(AgentKind(program: "vim") == nil)
+        #expect(AgentKind.from(commandLine: "node --no-warnings /usr/lib/node_modules/@openai/codex/bin/codex.js") == .codex)
+        #expect(AgentKind.from(commandLine: "node --max-old-space-size=4096 /opt/claude-code/cli.js") == .claude)
+        #expect(AgentKind.from(commandLine: "python3 -u -m aider --dark-mode") == .aider)
+        #expect(AgentKind.from(commandLine: "env NODE_ENV=prod /opt/bin/agy --help") == .agy)
+        #expect(AgentKind.from(commandLine: "node server.js") == nil)
+        #expect(AgentKind.from(commandLine: "vim claude.md") == nil)
         #expect(ShellNames.contains("-zsh") && ShellNames.contains("pwsh.exe") && !ShellNames.contains("python3"))
         #expect(TerminalSession.isShell("bash"))
+    }
+
+    @Test func idleAgentIsNeverMarkedWorkingAndPresenceCannotDowngradeAuthoritativeState() {
+        // Explicit idle/done from OSC 7501 or status JSON never shows working, even if outputActive is true.
+        #expect(AgentActivity.isWorking(reported: .idle, outputActive: true) == false)
+        #expect(AgentActivity.isWorking(reported: .done, outputActive: true) == false)
+        #expect(AgentActivity.isWorking(reported: .working, outputActive: false) == true)
+        // Unknown status (.active / nil) uses live visible terminal output only.
+        #expect(AgentActivity.isWorking(reported: .active, outputActive: false) == false)
+        #expect(AgentActivity.isWorking(reported: .active, outputActive: true) == true)
+        #expect(AgentActivity.isWorking(reported: nil, outputActive: false) == false)
+        #expect(AgentActivity.isWorking(reported: nil, outputActive: true) == true)
+
+        // A status-less tmux presence poll (authoritative: false) must not overwrite an authoritative
+        // OSC 7501 idle state back to .active.
+        let s = TerminalSession(descriptor: SessionDescriptor(target: .local, persistence: .off)) { SessionConfiguration(settings: AppSettings()) }
+        let t0 = Date()
+        s.agentReported(kind: .agy, activity: .idle, at: t0, authoritative: true)
+        s.agentReported(kind: .agy, activity: .active, at: t0.addingTimeInterval(5), authoritative: false)
+        #expect(s.agent?.activity == .idle)
+
+        // Control-only terminal chunks (OSC 7501 / OSC 9;4 / cursor toggles) do not count as visible output.
+        #expect(TerminalSession.hasVisibleOutput(Array("\u{1b}]7501;state=idle:app=antigravity\u{07}".utf8)) == false)
+        #expect(TerminalSession.hasVisibleOutput(Array("\u{1b}]9;4;0\u{07}\u{1b}[?25h\u{1b}[?2026h\u{1b}[?2026l".utf8)) == false)
+        #expect(TerminalSession.hasVisibleOutput(Array("\u{1b}[32m⠋ Working\u{1b}[0m".utf8)) == true)
     }
 }

@@ -26,14 +26,19 @@ struct LockScreen: View {
                         .focused($focused)
                         .onSubmit(unlock)
                         .disabled(lock.unlocking)
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        let wait = lock.retryAfter.map { Int(ceil($0.timeIntervalSince(context.date))) } ?? 0
-                        Group {
-                            if wait > 0 { Text("Wrong password. Try again in \(wait) s.") }
-                            else if wrong { Text("Wrong password.") }
-                            else { Text(" ") }
+                    if let retryAfter = lock.retryAfter {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            let wait = Int(ceil(retryAfter.timeIntervalSince(context.date)))
+                            Group {
+                                if wait > 0 { Text("Wrong password. Try again in \(wait) s.") }
+                                else if wrong { Text("Wrong password.") }
+                                else { Text(" ") }
+                            }
+                            .font(.callout).foregroundStyle(.red)
                         }
-                        .font(.callout).foregroundStyle(.red)
+                    } else {
+                        Text(wrong ? "Wrong password." : " ")
+                            .font(.callout).foregroundStyle(.red)
                     }
                     HStack(spacing: 10) {
                         Button("Unlock", action: unlock)
@@ -56,7 +61,7 @@ struct LockScreen: View {
                         Button("Forgot Password…") { confirmReset = true }.buttonStyle(.link)
                             .help("Reset: deletes encrypted recordings, keeps sessions and settings")
                     }
-                    Button("Quit Tether") { NSApp.terminate(nil) }.buttonStyle(.link)
+                    Button("Quit Tether") { AppDelegate.requestTermination() }.buttonStyle(.link)
                 }
                 .font(.callout)
                 .padding(.top, 6)

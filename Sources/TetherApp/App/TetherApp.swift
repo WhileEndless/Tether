@@ -231,7 +231,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Let the current main-queue action return before AppKit enters its termination
+    /// event loop. Otherwise our asynchronous quit work can be waiting on that same queue.
+    @MainActor static func requestTermination() {
+        RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if MainActor.assumeIsolated({ AppModel.shared.isTerminating }) { return .terminateLater }
         // Quitting would end something that does not come back (a plain shell, a transfer, a port
         // forward): asked first — not when macOS logs out, restarts or shuts down (an alert would
         // hold that up), nor for Restart to Update (it asked already).
@@ -267,7 +274,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return MainActor.assumeIsolated {
             WindowLayout.saveOpenWindows()
             AppModel.shared.isTerminating = true
-            return .terminateNow
+            Task { @MainActor in
+                await Task.detached { DeferredWrites.shared.flush() }.value
+                Updater.shared.stop()
+                AppModel.shared.fileTabs.saveDirectories()
+                AppModel.shared.transfers.stopAllForQuit()
+                await AppModel.shared.sessions.prepareForTermination()
+                AppModel.shared.stopCommandHubs()
+                await AppModel.shared.commandHistory.finishWrites()
+                await Task.detached { DeferredWrites.shared.flush() }.value
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
         }
     }
 
@@ -282,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard AppModel.shared.transfers.activeCount == 0 else { return }
                 timer.invalidate()
                 Self.quitAlreadyConfirmed = true
-                NSApp.terminate(nil)
+                AppDelegate.requestTermination()
             }
         }
         // Also while a menu or an alert is open.
@@ -311,29 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         thread.start()
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated {
-            // Each step is timed: a slow one is noted (Console), so a quit that takes long says why.
-            let log = Logger(subsystem: "io.github.whileendless.tether", category: "app")
-            func step(_ name: String, _ work: () -> Void) {
-                let began = ProcessInfo.processInfo.systemUptime
-                work()
-                let took = ProcessInfo.processInfo.systemUptime - began
-                if took > 0.5 { log.error("Quitting: \(name, privacy: .public) took \(took, format: .fixed(precision: 1)) s") }
-            }
-            // What is waiting to be written (open tabs, windows) first: whatever happens next, the
-            // next launch brings them back.
-            step("saving state first") { DeferredWrites.shared.flush() }
-            // An update still being built is stopped (it starts again next time). One that is built
-            // is never installed on quit: only Restart to Update, after the user confirms, installs.
-            step("stopping the update") { Updater.shared.stop() }
-            step("saving file tabs") { AppModel.shared.fileTabs.saveDirectories() }
-            step("ending the sessions") { AppModel.shared.sessions.prepareForTermination() }
-            step("stopping command watchers") { AppModel.shared.stopCommandHubs() }
-            step("saving the command history") { AppModel.shared.commandHistory.flush() }
-            step("saving state") { DeferredWrites.shared.flush() }
-        }
-    }
+
 }
 
 /// Gives a fresh window its own workspace id (stored by SwiftUI, so windows restore with their tabs).

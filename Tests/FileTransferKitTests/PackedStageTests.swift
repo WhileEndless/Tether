@@ -41,6 +41,20 @@ import SSHTransport
         try? FileManager.default.removeItem(at: root)
     }
 
+    @Test func disconnectAfterUploadCannotRetryAnUnconfirmedCopy() {
+        let item = TransferItem(direction: .upload, method: .archive, target: target,
+                                localURL: root.appendingPathComponent("example"), remotePath: "/example")
+        item.state = .failed(TransferFailure.message("Connection to example.invalid closed by remote host.",
+                                                    host: target.displayName, fallback: "Upload failed"))
+        item.stage = .streaming
+        item.checkDestinationAfterDisconnect()
+        #expect(item.canRetry)
+        item.stage = .movingIntoPlace
+        item.checkDestinationAfterDisconnect()
+        #expect(item.destinationNeedsChecking)
+        #expect(!item.canRetry)
+    }
+
     // MARK: Helpers
 
     private func write(_ url: URL, _ text: String, executable: Bool = true) throws {
@@ -229,6 +243,29 @@ import SSHTransport
     }
 
     // MARK: Connection drops and quitting
+
+    @Test func lostReplyAfterRemotePlacementPreservesExactlyOneCopy() async throws {
+        try probe("tar yes\ncpu 8 0.5")
+        try before(#"""
+        case "$last" in *"tar -xf"*)
+          /bin/sh -c "$last" || exit $?
+          echo "Connection to example.invalid closed by remote host." >&2
+          exit 255 ;;
+        esac
+        """#)
+        let manager = manager()
+        let destination = root.appendingPathComponent("lost-reply")
+        let inputs = try files(3, in: root.appendingPathComponent("inputs"))
+        let item = try upload(manager, inputs, to: destination)
+        #expect(await waitUntil(15) { item.isFinished })
+        #expect(item.destinationNeedsChecking)
+        #expect(!item.retriedByItself)
+        #expect(!item.canRetry)
+        #expect(contents(destination) == inputs.map(\.lastPathComponent).sorted())
+        for input in inputs {
+            #expect(try Data(contentsOf: input) == Data(contentsOf: destination.appendingPathComponent(input.lastPathComponent)))
+        }
+    }
 
     @Test func droppedConnectionWhileSendingFailsAndCleansBothEnds() async throws {
         try probe("tar yes\ncpu 8 0.5")

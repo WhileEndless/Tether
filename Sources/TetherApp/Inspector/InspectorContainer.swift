@@ -34,10 +34,9 @@ struct InspectorContainer: View {
         @Bindable var state = state
         if let target = state.inspectedTarget {
             let monitor = model.monitor(for: target)
-            let tabs = InspectorTab.allCases.filter { model.showsPanel($0, for: target, monitor: monitor) }
             VStack(spacing: 0) {
                 HostHeader(target: target, monitor: monitor)
-                InspectorTabBar(tabs: tabs, selection: $state.inspectorTab, target: target)
+                InspectorTabBar(monitor: monitor, selection: $state.inspectorTab, target: target)
                 Divider()
                 if !model.isEnabled(.monitoring, for: target) {
                     MonitoringOffNote(target: target)
@@ -79,12 +78,19 @@ struct InspectorContainer: View {
 }
 
 /// Compact icon tab bar for the host panel (labels appear on hover).
+/// Reads `monitor.snapshot` here rather than in `InspectorContainer` so 5 s telemetry ticks never
+/// invalidate unrelated panels (Files, Logs, Processes, Ports, History).
 private struct InspectorTabBar: View {
-    let tabs: [InspectorTab]
+    let monitor: RemoteMonitor
     @Binding var selection: InspectorTab
     let target: ConnectionTarget
+    @Environment(AppModel.self) private var model
     @Environment(WindowState.self) private var state
     @Namespace private var ns
+
+    private var tabs: [InspectorTab] {
+        InspectorTab.allCases.filter { model.showsPanel($0, for: target, monitor: monitor) }
+    }
 
     /// The host's own switches (see `HostFeaturesMenu`).
     private var featuresMenu: some View {
@@ -145,12 +151,15 @@ struct HostHeader: View {
                     .uiFont(.title2)
                     .foregroundStyle(model.metadata(for: target.key).color.color ?? .accentColor)
                 Circle()
-                    .fill(monitor.isStreaming && monitor.error == nil ? Color.green : Color.secondary)
+                    .fill(monitor.isStreaming && snapshot != nil && !monitor.stale && monitor.error == nil ? Color.green : Color.secondary)
                     .frame(width: 7, height: 7)
                     .offset(x: 3, y: 2)
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text(target.displayName).uiFont(.headline).lineLimit(1)
+                if monitor.stale, let last = monitor.lastUpdate {
+                    Text("Last sample \(last.formatted(date: .omitted, time: .standard))").uiFont(.caption).foregroundStyle(.secondary)
+                }
                 Text(snapshot.map { "\($0.osName) · \($0.architecture) · up \($0.uptime.uptimeString)" } ?? "Connecting…")
                     .uiFont(.caption).foregroundStyle(.secondary).lineLimit(1)
                     .contentTransition(.opacity)

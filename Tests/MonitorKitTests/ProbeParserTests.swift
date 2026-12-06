@@ -240,6 +240,43 @@ import TetherCore
         #expect(agent?.isWorking == true)
     }
 
+    @Test func agyAndOtherAgentsRecognisedWithSpinner() {
+        let text = """
+        @@tmux
+        ai|1700000000|0|3
+        @@tmuxpanes
+        ai|0|agy|1|1|%1|/dev/pts/1|agy|/srv/app
+        ai|1|agy-idle|0|1|%2|/dev/pts/2|agy|/srv/api
+        ai|2|gemini|0|1|%3|/dev/pts/3|node|/srv/web
+        @@tmuxtitles
+        %1|host.example.com|⠋ Antigravity — Refactor auth
+        %2|host.example.com|✳ Antigravity
+        %3|host.example.com|⠹ Gemini CLI
+        @@fg
+        101 pts/1 Sl+ agy
+        102 pts/2 Sl+ agy
+        103 pts/3 Sl+ node --no-warnings /usr/local/bin/gemini
+        @@agents
+        101|agy|found|
+        102|agy|found|
+        103|gemini|found|
+        @@end
+        """
+        let panes = ProbeParser.remoteSessions(text)[0].panes
+        #expect(panes[0].agent?.kind == .agy)
+        #expect(panes[0].agent?.agentKind == .agy)
+        #expect(panes[0].agent?.isWorking == true)
+        #expect(panes[0].displayCommand == "Antigravity: Antigravity — Refactor auth")
+        // Static ✳ prefix does not falsely mark an idle agent as working, and generic title collapses.
+        #expect(panes[1].agent?.kind == .agy)
+        #expect(panes[1].agent?.isWorking == false)
+        #expect(panes[1].displayCommand == "Antigravity")
+        // Gemini with a Braille spinner marks working.
+        #expect(panes[2].agent?.kind == .gemini)
+        #expect(panes[2].agent?.isWorking == true)
+        #expect(panes[2].displayCommand == "Gemini CLI")
+    }
+
     @Test func remoteSessionsWithoutPaneSections() {
         let all = ProbeParser.remoteSessions("@@tmux\nwork|1700000000|0|1\n@@end\n")
         #expect(all.count == 1)
@@ -363,6 +400,68 @@ import TetherCore
         #expect(l.first { $0.port == 8080 }?.exposure == .interface)
         #expect(l.first { $0.port == 22 }?.pid == 812)
         #expect(l.last?.exposure == .localOnly)
+        // IPv6 zone suffix and protocol-scoped container matching
+        #expect(Exposure.of(address: "[::]%lo") == .allInterfaces)
+        let udpSamePort = ProbeParser.listening("udp\t0.0.0.0:3000\tdns\t10\n", containers: containers)
+        #expect(udpSamePort.first?.container == nil, "TCP container must not label UDP socket")
+    }
+
+    @Test func linuxCgroupAndOverlayRootAndAMDVRAM() {
+        let frame = """
+        @@uptime
+        120.50
+        @@ncpu
+        16
+        @@meminfo
+        MemTotal:        32768000 kB
+        MemAvailable:    20000000 kB
+        @@cgroup
+        memmax=2147483648
+        memcur=1073741824
+        meminact=268435456
+        cpumax=200000 100000
+        @@disk
+        overlay 1000000 400000 600000 40% /
+        overlay 1000000 400000 600000 40% /var/lib/docker/overlay2/abc/merged
+        @@end
+        """
+        let s = ProbeParser.system(frame, previous: nil)
+        #expect(s.cpuCount == 2)
+        #expect(s.memTotal == 2_147_483_648)
+        #expect(s.memUsed == 1_073_741_824 - 268_435_456)
+        #expect(s.sampleClock == 120.5)
+        #expect(s.disks.map(\.mount) == ["/"])
+
+        // AMD rocm-smi reports bytes directly (not MiB).
+        let gpuProcs = ProbeParser.gpuProcesses("amd,42,python3,1073741824\nGPU-0,43,llama,1024\n")
+        #expect(gpuProcs.count == 2)
+        #expect(gpuProcs[0].memoryUsed == 1_073_741_824)
+        #expect(gpuProcs[1].memoryUsed == 1_073_741_824)
+    }
+
+    @Test func macOSActivityMonitorMemoryAndLocalSampler() {
+        let frame = """
+        @@darwinmem
+        17179869184
+        Mach Virtual Memory Statistics: (page size of 16384 bytes)
+        Pages active:                             400000.
+        Pages wired down:                         100000.
+        Pages purgeable:                           10000.
+        Anonymous pages:                          250000.
+        Pages occupied by compressor:              50000.
+        swap total = 2048.00M  used = 512.00M  free = 1536.00M
+        @@end
+        """
+        let s = ProbeParser.system(frame, previous: nil)
+        // (250000 - 10000 + 100000 + 50000) * 16384
+        #expect(s.memUsed == 390_000 * 16384)
+        #expect(s.swapTotal == 2048 * 1_048_576)
+        #expect(s.swapUsed == 512 * 1_048_576)
+
+        let local = LocalSystemSampler.sample(previous: nil, includeStatic: true, includeDisks: true)
+        #expect(local.cpuCount > 0 && local.memTotal > 0 && !local.hostname.isEmpty)
+        #expect(!local.disks.isEmpty && !local.interfaces.isEmpty)
+        #expect(local.sampleClock != nil)
     }
 }
 

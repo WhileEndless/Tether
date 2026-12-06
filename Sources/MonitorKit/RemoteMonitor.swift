@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Observation
 import SSHTransport
 import TetherCore
@@ -27,7 +28,78 @@ public final class RemoteMonitor {
     }
     /// Traffic per process on this host (streamed only while someone looks).
     public let traffic: ProcessTraffic
+    public struct StripGPU: Identifiable, Equatable, Sendable {
+        public var id: Int { index }
+        public var index: Int
+        public var name: String
+        public var utilizationPercent: Int?
+        public var temperatureC: Int?
+    }
+
+    /// Rounded values shown by `HostStatusStrip`. Published only when a displayed value changes so
+    /// identical samples never redraw the status bar.
+    public struct StripSummary: Equatable, Sendable {
+        public var cpuPercent: Int?
+        public var cpuCount: Int
+        public var memPercent: Int
+        public var memUsedBytes: Int64
+        public var memTotalBytes: Int64
+        public var diskMount: String?
+        public var diskPercent: Int?
+        public var diskFreeBytes: Int64?
+        public var load1Text: String?
+        public var loadAllText: String?
+        public var rxRate: Double?
+        public var txRate: Double?
+        public var gpus: [StripGPU]
+
+        init(_ s: SystemSnapshot) {
+            cpuPercent = s.cpuUsage.map { Int(($0 * 100).rounded()) }
+            cpuCount = s.cpuCount
+            memPercent = Int((s.memFraction * 100).rounded())
+            // Round byte counts to 16 MiB buckets so tiny idle memory jitter does not trigger redraws.
+            let memStep: Int64 = 16 * 1024 * 1024
+            memUsedBytes = (s.memUsed / memStep) * memStep
+            memTotalBytes = s.memTotal
+            if let root = s.disks.first(where: { $0.mount == "/" }) ?? s.disks.first {
+                diskMount = root.mount
+                diskPercent = Int((root.fraction * 100).rounded())
+                let free = root.availableKB * 1024
+                let diskStep: Int64 = 64 * 1024 * 1024
+                diskFreeBytes = (free / diskStep) * diskStep
+            }
+            if let first = s.load.first {
+                load1Text = String(format: "%.2f", first)
+                loadAllText = s.load.prefix(3).map { String(format: "%.2f", $0) }.joined(separator: " ")
+            }
+            if let net = s.networkRates {
+                rxRate = Self.roundRate(net.rx)
+                txRate = Self.roundRate(net.tx)
+            }
+            gpus = s.gpus.map { g in
+                StripGPU(index: g.index, name: g.name,
+                         utilizationPercent: g.utilization.map { Int(($0 * 100).rounded()) },
+                         temperatureC: g.temperature.map { Int($0) })
+            }
+        }
+
+        private static func roundRate(_ bytesPerSec: Double) -> Double {
+            if bytesPerSec < 512 { return 0 }
+            if bytesPerSec < 1024 * 1024 { return (bytesPerSec / 1024).rounded() * 1024 }
+            return (bytesPerSec / (1024 * 1024) * 10).rounded() / 10 * (1024 * 1024)
+        }
+    }
+
     public private(set) var snapshot: SystemSnapshot?
+    /// Rounded summary for `HostStatusStrip` (only mutates when a displayed value changes).
+    public private(set) var stripSummary: StripSummary?
+    /// Static / rarely changing host capabilities so `InspectorTabBar` and `CommandPanel` do not
+    /// re-evaluate on every telemetry tick.
+    public private(set) var hasGPUs = false
+    public private(set) var hasContainerTool: Bool?
+    public private(set) var hasKubernetesTool: Bool?
+    public private(set) var cpuCount: Int = 0
+    public private(set) var memTotal: Int64 = 0
     public private(set) var history: [Sample] = []
     public private(set) var processes: [ProcessEntry] = []
     public private(set) var gpuProcesses: [GPUProcess] = []
@@ -109,7 +181,7 @@ public final class RemoteMonitor {
                 let wait = self.pace.next(first: 5)
                 self.restartTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(wait))
-                    guard let self, self.interest > 0, self.stream == nil else { return }
+                    guard let self, !Task.isCancelled, self.interest > 0, self.stream == nil else { return }
                     self.startStream()
                 }
                 return
@@ -141,11 +213,11 @@ public final class RemoteMonitor {
         interest += 1
         if detail { detailInterest += 1 }
         requested = max(interval, 1)
-        if stream == nil && !frozen && !paused && allows(.monitoring) { startStream() } else { intervalMayHaveChanged() }
+        if !hasActiveStream && !frozen && !paused && allows(.monitoring) { startStream() } else { intervalMayHaveChanged() }
     }
 
-    /// The status bar alone looks at least this far apart.
-    public static let stripInterval: TimeInterval = 5
+    /// The status bar alone (right inspector panel closed) looks much less often to keep idle CPU low.
+    public static let stripInterval: TimeInterval = 15
     @ObservationIgnored private var detailInterest = 0
     @ObservationIgnored private var requested: TimeInterval = 3
 
@@ -154,7 +226,7 @@ public final class RemoteMonitor {
 
     /// The panel opened or closed while streaming: the stream starts again at the pace now wanted.
     private func intervalMayHaveChanged() {
-        guard stream != nil, wantedInterval != interval else { return }
+        guard hasActiveStream, wantedInterval != interval else { return }
         stopStream()
         if interest > 0 && !frozen && !paused && allows(.monitoring) { startStream() }
     }
@@ -164,7 +236,7 @@ public final class RemoteMonitor {
         didSet {
             guard paused != oldValue else { return }
             traffic.paused = paused
-            if paused { stopStream() } else if interest > 0 && stream == nil && !frozen && allows(.monitoring) { startStream() }
+            if paused { stopStream() } else if interest > 0 && !hasActiveStream && !frozen && allows(.monitoring) { startStream() }
         }
     }
 
@@ -190,17 +262,36 @@ public final class RemoteMonitor {
         }
     }
 
+    @ObservationIgnored private var localTask: Task<Void, Never>?
+    private var hasActiveStream: Bool { stream != nil || localTask != nil }
+
     private func startStream() {
         guard !frozen, !paused, allows(.monitoring) else { return }
         restartTask?.cancel()
+        if executor.target.isLocal {
+            startLocalStream()
+            return
+        }
         let s = RemoteStream(separator: "@@end\n")
-        s.onRecord = { [weak self] text in self?.ingest(text) }
+        let previous = OSAllocatedUnfairLock(initialState: snapshot)
+        s.prepareRecord = { [weak self, weak s] text in
+            let next = previous.withLock { previous in
+                let next = ProbeParser.system(text, previous: previous)
+                previous = next
+                return next
+            }
+            return { [weak self, weak s] in
+                guard let self, let s, self.stream === s, self.allows(.monitoring) else { return }
+                self.apply(next)
+            }
+        }
         // `s` weakly: the stream keeps this closure, and a strong reference would keep the stream (its
         // ssh process and pipes) alive for ever.
         s.onEnd = { [weak self, weak s] status, err in
             guard let self, let s, self.stream === s else { return }
             self.stream = nil
             self.isStreaming = false
+            self.stale = self.snapshot != nil
             // A network device or limited shell: nothing was sent, and nothing will be.
             if err.contains(RemoteExecutor.deviceMessage) { return }
             if status != 0 && status != 15, !err.isEmpty {
@@ -212,12 +303,13 @@ public final class RemoteMonitor {
                 let wait = self.pace.next(first: 5)
                 self.restartTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(wait))
-                    guard let self, self.interest > 0, self.stream == nil else { return }
+                    guard let self, !Task.isCancelled, self.interest > 0, self.stream == nil else { return }
                     self.startStream()
                 }
             }
         }
         stream = s
+        stale = snapshot != nil
         isStreaming = true
         interval = wantedInterval
         let executor = self.executor
@@ -232,6 +324,7 @@ public final class RemoteMonitor {
             // The host needs a password and no tab has signed in: nothing is started (see
             // BackgroundSignIn); the panel says so and tries again while someone watches.
             guard await executor.backgroundWorkAllowed() else { s.onEnd?(255, executor.backgroundWaitingMessage); return }
+            guard self.stream === s else { return }
             self.platform = platform
             s.start(executor: executor, script: RemoteScript(ProbeScripts.systemStream, windows: WindowsProbeScripts.systemStream),
                     platform: platform, arguments: [String(Int(interval))], purpose: "monitor")
@@ -251,17 +344,62 @@ public final class RemoteMonitor {
         startStream()
     }
 
+    private func startLocalStream() {
+        localTask?.cancel()
+        staleWatch?.cancel()
+        staleWatch = nil
+        interval = wantedInterval
+        isStreaming = true
+        stale = snapshot != nil
+        let stepSeconds = max(Int(interval), 1)
+        let diskPeriod = detailInterest > 0 ? 30 : 60
+        let diskEvery = max((diskPeriod + stepSeconds - 1) / stepSeconds, 1)
+        localTask = Task { [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                guard let self, !self.frozen, !self.paused, self.allows(.monitoring) else { break }
+                let prev = self.snapshot
+                let includeStatic = tick == 0
+                let includeDisks = tick % diskEvery == 0
+                let next = await Task.detached(priority: .utility) {
+                    LocalSystemSampler.sample(previous: prev, includeStatic: includeStatic, includeDisks: includeDisks)
+                }.value
+                guard !Task.isCancelled, !self.frozen, self.allows(.monitoring) else { break }
+                self.apply(next)
+                tick += 1
+                try? await Task.sleep(for: .seconds(stepSeconds))
+            }
+            if let self, !Task.isCancelled {
+                self.isStreaming = false
+                self.localTask = nil
+            }
+        }
+    }
+
     private func stopStream() {
         restartTask?.cancel()
+        restartTask = nil
+        staleWatch?.cancel()
+        staleWatch = nil
+        localTask?.cancel()
+        localTask = nil
         stream?.stop()
         stream = nil
         isStreaming = false
+        stale = snapshot != nil
     }
 
-    private func ingest(_ frame: String) {
-        let snap = ProbeParser.system(frame, previous: snapshot)
+    private func apply(_ snap: SystemSnapshot) {
         snapshot = snap
-        error = nil
+        let nextSummary = StripSummary(snap)
+        if stripSummary != nextSummary { stripSummary = nextSummary }
+        let gpusPresent = !snap.gpus.isEmpty
+        if hasGPUs != gpusPresent { hasGPUs = gpusPresent }
+        if hasContainerTool != snap.hasContainerTool { hasContainerTool = snap.hasContainerTool }
+        if hasKubernetesTool != snap.hasKubernetesTool { hasKubernetesTool = snap.hasKubernetesTool }
+        if cpuCount != snap.cpuCount { cpuCount = snap.cpuCount }
+        if memTotal != snap.memTotal { memTotal = snap.memTotal }
+        if error != nil { error = nil }
         pace.reset()
         let gpu = snap.gpus.compactMap(\.utilization).max()
         let net = snap.networkRates
@@ -276,12 +414,28 @@ public final class RemoteMonitor {
     public func refresh(firstSample: Bool = false) async {
         guard !frozen, allows(.monitoring) else { return }
         pace.reset()
+        let activeStream = stream
+        let start = Date()
+        if executor.target.isLocal {
+            let previous = snapshot
+            let next = await Task.detached(priority: .utility) {
+                LocalSystemSampler.sample(previous: previous, includeStatic: true, includeDisks: true)
+            }.value
+            guard !frozen, allows(.monitoring) else { return }
+            apply(next)
+            if interest > 0 && localTask == nil { startStream() }
+            return
+        }
         do {
-            let start = Date()
             let text = try await executor.output(RemoteScript(ProbeScripts.system, windows: WindowsProbeScripts.system), arguments: ["1"], timeout: 20, purpose: "monitor")
+            guard activeStream === stream, !frozen, allows(.monitoring) else { return }
             noteCommandLatency(Date().timeIntervalSince(start))
-            ingest(text)
+            let previous = snapshot
+            let next = await Task.detached { ProbeParser.system(text, previous: previous) }.value
+            guard activeStream === stream, !frozen, allows(.monitoring), (lastUpdate ?? .distantPast) <= start else { return }
+            apply(next)
         } catch {
+            guard activeStream === stream, !frozen, allows(.monitoring), (lastUpdate ?? .distantPast) <= start else { return }
             self.error = error.localizedDescription
         }
         if interest > 0 && stream == nil { startStream() }
@@ -289,58 +443,70 @@ public final class RemoteMonitor {
 
     // MARK: On-demand data
 
+    /// Tracks whether containers were checked at least once so `refreshListeningPorts` does not
+    /// repeatedly spawn `docker`/`podman` every 10 s forever on hosts with 0 containers.
+    @ObservationIgnored private var containersChecked = false
+
     // Panels that refresh over and over skip their rounds while no window is visible (`paused`);
     // one-time loads (and the agent status behind notifications) always run.
     public func refreshProcesses() async {
         guard !frozen, !paused, allows(.processesPanel) else { return }
         if let text = try? await executor.output(RemoteScript(ProbeScripts.processes, windows: WindowsProbeScripts.processes), timeout: 20, purpose: "monitor") {
-            processes = ProbeParser.processes(text)
+            let parsed = await Task.detached(priority: .utility) { ProbeParser.processes(text) }.value
+            if parsed != processes { processes = parsed }
         }
     }
 
     public func refreshListeningPorts() async {
-        guard !frozen, allows(.portsPanel), allows(.monitoring) else { return }
+        guard !frozen, !paused, allows(.portsPanel), allows(.monitoring) else { return }
         if let text = try? await executor.output(RemoteScript(ProbeScripts.listening, windows: WindowsProbeScripts.listening), timeout: 20, purpose: "monitor") {
-            if containers.isEmpty { await refreshContainers() }
-            listeningPorts = ProbeParser.listening(text, containers: containers)
+            if containers.isEmpty && !containersChecked { await refreshContainers() }
+            let snapshotContainers = containers
+            let parsed = await Task.detached(priority: .utility) { ProbeParser.listening(text, containers: snapshotContainers) }.value
+            if parsed != listeningPorts { listeningPorts = parsed }
         }
     }
 
     public func refreshGPUProcesses() async {
         guard !frozen, !paused, allows(.gpuPanel) else { return }
         if let text = try? await executor.output(RemoteScript(ProbeScripts.gpuProcesses, windows: WindowsProbeScripts.gpuProcesses), timeout: 20, purpose: "monitor") {
-            gpuProcesses = ProbeParser.gpuProcesses(text)
+            let parsed = await Task.detached(priority: .utility) { ProbeParser.gpuProcesses(text) }.value
+            if parsed != gpuProcesses { gpuProcesses = parsed }
         }
     }
 
     public func refreshConnections() async {
         guard !frozen, !paused, allows(.networkPanel) else { return }
         if let text = try? await executor.output(RemoteScript(ProbeScripts.connections, windows: WindowsProbeScripts.connections), timeout: 20, purpose: "monitor") {
-            let parsed = ProbeParser.connections(text)
-            logins = parsed.logins
-            connections = parsed.connections
+            let parsed = await Task.detached(priority: .utility) { ProbeParser.connections(text) }.value
+            if parsed.logins != logins { logins = parsed.logins }
+            if parsed.connections != connections { connections = parsed.connections }
         }
     }
 
     public func refreshServices() async {
-        guard !frozen, allows(.servicesPanel) else { return }
+        guard !frozen, !paused, allows(.servicesPanel) else { return }
         if let text = try? await executor.output(RemoteScript(ProbeScripts.services, windows: WindowsProbeScripts.services), timeout: 20, purpose: "monitor") {
-            services = ProbeParser.services(text)
+            let parsed = await Task.detached(priority: .utility) { ProbeParser.services(text) }.value
+            if parsed != services { services = parsed }
         }
     }
 
     public func refreshContainers() async {
-        guard !frozen, allows(.containersPanel) else { return }
+        guard !frozen, !paused, allows(.containersPanel) else { return }
+        containersChecked = true
         if let text = try? await executor.output(RemoteScript(ProbeScripts.containers, windows: WindowsProbeScripts.containers), timeout: 20, purpose: "monitor") {
-            containers = ProbeParser.containers(text)
+            let parsed = await Task.detached(priority: .utility) { ProbeParser.containers(text) }.value
+            if parsed != containers { containers = parsed }
         }
     }
 
     public func refreshKubernetes() async {
-        guard !frozen, allows(.kubernetesPanel) else { return }
+        guard !frozen, !paused, allows(.kubernetesPanel) else { return }
         if let text = try? await executor.output(RemoteScript(KubeScripts.list, windows: KubeScripts.listWindows),
                                                  timeout: 30, purpose: "monitor") {
-            kubernetes = ProbeParser.kubernetes(text)
+            let parsed = await Task.detached(priority: .utility) { ProbeParser.kubernetes(text) }.value
+            kubernetes = parsed
         }
         kubernetesLoaded = true
     }
@@ -385,8 +551,9 @@ public final class RemoteMonitor {
                                                  maxOutput: 4 << 20) {
             noteCommandLatency(Date().timeIntervalSince(start))
             sessionsRefreshedAt = Date()
-            // Unchanged lists are not assigned: observers (the sidebar) are not redrawn for nothing.
-            let found = ProbeParser.remoteSessions(text)
+            // Parse off `@MainActor`; unchanged lists are not assigned so observers (the sidebar)
+            // are not redrawn for nothing.
+            let found = await Task.detached(priority: .utility) { ProbeParser.remoteSessions(text) }.value
             if found != remoteSessions { remoteSessions = found }
             onRemoteSessions?(found)
         }
@@ -535,6 +702,12 @@ exit 1
         }
         snap.cpuUsage = demo.history.last?.cpu
         snapshot = snap
+        stripSummary = StripSummary(snap)
+        hasGPUs = !snap.gpus.isEmpty
+        hasContainerTool = snap.hasContainerTool
+        hasKubernetesTool = snap.hasKubernetesTool
+        cpuCount = snap.cpuCount
+        memTotal = snap.memTotal
         let now = Date()
         history = demo.history.enumerated().map { i, h in
             Sample(date: now.addingTimeInterval(Double(i - demo.history.count) * 5), cpu: h.cpu, memory: h.memory,

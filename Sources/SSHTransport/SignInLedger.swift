@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// What Tether did for each sign-in's questions, kept in one place for the rules that depend on
 /// it: an answer is sent to the same question once (asked again, it was refused — or a second
@@ -19,11 +20,33 @@ public final class SignInLedger: @unchecked Sendable {
     private var refused: Set<String> = []
     /// Sign-ins asked the same login question again after a stored answer, by token.
     private var askedAgain: [String: (login: String, fromKeychain: Bool)] = [:]
-    /// Passwords to save once the sign-in worked, by token.
-    private var saves: [String: Save] = [:]
+    /// Ephemeral per-run key so pending saves never sit in memory as plain UTF-8 bytes.
+    private let key = SymmetricKey(size: .bits256)
+
+    private struct SealedSave {
+        var sealed: Data
+        var item: String
+    }
+
+    private func seal(_ save: Save) -> SealedSave? {
+        var raw = Data(save.password.utf8)
+        defer { raw.resetBytes(in: 0..<raw.count) }
+        guard let box = try? AES.GCM.seal(raw, using: key).combined else { return nil }
+        return SealedSave(sealed: box, item: save.item)
+    }
+
+    private func open(_ entry: SealedSave) -> Save? {
+        guard let box = try? AES.GCM.SealedBox(combined: entry.sealed),
+              var raw = try? AES.GCM.open(box, using: key) else { return nil }
+        defer { raw.resetBytes(in: 0..<raw.count) }
+        return Save(password: String(decoding: raw, as: UTF8.self), item: entry.item)
+    }
+
+    /// Passwords to save once the sign-in worked, by token (sealed in memory).
+    private var saves: [String: SealedSave] = [:]
     /// Answers to save that came after the server's login time, by login: saved once the fresh
-    /// sign-in they are handed to works.
-    private var lateSaves: [String: (save: Save, at: Date)] = [:]
+    /// sign-in they are handed to works (sealed in memory).
+    private var lateSaves: [String: (save: SealedSave, at: Date)] = [:]
 
     public struct Save: Sendable, Equatable {
         public var password: String
@@ -90,18 +113,32 @@ public final class SignInLedger: @unchecked Sendable {
     public func clearRefusal(_ item: String) { _ = lock.withLock { refused.remove(item) } }
 
     /// Saved to the keychain once the sign-in with this token worked.
-    public func saveAfterSuccess(token: String, _ save: Save?) { lock.withLock { saves[token] = save } }
+    public func saveAfterSuccess(token: String, _ save: Save?) {
+        let entry = save.flatMap(seal)
+        lock.withLock { saves[token] = entry }
+    }
 
     /// An answer that came after the server's login time: saved once a fresh sign-in it is handed
     /// to (with this `login`) works.
-    public func saveLate(login: String, _ save: Save) { lock.withLock { lateSaves[login] = (save, Date()) } }
+    public func saveLate(login: String, _ save: Save) {
+        guard let entry = seal(save) else { return }
+        lock.withLock {
+            lateSaves = lateSaves.filter { Date().timeIntervalSince($0.value.at) < 300 }
+            lateSaves[login] = (entry, Date())
+        }
+    }
+
+    /// Drops pending late saves (e.g. when the screen locks or Tether locks).
+    public func clearLateSaves() {
+        lock.withLock { lateSaves.removeAll() }
+    }
 
     /// A fresh sign-in was answered with `password` for `login`: a late save waiting for it goes
     /// with that sign-in now (within 5 minutes of the late answer).
     public func handLateSave(login: String, password: String, to token: String) {
         lock.withLock {
             lateSaves = lateSaves.filter { Date().timeIntervalSince($0.value.at) < 300 }
-            guard let late = lateSaves[login], late.save.password == password else { return }
+            guard let late = lateSaves[login], let opened = open(late.save), opened.password == password else { return }
             lateSaves[login] = nil
             saves[token] = late.save
         }
@@ -114,7 +151,8 @@ public final class SignInLedger: @unchecked Sendable {
             askedAgain[token] = nil
             sent = sent.filter { !$0.hasPrefix(token) }
             fromKeychain = fromKeychain.filter { !$0.hasPrefix(token) }
-            guard let save = saves.removeValue(forKey: token), end == .succeeded else { return nil }
+            guard let entry = saves.removeValue(forKey: token), end == .succeeded,
+                  let save = open(entry) else { return nil }
             refused.remove(save.item)
             return save
         }

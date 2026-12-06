@@ -365,9 +365,11 @@ public enum MonitorExport {
         return String(format: "%.2f", v)
     }
 
+    private static let isoLock = NSLock()
+    nonisolated(unsafe) private static let isoFormatter = ISO8601DateFormatter()
+
     static func date(_ d: Date) -> String {
-        let f = ISO8601DateFormatter()
-        return f.string(from: d)
+        isoLock.withLock { isoFormatter.string(from: d) }
     }
 
     /// `tether-command-history 2026-10-25 14.05.csv`

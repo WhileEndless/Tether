@@ -53,8 +53,17 @@ enum SteadyCaret {
         caret.wantsLayer = true
     }
 
+    private static let cachedCarets = NSMapTable<TerminalView, NSView>.weakToWeakObjects()
+
     static func caretView(of terminal: TerminalView) -> NSView? {
-        terminal.subviews.first { NSStringFromClass(type(of: $0)).hasSuffix("CaretView") }
+        if let cached = cachedCarets.object(forKey: terminal), cached.superview === terminal {
+            return cached
+        }
+        guard let found = terminal.subviews.first(where: { NSStringFromClass(type(of: $0)).hasSuffix("CaretView") }) else {
+            return nil
+        }
+        cachedCarets.setObject(found, forKey: terminal)
+        return found
     }
 
     /// Shows the cursor view's layer when the program shows the cursor (`shown`, from SwiftTerm's

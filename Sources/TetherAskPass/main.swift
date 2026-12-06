@@ -36,17 +36,23 @@ _ = request.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
 
 var response = Data()
 var buffer = [UInt8](repeating: 0, count: 4096)
-while true {
-    let n = read(fd, &buffer, buffer.count)
+let maxResponseBytes = 65536
+while response.count < maxResponseBytes {
+    let n = read(fd, &buffer, min(buffer.count, maxResponseBytes - response.count))
     if n <= 0 { break }
     response.append(contentsOf: buffer[0..<n])
     if response.contains(0x0a) { break }
 }
 close(fd)
+buffer.withUnsafeMutableBytes { if let base = $0.baseAddress { memset_s(base, $0.count, 0, $0.count) } }
 
 guard let obj = try? JSONSerialization.jsonObject(with: response.prefix(while: { $0 != 0x0a })) as? [String: Any],
       obj["ok"] as? Bool == true, let answer = obj["answer"] as? String else {
+    response.resetBytes(in: 0..<response.count)
     exit(1)
 }
-FileHandle.standardOutput.write(Data((answer + "\n").utf8))
+response.resetBytes(in: 0..<response.count)
+var out = Data((answer + "\n").utf8)
+FileHandle.standardOutput.write(out)
+out.resetBytes(in: 0..<out.count)
 exit(0)

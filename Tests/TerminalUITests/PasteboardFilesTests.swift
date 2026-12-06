@@ -60,4 +60,34 @@ import Testing
         defer { (a + b).forEach { try? FileManager.default.removeItem(at: $0) } }
         #expect(a != b)
     }
+
+    @Test func browserCopyImageWithURLPastesAsImage() throws {
+        let pb = pasteboard()
+        defer { pb.releaseGlobally() }
+        let item = NSPasteboardItem()
+        item.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        item.setString("https://cdn.example.com/assets/diagram.png", forType: .string)
+        pb.writeObjects([item])
+        let urls = try #require(PasteboardFiles.filesToPaste(from: pb))
+        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+        #expect(urls.count == 1)
+        #expect(urls[0].pathExtension == "png")
+    }
+
+    @Test func richTextWithImageStillPastesAsText() {
+        let pb = pasteboard()
+        defer { pb.releaseGlobally() }
+        let item = NSPasteboardItem()
+        item.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        item.setString("Paragraph copied with an inline image", forType: .string)
+        pb.writeObjects([item])
+        #expect(PasteboardFiles.filesToPaste(from: pb) == nil)
+    }
+
+    @Test func plainImageURLWithoutImageDataPastesAsText() {
+        let pb = pasteboard()
+        defer { pb.releaseGlobally() }
+        pb.setString("https://cdn.example.com/assets/diagram.png", forType: .string)
+        #expect(PasteboardFiles.filesToPaste(from: pb) == nil)
+    }
 }

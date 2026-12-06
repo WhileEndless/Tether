@@ -109,6 +109,8 @@ struct TerminalFindBar: View {
         let color: Color
         if find.term.isEmpty {
             (text, color) = ("", .secondary)
+        } else if status.timedOut {
+            (text, color) = ("Search timed out", .orange)
         } else if status.invalidPattern {
             (text, color) = ("Invalid pattern", .red)
         } else if status.searchingRecording {

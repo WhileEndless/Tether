@@ -37,6 +37,10 @@ public enum ProbeParser {
         }
         snap.osName = s["os"]?.first ?? ""
         snap.uptime = Double(s["uptime"]?.first?.trimmingCharacters(in: .whitespaces) ?? "") ?? 0
+        // Linux `/proc/uptime` has 10ms monotonic precision; use it for jitter-free network rates.
+        if s["meminfo"] != nil && s["darwinmem"] == nil && snap.uptime > 0 {
+            snap.sampleClock = snap.uptime
+        }
         snap.load = (s["load"]?.first ?? "").split(separator: " ").compactMap { Double($0) }
         snap.cpuCount = Int(s["ncpu"]?.first?.trimmingCharacters(in: .whitespaces) ?? "") ?? 0
 
@@ -74,6 +78,31 @@ public enum ProbeParser {
             snap.swapTotal = kv["SwapTotal"] ?? 0
             snap.swapUsed = max(snap.swapTotal - (kv["SwapFree"] ?? 0), 0)
         }
+        // Linux container cgroup v1/v2 memory & CPU quota clamping.
+        if let cg = s["cgroup"], snap.memTotal > 0 {
+            var ckv: [String: String] = [:]
+            for line in cg {
+                let p = line.split(separator: "=", maxSplits: 1).map(String.init)
+                if p.count == 2 { ckv[p[0]] = p[1].trimmingCharacters(in: .whitespaces) }
+            }
+            if let maxStr = ckv["memmax"], maxStr != "max", let memMax = Int64(maxStr),
+               memMax > 0 && memMax < snap.memTotal {
+                snap.memTotal = memMax
+                if let memCur = ckv["memcur"].flatMap(Int64.init) {
+                    let inactive = ckv["meminact"].flatMap(Int64.init) ?? 0
+                    snap.memUsed = min(max(memCur - inactive, 0), memMax)
+                    snap.memAvailable = max(memMax - snap.memUsed, 0)
+                }
+            }
+            if let cpuMax = ckv["cpumax"] {
+                let parts = cpuMax.split(separator: " ").map(String.init)
+                if parts.count >= 2, parts[0] != "max", let quota = Double(parts[0]), let period = Double(parts[1]),
+                   quota > 0 && period > 0 {
+                    let limit = max(1, Int(ceil(quota / period)))
+                    if snap.cpuCount == 0 || limit < snap.cpuCount { snap.cpuCount = limit }
+                }
+            }
+        }
         if let mem = s["darwinmem"] {
             snap.memTotal = Int64(mem.first ?? "") ?? 0
             var pageSize: Int64 = 4096
@@ -90,17 +119,24 @@ public enum ProbeParser {
                     snap.swapUsed = darwinSwapValue(line, key: "used")
                 }
             }
-            var used: Int64 = pages["Pages active"] ?? 0
+            // Match macOS Activity Monitor: App Memory (Anonymous - Purgeable) + Wired + Compressed.
+            let appPages: Int64
+            if let anon = pages["Anonymous pages"] {
+                appPages = max(anon - (pages["Pages purgeable"] ?? 0), 0)
+            } else {
+                appPages = pages["Pages active"] ?? 0
+            }
+            var used = appPages
             used += pages["Pages wired down"] ?? 0
             used += pages["Pages occupied by compressor"] ?? 0
-            snap.memUsed = used * pageSize
+            snap.memUsed = min(used * pageSize, snap.memTotal > 0 ? snap.memTotal : used * pageSize)
             snap.memAvailable = max(snap.memTotal - snap.memUsed, 0)
         }
         // A stream reads GPUs and disks every few frames only: in between, the last values stay.
         let gpuFrame = s["nvidia"] != nil || s["rocm"] != nil || s["amdsysfs"] != nil
         snap.gpus = gpuFrame || previous == nil ? gpus(nvidia: s["nvidia"], rocm: s["rocm"], amdSysfs: s["amdsysfs"]) : previous!.gpus
         snap.interfaces = interfaces(counters: s["netdev"], info: s["netinfo"], addresses: s["netaddr"],
-                                     previous: previous, now: snap.timestamp)
+                                     previous: previous, now: snap.timestamp, sampleClock: snap.sampleClock)
         if s["conn"] != nil || s["ips"] != nil {
             var c = previous?.connection ?? ConnectionInfo()
             let conn = (s["conn"]?.first ?? "").split(separator: " ").map(String.init)
@@ -141,8 +177,10 @@ public enum ProbeParser {
             d.usedKB = d.sizeKB - d.availableKB
             return d
         }.filter { d in
-            // Hide pseudo filesystems.
-            !["tmpfs", "devtmpfs", "overlay", "shm", "udev", "devfs", "map"].contains(where: { d.filesystem.hasPrefix($0) })
+            // Hide pseudo filesystems, but keep `/` when a container's rootfs is `overlay`.
+            let pseudo = ["tmpfs", "devtmpfs", "shm", "udev", "devfs", "map"].contains(where: { d.filesystem.hasPrefix($0) })
+                || (d.filesystem.hasPrefix("overlay") && d.mount != "/")
+            return !pseudo
                 && !d.mount.hasPrefix("/System/Volumes/") && !d.mount.hasPrefix("/snap/") && !d.mount.hasPrefix("/run")
                 && !d.mount.hasPrefix("/dev") && !d.mount.hasPrefix("/sys") && !d.mount.hasPrefix("/proc") && d.sizeKB > 0
         }
@@ -151,10 +189,16 @@ public enum ProbeParser {
 
     private static func darwinSwapValue(_ line: String, key: String) -> Int64 {
         // "swap total = 2048.00M  used = 1024.50M  free = ..."
-        guard let r = line.range(of: key + #" = ([0-9.]+)([KMG])"#, options: .regularExpression) else { return 0 }
+        guard let r = line.range(of: key + #" = ([0-9.]+)([BKMGT])"#, options: .regularExpression) else { return 0 }
         let token = line[r].split(separator: "=").last?.trimmingCharacters(in: .whitespaces) ?? ""
         guard let unit = token.last, let value = Double(token.dropLast()) else { return 0 }
-        let mult: Double = unit == "G" ? 1_073_741_824 : unit == "M" ? 1_048_576 : 1024
+        let mult: Double = switch unit {
+        case "T": 1_099_511_627_776
+        case "G": 1_073_741_824
+        case "M": 1_048_576
+        case "K": 1024
+        default: 1
+        }
         return Int64(value * mult)
     }
 
@@ -168,10 +212,16 @@ public enum ProbeParser {
     /// Interfaces with rates computed against the previous snapshot. Static details (state, MAC,
     /// speed, addresses) only arrive in the first frame and are carried forward.
     static func interfaces(counters: [String]?, info: [String]?, addresses: [String]?,
-                           previous: SystemSnapshot?, now: Date) -> [NetworkInterface] {
+                           previous: SystemSnapshot?, now: Date, sampleClock: Double? = nil) -> [NetworkInterface] {
         guard let counters else { return previous?.interfaces ?? [] }
         let old = Dictionary((previous?.interfaces ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-        let dt = previous.map { now.timeIntervalSince($0.timestamp) } ?? 0
+        let dt: Double = {
+            if let cur = sampleClock, let prev = previous?.sampleClock, cur > prev {
+                let d = cur - prev
+                if d > 0.1 && d < 3600 { return d }
+            }
+            return previous.map { now.timeIntervalSince($0.timestamp) } ?? 0
+        }()
         var details: [String: (state: String, mac: String, speed: Int?, physical: Bool)] = [:]
         for line in info ?? [] {
             let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
@@ -277,9 +327,11 @@ public enum ProbeParser {
     /// Listening sockets, de-duplicated (IPv4/IPv6 twins), most exposed first, then by port.
     /// Ports published by containers are labelled with the container name.
     public static func listening(_ text: String, containers: [ContainerEntry] = []) -> [ListeningSocket] {
-        var published: [Int: String] = [:]
+        var published: [String: String] = [:]
         for c in containers where c.isRunning {
-            for m in c.portMappings { if let p = m.hostPort { published[p] = c.name } }
+            for m in c.portMappings {
+                if let p = m.hostPort { published["\(m.proto.lowercased()):\(p)"] = c.name }
+            }
         }
         var out: [ListeningSocket] = []
         for line in text.split(separator: "\n") {
@@ -288,9 +340,12 @@ public enum ProbeParser {
             var address = String(f[1].dropLast(String(port).count + 1))
             if address.hasSuffix(".") || address.hasSuffix(":") { address.removeLast() }
             if address == "*" { address = "0.0.0.0" }
-            let s = ListeningSocket(proto: f[0], address: address, port: port, process: f.count > 2 ? f[2] : "",
-                                    pid: f.count > 3 ? Int(f[3]) : nil, container: published[port])
-            if let i = out.firstIndex(where: { $0.proto == s.proto && $0.port == s.port }) {
+            let proto = f[0].lowercased()
+            let s = ListeningSocket(proto: proto, address: address, port: port, process: f.count > 2 ? f[2] : "",
+                                    pid: f.count > 3 ? Int(f[3]) : nil, container: published["\(proto):\(port)"])
+            if let i = out.firstIndex(where: {
+                $0.proto == s.proto && $0.port == s.port && ($0.pid == nil || s.pid == nil || $0.pid == s.pid)
+            }) {
                 // Keep the most exposed binding (e.g. 0.0.0.0 over 127.0.0.1) and any known process name.
                 if s.exposure < out[i].exposure { out[i].address = s.address }
                 if out[i].process.isEmpty { out[i].process = s.process; out[i].pid = s.pid }
@@ -305,7 +360,10 @@ public enum ProbeParser {
         text.split(separator: "\n").compactMap { line in
             let f = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             guard f.count >= 4, let pid = Int(f[1]) else { return nil }
-            return GPUProcess(pid: pid, name: f[2], memoryUsed: number(f[3]).map { Int64($0 * 1_048_576) }, gpu: f[0])
+            // nvidia-smi reports MiB; rocm-smi --showpids reports bytes directly.
+            let isBytes = f[0] == "amd"
+            let mem = number(f[3]).map { isBytes ? Int64($0) : Int64($0 * 1_048_576) }
+            return GPUProcess(pid: pid, name: f[2], memoryUsed: mem, gpu: f[0])
         }
     }
 
@@ -476,14 +534,16 @@ public enum ProbeParser {
         let agentsByPID = codingAgents(agents)
         var titleByPane: [String: String] = [:]
         for line in titles {
-            let f = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            let sep: Character = line.contains("\t") ? "\t" : "|"
+            let f = line.split(separator: sep, maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
             guard f.count == 3, f[2] != f[1] else { continue }
             titleByPane[f[0]] = f[2]
         }
         var out: [String: [RemoteSessionPane]] = [:]
         for line in lines.prefix(SessionLimits.paneLines) {
-            // The path is last so a "|" in it survives.
-            let f = line.split(separator: "|", maxSplits: 8, omittingEmptySubsequences: false).map(String.init)
+            // The path is last so a separator in it survives; accept both tab (current) and "|" (legacy).
+            let sep: Character = line.contains("\t") ? "\t" : "|"
+            let f = line.split(separator: sep, maxSplits: 8, omittingEmptySubsequences: false).map(String.init)
             guard f.count == 9, let window = Int(f[1]) else { continue }
             guard (out[f[0]]?.count ?? 0) < SessionLimits.panesPerSession else { continue }
             let command = DisplayText.clean(f[7], limit: 100)
@@ -501,8 +561,13 @@ public enum ProbeParser {
             let found = candidates.compactMap { agentsByPID[$0.pid] }
             pane.agent = agentsByPID.values.first { $0.paneID == f[5] }
                 ?? found.first { $0.sessionName != nil } ?? found.first
-            if pane.agent?.kind == .codex, pane.agent?.status == nil, Self.hasActiveSpinner(titleByPane[f[5]] ?? "") {
-                pane.agent?.status = "busy"
+            if pane.agent != nil, pane.agent?.status == nil {
+                let rawTitle = titleByPane[f[5]] ?? ""
+                if Self.hasWaitingIcon(rawTitle) {
+                    pane.agent?.status = "waiting"
+                } else if Self.hasActiveSpinner(rawTitle) {
+                    pane.agent?.status = "busy"
+                }
             }
             if pane.isShell && pane.agent == nil { pane.commandLine = nil }
             out[f[0], default: []].append(pane)
@@ -525,6 +590,7 @@ public enum ProbeParser {
                 if let name = json["name"] as? String, !name.isEmpty { agent.sessionName = name }
                 agent.namedByUser = (json["nameSource"] as? String).map { $0 != "auto" } ?? false
                 agent.status = json["status"] as? String
+                agent.hasExplicitStatus = agent.status != nil
                 agent.waitingFor = (json["waitingFor"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(120)) }
                 if let t = json["statusUpdatedAt"] as? Double {
                     agent.statusUpdatedAt = Date(timeIntervalSince1970: t > 10_000_000_000 ? t / 1000 : t)   // ms or s
@@ -547,11 +613,19 @@ public enum ProbeParser {
         return out
     }
 
-    /// Codex's title spinner is a presentational signal, not a transcript scrape. It only upgrades
-    /// an otherwise unknown state to working; absence remains unknown and falls back to activity.
+    /// An active animated spinner in a coding agent's terminal title is a presentational signal,
+    /// not a transcript scrape. It only upgrades an otherwise unknown state to working; static
+    /// prefix icons (e.g. `✳`) and absence remain unknown and fall back to activity.
     static func hasActiveSpinner(_ title: String) -> Bool {
         guard let first = title.trimmingCharacters(in: .whitespaces).first else { return false }
-        return "◐◓◑◒◴◷◶◵⠁⠂⠄⡀⢀⠠⠐".contains(first)
+        return "◐◓◑◒◴◷◶◵⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠄⡀⢀⠠⠐".contains(first)
+    }
+
+    /// Waiting glyphs agents (e.g. Gemini CLI `✋`) put in front of their terminal title when
+    /// blocked on user confirmation.
+    static func hasWaitingIcon(_ title: String) -> Bool {
+        guard let first = title.trimmingCharacters(in: .whitespaces).first else { return false }
+        return first == "✋" || first == "⚠"
     }
 
     /// `/dev/pts/3`, `pts/3` → `pts/3`; `/dev/ttys003`, `s003` → `s003` (macOS `ps` drops "tty").

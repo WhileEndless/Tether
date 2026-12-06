@@ -106,7 +106,7 @@ import SwiftTerm
         for i in 0..<400 { Self.out(f, "tail \(i)\r\n") }
         var statuses: [TerminalFindStatus] = []
         f.view.onFindStatus = { statuses.append($0) }
-        f.view.setFind(TerminalFindQuery(term: "needle"))
+        f.view.setFind(TerminalFindQuery(term: "needle", isRegex: true))
         #expect(statuses.last?.total == 0 && statuses.last?.searchingRecording == true)
         f.view.findStep(forward: true)          // nothing found yet: waits
         for _ in 0..<1000 where statuses.last?.searchingRecording == true { try await Task.sleep(for: .milliseconds(10)) }

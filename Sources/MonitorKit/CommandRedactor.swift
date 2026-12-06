@@ -41,6 +41,12 @@ public enum CommandRedactor {
         (["openssl"], "-k"),
     ]
 
+    private static let compiledSecretOptions: [(tools: Set<String>, isDocker: Bool, regex: NSRegularExpression)] =
+        secretOptions.compactMap { tools, option in
+            guard let regex = try? NSRegularExpression(pattern: #"(\s"# + NSRegularExpression.escapedPattern(for: option) + #"\s+)\S+"#) else { return nil }
+            return (tools, tools.contains("docker"), regex)
+        }
+
     public static func redact(_ commandLine: String) -> String {
         var s = commandLine
         for (regex, template) in rules {
@@ -51,12 +57,10 @@ public enum CommandRedactor {
         if !words.isDisjoint(with: mysqlTools), let mysqlPassword {
             s = mysqlPassword.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1" + mask)
         }
-        for (tools, option) in secretOptions where !words.isDisjoint(with: tools) {
+        for entry in compiledSecretOptions where !words.isDisjoint(with: entry.tools) {
             // docker & co. only in `login`, where -p is the password (elsewhere it publishes ports).
-            if tools.contains("docker") && !words.contains("login") { continue }
-            if let regex = try? NSRegularExpression(pattern: #"(\s"# + NSRegularExpression.escapedPattern(for: option) + #"\s+)\S+"#) {
-                s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1" + mask)
-            }
+            if entry.isDocker && !words.contains("login") { continue }
+            s = entry.regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1" + mask)
         }
         return s
     }

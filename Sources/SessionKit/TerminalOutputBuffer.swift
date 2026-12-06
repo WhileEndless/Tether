@@ -89,22 +89,44 @@ final class TerminalOutputBuffer: @unchecked Sendable {
                 // small reads must not evade the disk quota through per-file allocation costs.
                 let size = ((data.count + 28 + 4095) / 4096) * 4096
                 if diskBytes + size <= limits.disk, budget.reserve(size, disk: true) {
-                    do {
-                        if directory == nil {
-                            let url = (root ?? Self.processRoot).appendingPathComponent(UUID().uuidString, isDirectory: true)
-                            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
-                                                                   attributes: [.posixPermissions: 0o700])
-                            directory = url
+                    let dir: URL
+                    let needDir: Bool
+                    if let existing = directory {
+                        dir = existing
+                        needDir = false
+                    } else {
+                        dir = (root ?? Self.processRoot).appendingPathComponent(UUID().uuidString, isDirectory: true)
+                        directory = dir
+                        needDir = true
+                    }
+                    let seq = sequence
+                    sequence += 1
+                    diskBytes += size
+                    let url = dir.appendingPathComponent(String(seq))
+                    condition.unlock()
+                    let written: Bool = {
+                        do {
+                            if needDir {
+                                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                                       attributes: [.posixPermissions: 0o700])
+                            }
+                            let box = try AES.GCM.seal(data, using: key, authenticating: Self.tag(seq))
+                            try Self.writePrivateFile(box.combined!, to: url)
+                            return true
+                        } catch {
+                            return false
                         }
-                        let url = directory!.appendingPathComponent(String(sequence))
-                        let box = try AES.GCM.seal(data, using: key, authenticating: Self.tag(sequence))
-                        try box.combined!.write(to: url, options: [.atomic])
-                        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-                        entries.append(.file(url, bytes: size, sequence: sequence, plainCount: data.count))
-                        sequence += 1
-                        diskBytes += size
+                    }()
+                    condition.lock()
+                    if closed {
+                        try? FileManager.default.removeItem(at: url)
                         break
-                    } catch {
+                    }
+                    if written {
+                        entries.append(.file(url, bytes: size, sequence: seq, plainCount: data.count))
+                        break
+                    } else {
+                        diskBytes -= size
                         budget.release(size, disk: true)
                         // Keep the input in memory and retry; never acknowledge lost output.
                     }
@@ -122,46 +144,87 @@ final class TerminalOutputBuffer: @unchecked Sendable {
         return true
     }
 
-    /// Non-blocking when empty. Decryption and deletion are restricted to the reader queue.
+    /// Writes a unique encrypted spill file with mode 0600 directly (no temp-file rename or extra chmod).
+    private static func writePrivateFile(_ data: Data, to url: URL) throws {
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(fd) }
+        try data.withUnsafeBytes { raw in
+            guard var ptr = raw.baseAddress else { return }
+            var remaining = raw.count
+            while remaining > 0 {
+                let n = Darwin.write(fd, ptr, remaining)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    let err = errno
+                    unlink(url.path)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                }
+                ptr = ptr.advanced(by: n)
+                remaining -= n
+            }
+        }
+    }
+
+    /// Non-blocking when empty. Decryption and deletion are restricted to the reader queue and
+    /// run outside `condition` so producers can keep appending concurrently.
     func take() throws -> Data? {
-        condition.lock(); defer { condition.unlock() }
-        guard !closed, head < entries.count else { return nil }
+        condition.lock()
+        guard !closed, head < entries.count else { condition.unlock(); return nil }
         var output = Data()
-        while head < entries.count {
+        while !closed, head < entries.count {
+            let entry = entries[head]
             let count: Int
-            switch entries[head] {
+            switch entry {
             case .memory(let data): count = data.count
             case .file(_, _, _, let plainCount): count = plainCount
             }
             if !output.isEmpty, output.count + count > limits.chunk { break }
-            do {
-                let data: Data
-                switch entries[head] {
-                case .memory(let bytes):
-                    data = bytes
-                    memoryBytes -= bytes.count
-                    budget.release(bytes.count, disk: false)
-                case .file(let url, let bytes, let sequence, _):
-                    let box = try AES.GCM.SealedBox(combined: Data(contentsOf: url))
-                    data = try AES.GCM.open(box, using: key, authenticating: Self.tag(sequence))
-                    try FileManager.default.removeItem(at: url)
-                    diskBytes -= bytes
-                    budget.release(bytes, disk: true)
-                }
-                output.append(data)
+            switch entry {
+            case .memory(let bytes):
+                memoryBytes -= bytes.count
+                budget.release(bytes.count, disk: false)
                 entries[head] = .memory(Data())
                 head += 1
-            } catch {
-                // Deliver the valid prefix first. The unreadable entry stays at the head and
-                // fails the next read, so an error never discards already-consumed bytes.
-                if output.isEmpty { throw error }
-                break
+                output.append(bytes)
+            case .file(let url, let bytes, let seq, _):
+                // Read, decrypt and unlink outside the lock so the producer is not stalled.
+                condition.unlock()
+                let result: Result<Data, Error> = Result {
+                    let box = try AES.GCM.SealedBox(combined: Data(contentsOf: url))
+                    let plain = try AES.GCM.open(box, using: key, authenticating: Self.tag(seq))
+                    try FileManager.default.removeItem(at: url)
+                    return plain
+                }
+                condition.lock()
+                switch result {
+                case .success(let plain):
+                    if !closed, head < entries.count {
+                        diskBytes -= bytes
+                        budget.release(bytes, disk: true)
+                        entries[head] = .memory(Data())
+                        head += 1
+                    }
+                    output.append(plain)
+                case .failure(let error):
+                    // Deliver the valid prefix first. The unreadable entry stays at the head and
+                    // fails the next read, so an error never discards already-consumed bytes.
+                    if head == entries.count { entries.removeAll(keepingCapacity: true); head = 0 }
+                    else if head >= 64 { entries.removeFirst(head); head = 0 }
+                    condition.broadcast()
+                    condition.unlock()
+                    if output.isEmpty { throw error }
+                    return output
+                }
             }
         }
         if head == entries.count { entries.removeAll(keepingCapacity: true); head = 0 }
         else if head >= 64 { entries.removeFirst(head); head = 0 }
         condition.broadcast()
-        return output
+        condition.unlock()
+        return output.isEmpty ? nil : output
     }
 
     var hasOutput: Bool {

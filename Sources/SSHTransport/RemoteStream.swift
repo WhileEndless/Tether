@@ -15,6 +15,9 @@ public final class RemoteStream: @unchecked Sendable {
 
     /// Called on the main queue for every complete record (text up to and including `separator`).
     public var onRecord: ((String) -> Void)?
+    /// Optionally parse each record on its pipe reader, in arrival order. Configure before start.
+    public typealias RecordDelivery = @MainActor @Sendable () -> Void
+    public var prepareRecord: (@Sendable (String) -> RecordDelivery)?
     /// Called on the main queue when the stream ends, with stderr text.
     public var onEnd: ((Int32, String) -> Void)?
 
@@ -23,6 +26,7 @@ public final class RemoteStream: @unchecked Sendable {
     private var normalizeLineEndings = false
 
     public init(separator: String) {
+        precondition(!separator.isEmpty)
         self.separator = Data(separator.utf8)
     }
 
@@ -123,6 +127,7 @@ public final class RemoteStream: @unchecked Sendable {
                     // Nothing more comes; whatever the owner's closures hold is let go.
                     stream.onEnd = nil
                     stream.onRecord = nil
+                    stream.prepareRecord = nil
                 }
             }
         }
@@ -144,10 +149,11 @@ public final class RemoteStream: @unchecked Sendable {
             // At end of file the handler would otherwise fire continuously.
             if chunk.isEmpty { h.readabilityHandler = nil; drain.reachedEnd() } else { errData.append(chunk) }
         }
+        let prepare = prepareRecord
         out.read.readabilityHandler = { [weak self] h in
             let chunk = h.availableData
             if chunk.isEmpty { h.readabilityHandler = nil; drain.reachedEnd(); return }
-            self?.consume(chunk)
+            self?.consume(chunk, prepare: prepare)
         }
         AskPassBridge.shared.bindToken(env, pid: process.processIdentifier)
         // Stopped while the connection was being prepared: nothing more to do (its input is closed,
@@ -166,21 +172,31 @@ public final class RemoteStream: @unchecked Sendable {
         }
     }
 
-    private func consume(_ chunk: Data) {
+    private func consume(_ chunk: Data, prepare: (@Sendable (String) -> RecordDelivery)?) {
         lock.lock()
         receivedAny = true
-        buffer.append(chunk)
-        // Normalized as a whole, so a CR at the end of one chunk still pairs with the LF of the next.
-        if normalizeLineEndings { buffer = PowerShell.normalize(buffer) }
+        if normalizeLineEndings && chunk.first == 0x0a && buffer.last == 0x0d { buffer.removeLast() }
+        let overlap = min(separator.count - 1, buffer.count)
+        let start = buffer.endIndex - overlap
+        buffer.append(normalizeLineEndings ? PowerShell.normalize(chunk) : chunk)
         var records: [String] = []
-        while let r = buffer.range(of: separator) {
-            records.append(String(decoding: buffer[..<r.upperBound], as: UTF8.self))
-            buffer.removeSubrange(..<r.upperBound)
+        var recordStart = buffer.startIndex
+        var scan = start
+        while let range = buffer.range(of: separator, in: scan..<buffer.endIndex) {
+            records.append(String(decoding: buffer[recordStart..<range.upperBound], as: UTF8.self))
+            recordStart = range.upperBound
+            scan = recordStart
         }
+        if recordStart > buffer.startIndex { buffer.removeSubrange(..<recordStart) }
         if buffer.count > 4_000_000 { buffer.removeAll() } // never grow without bound
         lock.unlock()
         guard !records.isEmpty else { return }
-        DispatchQueue.main.async { [weak self] in records.forEach { self?.onRecord?($0) } }
+        if let prepare {
+            let deliveries = records.map(prepare)
+            DispatchQueue.main.async { deliveries.forEach { $0() } }
+        } else {
+            DispatchQueue.main.async { [weak self] in records.forEach { self?.onRecord?($0) } }
+        }
     }
 
     public func stop() {

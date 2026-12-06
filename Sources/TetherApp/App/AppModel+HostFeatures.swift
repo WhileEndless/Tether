@@ -70,15 +70,14 @@ extension AppModel {
     func showsPanel(_ tab: InspectorTab, for target: ConnectionTarget, monitor: RemoteMonitor) -> Bool {
         let f = tab.feature
         guard isEnabled(f, for: target) else { return false }
-        let snapshot = monitor.snapshot
         switch tab {
         case .gpu:
-            return !(snapshot?.gpus.isEmpty ?? true)
+            return monitor.hasGPUs
         case .ports:
             return !target.isLocal          // forwards go through a server: none for this Mac itself
         case .containers, .kubernetes:
             guard settings.hideAbsentToolPanels, hostChoice(f, for: target) != true else { return true }
-            let has = tab == .containers ? snapshot?.hasContainerTool : snapshot?.hasKubernetesTool
+            let has = tab == .containers ? monitor.hasContainerTool : monitor.hasKubernetesTool
             return has ?? true          // not known yet: shown
         default:
             return true
@@ -114,22 +113,55 @@ extension AppModel {
     func startAgentWatch() {
         guard agentWatch == nil else { return }
         agentWatch = Task { @MainActor [weak self] in
+            var lastPollByHost: [String: Date] = [:]
             while !Task.isCancelled {
                 guard let self else { return }
                 let interval = max(self.settings.agentPollInterval, 2)
-                var hosts: [String: ConnectionTarget] = [:]
+                if self.isAsleep {
+                    try? await Task.sleep(for: .seconds(max(interval, 10)))
+                    continue
+                }
+                let now = Date()
+                // Classify each host with an online tmux agent tab: active (working or recent I/O)
+                // polls at `interval`; completely idle agent tabs relax to `idleInterval` (≥ 20 s)
+                // to avoid constant `tmux`/`ps`/`lsof`/`sqlite3` subprocesses while staring at idle TUIs.
+                var hosts: [String: (target: ConnectionTarget, active: Bool)] = [:]
                 for s in self.sessions.sessions where s.phase.isOnline && s.persistence == .tmux && self.runsAgent(s) {
                     let t = s.descriptor.target
-                    if self.isEnabled(.agentStatus, for: t) { hosts[t.key] = t }
+                    guard self.isEnabled(.agentStatus, for: t) else { continue }
+                    let recentIO = s.outputActive
+                        || now.timeIntervalSince(s.lastInputAt) < 20
+                        || now.timeIntervalSince(s.lastVisibleOutputAt) < 20
+                    let working = AgentActivity.isWorking(reported: s.agent?.activity, outputActive: s.outputActive)
+                    let active = recentIO || working || s.agent == nil
+                    if let existing = hosts[t.key] {
+                        hosts[t.key] = (t, existing.active || active)
+                    } else {
+                        hosts[t.key] = (t, active)
+                    }
                 }
-                // Each host on its own: one that does not answer (up to the look's time limit, or a
-                // sign-in's) never delays the others' news. A look still running for a host is not
-                // started twice (`refreshRemoteSessions` returns at once then).
-                for t in hosts.values {
-                    let monitor = self.monitor(for: t)
-                    Task { @MainActor in await monitor.refreshRemoteSessions(maxAge: interval - 1) }
+                // Drop stale keys for closed hosts.
+                lastPollByHost = lastPollByHost.filter { hosts[$0.key] != nil }
+                let idleInterval = max(interval * 4, 20)
+                var hasActiveHost = false
+                for (key, info) in hosts {
+                    if info.active { hasActiveHost = true }
+                    let hostInterval = info.active ? interval : idleInterval
+                    if let last = lastPollByHost[key], now.timeIntervalSince(last) < hostInterval - 0.5 {
+                        continue
+                    }
+                    lastPollByHost[key] = now
+                    let monitor = self.monitor(for: info.target)
+                    Task { @MainActor in await monitor.refreshRemoteSessions(maxAge: hostInterval - 1) }
                 }
-                try? await Task.sleep(for: .seconds(interval))
+                let sleepSeconds: TimeInterval = if hosts.isEmpty {
+                    max(interval, 10)
+                } else if hasActiveHost {
+                    interval
+                } else {
+                    min(interval * 2, 10)
+                }
+                try? await Task.sleep(for: .seconds(sleepSeconds))
             }
         }
     }
@@ -143,9 +175,15 @@ extension AppModel {
         s.outputQuietDelay = max(settings.workingQuietDelay, 1)
     }
 
-    /// A coding agent runs in the session's terminal, as far as Tether knows.
+    /// A coding agent runs in the session's terminal, as far as Tether knows (including Node/Python
+    /// runtime wrappers whose actual script name is discovered by the host tmux probe).
     func runsAgent(_ s: TerminalSession) -> Bool {
-        s.agent != nil || s.agentTitle != nil || s.foregroundName.flatMap { AgentKind(program: $0) } != nil
+        if s.agent != nil || s.agentTitle != nil { return true }
+        if let fg = s.foregroundName, AgentKind(program: fg) != nil || AgentKind.isRuntimeWrapper(fg) { return true }
+        if let line = commandSamplers[s.id]?.leaderCommandLine, AgentKind.from(commandLine: line) != nil {
+            return true
+        }
+        return false
     }
 
     /// The agent a session's tab shows (its symbol), if any.
@@ -153,7 +191,7 @@ extension AppModel {
     /// when the command watcher has it).
     func containerTool(of s: TerminalSession) -> (kind: ToolKind, doing: String?)? {
         guard settings.showToolIcons else { return nil }
-        let line = commandSamplers[s.id]?.frame?.leader?.commandLine
+        let line = commandSamplers[s.id]?.leaderCommandLine
         guard let program = s.foregroundName ?? line.flatMap({ $0.split(separator: " ").first.map(String.init) }),
               let kind = ToolKind(program: program, commandLine: line) else { return nil }
         return (kind, ToolKind.doing(line))
@@ -161,6 +199,11 @@ extension AppModel {
 
     func agentKind(of s: TerminalSession) -> AgentKind? {
         guard settings.showAgentIcons else { return nil }
-        return s.agent?.kind ?? s.foregroundName.flatMap { AgentKind(program: $0) }
+        if let kind = s.agent?.kind { return kind }
+        if let fg = s.foregroundName, let kind = AgentKind(program: fg) { return kind }
+        if let line = commandSamplers[s.id]?.frame?.leader?.commandLine {
+            return AgentKind.from(commandLine: line)
+        }
+        return nil
     }
 }

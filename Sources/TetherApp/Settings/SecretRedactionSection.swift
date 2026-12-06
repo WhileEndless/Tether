@@ -7,6 +7,7 @@ import TetherCore
 struct SecretRedactionSection: View {
     @Environment(AppModel.self) private var model
     @State private var sample = ""
+    @State private var sampleResult = ""
     @State private var editing: SecretRule?
     @State private var reapplied = false
 
@@ -55,10 +56,9 @@ struct SecretRedactionSection: View {
                     .font(.callout.monospaced())
                     .lineLimit(1...4)
                 if !sample.isEmpty {
-                    let out = SecretRedactor(rules: config.activeRules).redact(sample)
-                    Text(out == sample ? "Nothing would be masked." : out)
+                    Text(sampleResult == sample ? "Nothing would be masked." : sampleResult)
                         .font(.callout.monospaced())
-                        .foregroundStyle(out == sample ? .secondary : .primary)
+                        .foregroundStyle(sampleResult == sample ? .secondary : .primary)
                         .textSelection(.enabled)
                 }
             }
@@ -67,6 +67,16 @@ struct SecretRedactionSection: View {
         } footer: {
             Text("When a session ends and goes to the archive, API keys, tokens, private keys and passwords that look like the patterns above are masked in its recording (`[REDACTED****]`, as long as the secret was), so they do not stay in the history, search and exports. Open sessions are not changed. This is a safety net: a secret in an unusual format, split by colors or a line break, or shown elsewhere (the server's own history, other apps) is not caught. Rules are regular expressions matched on each line; with a group named `secret`, as in `password=(?<secret>\\S+)`, only that part is masked.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+        .task(id: "\(sample)\u{0}\(config.activeRules.count)-\(config.custom.map(\.pattern).joined())") {
+            guard !sample.isEmpty else { sampleResult = ""; return }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let rules = config.activeRules
+            let text = sample
+            sampleResult = await Task.detached(priority: .userInitiated) {
+                SecretRedactor(rules: rules).redact(text)
+            }.value
         }
         .sheet(item: $editing) { rule in
             RuleEditor(rule: rule) { saved in
@@ -98,6 +108,7 @@ struct SecretRedactionSection: View {
         @State var rule: SecretRule
         let save: (SecretRule) -> Void
         @State private var sample = ""
+        @State private var sampleResult = ""
         @State private var isBlock = false
 
         init(rule: SecretRule, save: @escaping (SecretRule) -> Void) {
@@ -117,21 +128,31 @@ struct SecretRedactionSection: View {
                               prompt: Text("-----END SECRET-----"))
                         .font(.body.monospaced())
                 }
-                if let problem = checked.problem {
+                let currentProblem = checked.problem
+                if let problem = currentProblem {
                     Text(problem).font(.caption).foregroundStyle(.red)
                 }
                 TextField("Try it", text: $sample, prompt: Text("A line with the secret in it"), axis: .vertical)
                     .font(.callout.monospaced())
                     .lineLimit(1...4)
-                if !sample.isEmpty, checked.problem == nil {
-                    let out = SecretRedactor(rules: [checked]).redact(sample)
-                    Text(out == sample ? "Nothing would be masked." : out)
+                if !sample.isEmpty, currentProblem == nil {
+                    Text(sampleResult == sample ? "Nothing would be masked." : sampleResult)
                         .font(.callout.monospaced())
-                        .foregroundStyle(out == sample ? .secondary : .primary)
+                        .foregroundStyle(sampleResult == sample ? .secondary : .primary)
                 }
             }
             .formStyle(.grouped)
             .frame(width: 520)
+            .task(id: "\(sample)\u{0}\(rule.pattern)\u{0}\(rule.endPattern ?? "")\u{0}\(isBlock)") {
+                let candidate = checked
+                guard !sample.isEmpty, candidate.problem == nil else { sampleResult = ""; return }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                let text = sample
+                sampleResult = await Task.detached(priority: .userInitiated) {
+                    SecretRedactor(rules: [candidate]).redact(text)
+                }.value
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

@@ -19,7 +19,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func attention(_ attention: TerminalSession.Attention, in session: TerminalSession) {
         let settings = AppModel.shared.settings
         switch attention {
-        case .message: guard settings.notifyFromPrograms else { session.clearAttention(); return }
+        case .message(let n): guard n.fromAgent || settings.notifyFromPrograms else { session.clearAttention(); return }
         case .bell: guard settings.notifyOnBell else { session.clearAttention(); return }
         }
         // The tab is in front of the user: nothing to tell.

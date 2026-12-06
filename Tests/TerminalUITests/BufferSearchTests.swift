@@ -24,6 +24,18 @@ import TetherCore
         BufferSearch.matches(in: t, regex: try BufferSearch.regex(term, isRegex: regex, caseSensitive: caseSensitive, wholeWord: wholeWord))
     }
 
+    @MainActor @Test func workerPreservesWrappedUnicodeCellsAndStopsExpensiveQueries() async throws {
+        let (t, sink) = terminal(String(repeating: "x", count: 17) + "日needle\r\n" + String(repeating: "a", count: 30) + "!\r\n")
+        defer { withExtendedLifetime(sink) {} }
+        let term = try BufferSearch.regex("日needle", isRegex: false, caseSensitive: true, wholeWord: false)
+        let matches = try await BufferSearch.matchesAsync(in: t, regex: term, limit: 20, from: 0)
+        #expect(matches == BufferSearch.matches(in: t, regex: term))
+        let regex = try NSRegularExpression(pattern: "^(a+)+$")
+        await #expect(throws: BufferSearch.SearchTimeout.self) {
+            _ = try await BufferSearch.matchesAsync(in: t, regex: regex, limit: 20, from: 0)
+        }
+    }
+
     @Test func findsEveryMatchWithItsCells() throws {
         let (t, _) = terminal("one two one\r\nnone\r\n")
         let m = try find("one", in: t)

@@ -36,12 +36,31 @@ import Testing
         #expect(TmuxDriver.nextCatchUp(after: 100_000, available: 100_000) == nil)
     }
 
+    @Test func delayedScreenReadBuffersLiveOutputAndIgnoresAnExitedClient() throws {
+        for exit in [false, true] {
+            let driver = TmuxDriver(version: "3.4", isReattach: true, terminalIsEmpty: false, historyLines: 20, ownSession: false)
+            var resume: ((HistoryCatchUp.Anchor?) -> Void)?
+            var commands = "", displayed = [UInt8]()
+            driver.screenTail = { resume = $0 }
+            driver.write = { commands += $0 }
+            driver.display = { displayed += $0 }
+            driver.receive(Array("\u{1b}P1000p%begin 1 0 0\n%end 1 0 0\n".utf8))
+            driver.receive(Array("%begin 1 1 0\n%1 0 0 1 80 2 100\n%end 1 1 0\n".utf8))
+            driver.receive(Array("%output %1 live-before-capture\n".utf8))
+            #expect(!driver.ready && displayed.isEmpty && !commands.contains("capture-pane"))
+            if exit { driver.receive(Array("%exit\n".utf8)) }
+            let finish = try #require(resume)
+            finish(HistoryCatchUp.Anchor(lines: ["original"], lastRow: 0))
+            #expect(commands.contains("capture-pane") == !exit)
+        }
+    }
+
     @Test func catchUpLooksFurtherBackInSteps() {
         let driver = TmuxDriver(version: "3.4", isReattach: true, terminalIsEmpty: false, historyLines: 10, ownSession: false)
         var written: [String] = []
         driver.write = { written.append($0) }
         driver.size = { (80, 2) }
-        driver.screenTail = { HistoryCatchUp.Anchor(lines: ["last line seen here"], lastRow: 0) }
+        driver.screenTail = { $0(HistoryCatchUp.Anchor(lines: ["last line seen here"], lastRow: 0)) }
         driver.catchUpLimit = 100_000
         driver.receive(Array("\u{1b}P1000p".utf8))
         driver.receive(Array("%begin 1 0 0\n%end 1 0 0\n".utf8))                          // the attach command

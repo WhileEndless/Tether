@@ -54,4 +54,20 @@ import Testing
         // Nothing in the foreground: nothing known.
         #expect(ForegroundProcess.parse(ps: "Ss alice -zsh\n", command: "sudo") == nil)
     }
+
+    @Test func distinguishesSetuidRootSudoFromSpoofedProcess() {
+        let genuine = """
+        Ss alice alice -zsh
+        S+ alice root  /usr/bin/sudo -u bob ls
+        """
+        let p = ForegroundProcess.parseWithEffectiveUser(ps: genuine, command: "sudo")
+        #expect(p?.command == "sudo" && p?.user == "alice" && p?.effectiveUser == "root")
+
+        let spoofed = """
+        Ss alice alice -zsh
+        S+ alice alice sudo -u bob ls
+        """
+        let fake = ForegroundProcess.parseWithEffectiveUser(ps: spoofed, command: "sudo")
+        #expect(fake?.command == "sudo" && fake?.effectiveUser == "alice")
+    }
 }

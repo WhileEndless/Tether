@@ -31,7 +31,6 @@ struct SettingsView: View {
             }
         }
         .frame(width: 660, height: 600)
-        .onChange(of: model.settings) { _, _ in model.settingsChanged() }
     }
 
     private var tabs: some View {

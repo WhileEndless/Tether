@@ -1,4 +1,5 @@
 import Foundation
+import os
 import TetherCore
 import SSHTransport
 
@@ -220,13 +221,13 @@ final class ArchiveJob: TransferJob {
         let writeFD = pipeIn.write.fileDescriptor
         pump.run(from: readFD, to: writeFD, progress: { [weak self] bytes in
             Task { @MainActor in self?.update(bytes) }
-        }, done: { [weak self] in
+        }, done: { [weak self] reachedEOF in
             try? pipeOut.read.close()
             try? pipeIn.write.close()
             // The far end now finishes (unpacks, moves into place): that counts as moving.
             Task { @MainActor in
                 self?.watchdog?.activity(warm: true)
-                if self?.item.stage == .streaming { self?.item.stage = .finishing }
+                if reachedEOF, self?.item.stage == .streaming { self?.item.stage = .finishing }
             }
             group.leave()
         })
@@ -285,11 +286,13 @@ final class ArchiveJob: TransferJob {
     var hasExited: Bool { processes.allSatisfy { !$0.isRunning } }
 
     func cleanUpForQuit() {
+        if let placing { placing.wait(); finishPlacement(); return }
         guard !finished else { return }
         // Every process had already ended well (its end was not handled yet): a complete
         // transfer, kept — a download is moved into place now.
         if producer != nil, processes.allSatisfy({ !$0.isRunning && $0.terminationReason == .exit && $0.terminationStatus == 0 }) {
             finish(producerStatus: 0, consumerStatus: 0, errors: "")
+            if let placing { placing.wait(); finishPlacement() }
             return
         }
         cancelled = true
@@ -343,14 +346,15 @@ final class ArchiveJob: TransferJob {
         removeEndMark()
         // Every process ended well: the transfer is complete, also when a cancel came too late.
         if producerStatus == 0 && consumerStatus == 0 && !stalled {
-            if item.direction == .download { item.stage = .movingIntoPlace }
-            if item.direction == .download, let problem = moveDownloadsIntoPlace() {
-                item.state = .failed(problem)
-            } else {
-                item.progress = 1
-                item.filesDone = item.fileCount ?? item.entries.count
-                item.state = .completed
+            if item.direction == .download, let stagingURL {
+                item.stage = .movingIntoPlace
+                item.finishedAt = nil
+                beginPlacement(from: stagingURL)
+                return
             }
+            item.progress = 1
+            item.filesDone = item.fileCount ?? item.entries.count
+            item.state = .completed
             cleanUpStaging()
         } else if cancelled {
             cleanUpStaging()
@@ -369,7 +373,8 @@ final class ArchiveJob: TransferJob {
             item.state = .failed(TransferFailure.message(errors, host: item.target.displayName,
                                                          fallback: "Transfer failed (exit codes \(producerStatus)/\(consumerStatus))"))
         }
-        if item.state != .completed { removeRemoteStaging() }
+        item.checkDestinationAfterDisconnect()
+        if item.state != .completed && !item.destinationNeedsChecking { removeRemoteStaging() }
         errorCollector?.close()
         onFinish()
     }
@@ -417,42 +422,76 @@ final class ArchiveJob: TransferJob {
     /// the error) instead of being thrown away.
     private var keepStaging = false
 
-    /// Moves unpacked downloads to their final names. Never replaces an existing file.
-    private func moveDownloadsIntoPlace() -> String? {
-        guard let staging = stagingURL else { return nil }
-        let fm = FileManager.default
+    private struct Placement: Sendable {
+        var paths: [Int: String] = [:]
+        var problem: String?
+    }
+
+    private var placing: DispatchWorkItem?
+    private let placement = OSAllocatedUnfairLock(initialState: Placement())
+
+    private func beginPlacement(from staging: URL) {
+        let destination = item.localURL, names = item.renames, reserved = reservedElsewhere(destination)
+        let result = placement
+        let work = DispatchWorkItem {
+            let moved = Self.place(names, from: staging, into: destination, reserved: reserved)
+            result.withLock { $0 = moved }
+        }
+        placing = work
+        work.notify(queue: .main) { [self] in finishPlacement() }
+        DispatchQueue.global(qos: .utility).async(execute: work)
+    }
+
+    private func finishPlacement() {
+        guard placing != nil else { return }
+        placing = nil
+        let result = placement.withLock { $0 }
+        for (i, path) in result.paths where item.entries.indices.contains(i) && item.entries[i].to != path {
+            item.entries[i].to = path
+            item.entries[i].renamed = true
+        }
+        item.finishedAt = Date()
+        if let problem = result.problem {
+            keepStaging = true
+            item.state = .failed(problem)
+        } else {
+            item.progress = 1
+            item.filesDone = item.fileCount ?? item.entries.count
+            item.state = .completed
+            cleanUpStaging()
+        }
+        errorCollector?.close()
+        onFinish()
+    }
+
+    private nonisolated static func place(_ names: [(from: String, to: String)], from staging: URL,
+                                          into destination: URL, reserved: Set<String>) -> Placement {
+        var result = Placement()
         var problems: [String] = []
-        for (i, pair) in item.renames.enumerated() {
+        for (i, pair) in names.enumerated() {
             let from = staging.appendingPathComponent(pair.from)
-            // Taken meanwhile (the free name was chosen before the transfer started): the next free
-            // name, never a replacement — and never throwing away what was downloaded.
-            var moved: URL?
-            var lastError: Error?
-            for _ in 0..<5 where moved == nil {
-                let to = item.localURL.appendingPathComponent(
-                    LocalFiles.uniqueNames(in: item.localURL, for: [pair.to], alsoTaken: reservedElsewhere(item.localURL))[0])
-                do { try fm.moveItem(at: from, to: to); moved = to } catch { lastError = error }
-            }
-            if let moved {
-                // What "Show in Finder" and the Transfers list point at.
-                if i < item.entries.count, item.entries[i].to != moved.path {
-                    item.entries[i].to = moved.path
-                    item.entries[i].renamed = true
+            var failure = EEXIST
+            for _ in 0..<5 {
+                let name = LocalFiles.uniqueNames(in: destination, for: [pair.to], alsoTaken: reserved)[0]
+                let to = destination.appendingPathComponent(name)
+                if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 {
+                    result.paths[i] = to.path
+                    break
                 }
-            } else {
-                problems.append(lastError?.localizedDescription ?? "\(pair.to) could not be moved into place")
-                keepStaging = true
+                failure = errno
+                if failure != EEXIST { break }
+            }
+            if result.paths[i] == nil, problems.count < 3 {
+                problems.append("\(pair.to): " + NSError(domain: NSPOSIXErrorDomain, code: Int(failure)).localizedDescription)
             }
         }
-        guard !problems.isEmpty else { return nil }
-        var message = problems.prefix(3).joined(separator: "\n")
-        if keepStaging {
-            // Out of the hidden staging folder (which a later cleanup would remove) into a visible one.
-            let kept = item.localURL.appendingPathComponent(LocalFiles.uniqueNames(in: item.localURL, for: ["Incomplete download"])[0])
-            let place = (try? fm.moveItem(at: staging, to: kept)) != nil ? kept : staging
-            message += "\nWhat arrived is kept in \(place.path)"
+        if !problems.isEmpty {
+            let name = LocalFiles.uniqueNames(in: destination, for: ["Incomplete download"])[0]
+            let kept = destination.appendingPathComponent(name)
+            let place = renamex_np(staging.path, kept.path, UInt32(RENAME_EXCL)) == 0 ? kept : staging
+            result.problem = problems.joined(separator: "\n") + "\nWhat arrived is kept in \(place.path)"
         }
-        return message
+        return result
     }
 
     /// Off the main thread for a large tree (`LocalFiles.discard`).
@@ -540,11 +579,12 @@ final class ArchiveJob: TransferJob {
       if [ -d "$1" ] && [ ! -L "$1" ]; then
         mkdir -- "$2" 2>/dev/null || return 3
         m=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null)
-        case "$2" in -*) ;; *) [ -n "$m" ] && chmod "$m" "$2" 2>/dev/null ;; esac
         for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
           [ -e "$f" ] || [ -L "$f" ] || continue
           mv -- "$f" "$2/" || return 1
         done
+        # Apply original permissions AFTER moving contents in so read-only dirs (0555/0500) succeed.
+        case "$2" in -*) ;; *) [ -n "$m" ] && chmod "$m" "$2" 2>/dev/null ;; esac
         return 0
       fi
       if [ -f "$1" ] && [ ! -L "$1" ] && ln -- "$1" "$2" 2>/dev/null; then rm -f -- "$1"; return 0; fi
@@ -573,8 +613,12 @@ final class ArchiveJob: TransferJob {
     shift 2
     [ "$z" = - ] && exec tar -cf - "$@"
     exec 4>&1
-    s=$( { { tar -cf - "$@"; echo $? >&3; } | "$z" -1 -c >&4; } 3>&1 )
-    exit "${s:-1}"
+    if [ "$z" = zstd ]; then
+      s=$( { { tar -cf - "$@"; echo $? >&3; } | { zstd -1 -T0 -c 2>/dev/null || zstd -1 -c; } >&4; c=$?; [ "$c" = 0 ] || echo "$c" >&3; } 3>&1 )
+    else
+      s=$( { { tar -cf - "$@"; echo $? >&3; } | "$z" -1 -c >&4; c=$?; [ "$c" = 0 ] || echo "$c" >&3; } 3>&1 )
+    fi
+    case "$s" in 0) exit 0 ;; *) exit 1 ;; esac
     """#
 
     nonisolated static func clean(_ text: String) -> String {
@@ -602,7 +646,7 @@ final class StreamPump: @unchecked Sendable {
     }
 
     func run(from readFD: Int32, to writeFD: Int32, progress: @escaping @Sendable (Int64) -> Void,
-             done: @escaping @Sendable () -> Void) {
+             done: @escaping @Sendable (Bool) -> Void) {
         // A reader that went away must not kill the app with SIGPIPE.
         _ = fcntl(writeFD, F_SETNOSIGPIPE, 1)
         // Only this process holds these ends (the children have the others).
@@ -612,30 +656,43 @@ final class StreamPump: @unchecked Sendable {
             let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
             defer { buffer.deallocate() }
             var total: Int64 = 0
-            var lastReport = Date.distantPast
+            var reachedEOF = false
+            var lastReport: UInt64 = 0
             loop: while !isStopped {
-                guard Self.wait(readFD, for: Int16(POLLIN)) else { continue }
                 let n = read(readFD, buffer, size)
-                if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-                if n <= 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    if errno == EAGAIN {
+                        _ = Self.wait(readFD, for: Int16(POLLIN))
+                        continue
+                    }
+                    break
+                }
+                if n == 0 { reachedEOF = true; break }
                 var offset = 0
                 while offset < n {
                     if isStopped { break loop }
-                    guard Self.wait(writeFD, for: Int16(POLLOUT)) else { continue }
                     let w = write(writeFD, buffer + offset, n - offset)
-                    if w < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-                    if w <= 0 { break loop }
+                    if w < 0 {
+                        if errno == EINTR { continue }
+                        if errno == EAGAIN {
+                            _ = Self.wait(writeFD, for: Int16(POLLOUT))
+                            continue
+                        }
+                        break loop
+                    }
+                    if w == 0 { break loop }
                     offset += w
                 }
                 total += Int64(n)
-                let now = Date()
-                if now.timeIntervalSince(lastReport) > 0.2 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now &- lastReport >= 200_000_000 {
                     lastReport = now
                     progress(total)
                 }
             }
             progress(total)
-            done()
+            done(reachedEOF)
         }
         thread.name = "Tether transfer"
         thread.qualityOfService = .userInitiated

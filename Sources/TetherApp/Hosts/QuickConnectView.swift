@@ -259,7 +259,7 @@ private struct DirectConnectForm: View {
             }
             .padding(12)
         }
-        .onAppear { keys = KeySetup.existingKeys() }
+        .task { keys = await Task.detached(priority: .userInitiated) { KeySetup.existingKeys() }.value }
     }
 
     private func connect() {

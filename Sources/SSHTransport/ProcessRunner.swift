@@ -106,6 +106,36 @@ public enum ProcessRunner {
         func take() -> [ChildPipe] { lock.withLock { defer { pipes = [] }; return pipes } }
     }
 
+    /// Cancels and releases any active timeout timer as soon as the process finishes, so finished
+    /// processes and their output collectors are never retained for the full timeout window.
+    private final class TimerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var timer: DispatchSourceTimer?
+        private var stopped = false
+
+        func schedule(after delay: TimeInterval, handler: @escaping @Sendable () -> Void) {
+            let source: DispatchSourceTimer? = lock.withLock {
+                guard !stopped else { return nil }
+                timer?.cancel()
+                let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                t.schedule(deadline: .now() + delay, leeway: .milliseconds(50))
+                t.setEventHandler(handler: handler)
+                timer = t
+                return t
+            }
+            source?.resume()
+        }
+
+        func cancel() {
+            let old: DispatchSourceTimer? = lock.withLock {
+                stopped = true
+                defer { timer = nil }
+                return timer
+            }
+            old?.cancel()
+        }
+    }
+
     private final class ProcessBox: @unchecked Sendable {
         let process: Process
         init(_ process: Process) { self.process = process }
@@ -137,10 +167,12 @@ public enum ProcessRunner {
             let drain = OutputDrain(ends: 2)
             // Let go of when the run ends: closures that outlive it (its timeout) keep only this box.
             let ends = PipeBox([outPipe, errPipe])
+            let timerBox = TimerBox()
             /// The one way out, whichever path ends the run first: the handlers go (nothing keeps the
             /// pipes alive after that, so they close), the process lets go of this run, and the caller
             /// is answered.
             @Sendable func finish(status: Int32) {
+                timerBox.cancel()
                 for p in ends.take() { p.read.readabilityHandler = nil }
                 process.terminationHandler = nil
                 runningLock.withLock { _ = running.removeValue(forKey: ObjectIdentifier(process)) }
@@ -202,12 +234,12 @@ public enum ProcessRunner {
                 }
             }
             if timeout > 0 {
-                // Weakly: a command that ended long before its timeout must not be kept (with its
-                // pipes) until then.
-                @Sendable func expire(_ process: Process?) {
-                    guard let process, process.isRunning else { return }
+                // Cancellable timer: cancelled in `finish(status:)` so a command that ended long
+                // before its timeout releases its process, pipes and output buffer immediately.
+                @Sendable func expire() {
+                    guard process.isRunning else { return }
                     if let waitWhile, waitWhile() {
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak process] in expire(process) }
+                        timerBox.schedule(after: 1) { expire() }
                         return
                     }
                     c.lock.lock(); c.timedOut = true; c.lock.unlock()
@@ -215,14 +247,14 @@ public enum ProcessRunner {
                     // A process that ignores SIGTERM (stopped, or trapping it) must not keep its caller
                     // waiting: killed, and the caller answered, whatever happens to it.
                     let pid = process.processIdentifier
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak process] in
-                        guard let process, process.isRunning else { return }
+                    timerBox.schedule(after: 2) {
+                        guard process.isRunning else { return }
                         if pid > 1 { kill(pid, SIGKILL) }
                         guard c.markFinished() else { return }
                         finish(status: -9)
                     }
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak process] in expire(process) }
+                timerBox.schedule(after: timeout) { expire() }
             }
         }
     }

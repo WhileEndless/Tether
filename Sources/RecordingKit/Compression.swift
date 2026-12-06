@@ -90,12 +90,14 @@ public enum RecordingCompression {
         }
         try filter.finalize()
         try emit(Data(), final: true)
+        try output.synchronize()
         try output.close()
         let date = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        if let date { try? fm.setAttributes([.modificationDate: date], ofItemAtPath: tmp.path) }
+        if let mark = RecordingStore.redactionMark(of: url) { RecordingStore.setRedactionMark(mark, on: tmp) }
         try fm.moveItem(at: tmp, to: out)
         finished = true
         if let date { try? fm.setAttributes([.modificationDate: date], ofItemAtPath: out.path) }
-        if let mark = RecordingStore.redactionMark(of: url) { RecordingStore.setRedactionMark(mark, on: out) }
         try fm.removeItem(at: url)
         return out
     }

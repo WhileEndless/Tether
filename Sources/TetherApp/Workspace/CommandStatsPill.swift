@@ -8,6 +8,7 @@ struct CommandStatsPill: View {
     @Environment(AppModel.self) private var model
     @Environment(WindowState.self) private var state
     let session: TerminalSession
+    @State private var full = true
 
     var body: some View {
         if model.settings.showCommandStats, let sampler = model.commandSamplers[session.id],
@@ -15,13 +16,14 @@ struct CommandStatsPill: View {
             Button {
                 state.showRunningCommand(session)
             } label: {
-                ViewThatFits(in: .horizontal) {
-                    content(leader, sampler, full: true)
-                    content(leader, sampler, full: false)
-                    Image(systemName: "play.circle.fill").foregroundStyle(.green)
-                }
+                // Single TimelineView instead of ViewThatFits (which instantiated two 1-Hz timers
+                // and evaluated Sparkline twice on every sample).
+                content(leader, sampler, full: full)
             }
             .buttonStyle(.plain)
+            .onGeometryChange(for: Bool.self) { $0.size.width >= 260 } action: { isWide in
+                if full != isWide { full = isWide }
+            }
             .accessibilityLabel("Running command \(leader.name), click for details")
         }
     }
@@ -33,10 +35,8 @@ struct CommandStatsPill: View {
             Text(leader.name).fontWeight(.medium).lineLimit(1)
                 .help("Running command: \(leader.commandLine.isEmpty ? leader.name : leader.commandLine)")
             if let started = leader.started {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(context.date.timeIntervalSince(started).clockString).monospacedDigit()
-                }
-                .help("Running for this long (since \(started.formatted(date: .omitted, time: .standard)))")
+                ElapsedBadge(started: started)
+                    .help("Running for this long (since \(started.formatted(date: .omitted, time: .standard)))")
             }
             if full {
                 item("PID", String(leader.pid), help: "Process ID of \(leader.name) on the host")
@@ -66,5 +66,32 @@ struct CommandStatsPill: View {
             Text(value).monospacedDigit()
         }
         .help(help)
+    }
+}
+
+/// Adaptive elapsed time for the thin status footer: ticks every second during the first minute
+/// (`0:42`), then relaxes to 30 s (`12m`, `1h 24m`) so long-running idle TUIs and coding agents
+/// do not trigger 1 Hz SwiftUI redraws forever.
+private struct ElapsedBadge: View {
+    let started: Date
+    @State private var overMinute: Bool
+
+    init(started: Date) {
+        self.started = started
+        _overMinute = State(initialValue: Date().timeIntervalSince(started) >= 60)
+    }
+
+    var body: some View {
+        if overMinute {
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                Text(context.date.timeIntervalSince(started).uptimeString).monospacedDigit()
+            }
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let elapsed = context.date.timeIntervalSince(started)
+                Text(elapsed.clockString).monospacedDigit()
+                    .onChange(of: elapsed >= 60) { _, passed in if passed { overMinute = true } }
+            }
+        }
     }
 }

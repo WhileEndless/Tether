@@ -73,30 +73,50 @@ public final class PlatformCache: @unchecked Sendable {
         if isNew, let onDeviceDetected { DispatchQueue.main.async { onDeviceDetected(key) } }
     }
 
-    /// - Parameter quiet: background work never shares a detection with a terminal or a user action:
-    ///   a quiet one gives up where the other would ask, and a terminal that got its "don't know"
-    ///   would treat a Windows host or a network device as a POSIX shell.
+    /// - Parameter quiet: background work never forces a terminal to accept its "don't know"
+    ///   (`nil`), which would misclassify a Windows host or network device as POSIX. However, a
+    ///   quiet probe safely shares an in-flight interactive probe, and an interactive probe reuses
+    ///   an in-flight quiet probe's definitive answer before running its own — eliminating duplicate
+    ///   first-connect SSH probes.
     func resolve(_ key: String, quiet: Bool = false, detect: @escaping @Sendable () async -> RemotePlatform?) async -> RemotePlatform {
-        let slot = quiet ? key + "\u{0}quiet" : key
-        let (known, task): (RemotePlatform?, Task<RemotePlatform?, Never>?) = lock.withLock {
-            if let known = platforms[key] { return (known, nil) }
-            if let running = pending[slot] { return (nil, running) }
-            let task = Task<RemotePlatform?, Never> { await detect() }
-            pending[slot] = task
-            return (nil, task)
+        let quietSlot = key + "\u{0}quiet"
+        let slot = quiet ? quietSlot : key
+        while true {
+            enum Action {
+                case known(RemotePlatform)
+                case wait(Task<RemotePlatform?, Never>, fallbackOnNil: Bool)
+                case run(Task<RemotePlatform?, Never>)
+            }
+            let action: Action = lock.withLock {
+                if let known = platforms[key] { return .known(known) }
+                if let running = pending[key] { return .wait(running, fallbackOnNil: false) }
+                if let runningQuiet = pending[quietSlot] {
+                    return .wait(runningQuiet, fallbackOnNil: !quiet)
+                }
+                let task = Task<RemotePlatform?, Never> { await detect() }
+                pending[slot] = task
+                return .run(task)
+            }
+            switch action {
+            case .known(let platform):
+                return platform
+            case .wait(let task, let fallbackOnNil):
+                if let value = await task.value { return value }
+                if !fallbackOnNil { return .posix }
+                // Quiet probe returned nil (e.g. refused auth): loop to run an interactive probe.
+            case .run(let task):
+                let value = await task.value
+                let isNew: Bool = lock.withLock {
+                    if pending[slot] == task { pending[slot] = nil }
+                    let isNew = value != nil && platforms[key] == nil
+                    // An unanswered probe (e.g. no connection) is not remembered, so it is tried again later.
+                    if let value { platforms[key] = value }
+                    return isNew
+                }
+                if isNew, let value, let onDetected { DispatchQueue.main.async { onDetected(key, value) } }
+                return value ?? .posix
+            }
         }
-        if let known { return known }
-        guard let task else { return .posix }
-        let value = await task.value
-        let isNew: Bool = lock.withLock {
-            pending[slot] = nil
-            let isNew = value != nil && platforms[key] == nil
-            // An unanswered probe (e.g. no connection) is not remembered, so it is tried again later.
-            if let value { platforms[key] = value }
-            return isNew
-        }
-        if isNew, let value, let onDetected { DispatchQueue.main.async { onDetected(key, value) } }
-        return value ?? .posix
     }
 }
 

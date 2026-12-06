@@ -28,6 +28,14 @@ public struct PasswordPrompt: Equatable, Sendable {
         self.text = text
     }
 
+    private static let sudoStandardRegex = try! NSRegularExpression(pattern: #"^\[sudo\] password for ([^:\s]+):$"#, options: [.caseInsensitive])
+    private static let sudoAnyRegex = try! NSRegularExpression(pattern: #"^\[sudo[^\]]*\] .*:$"#, options: [.caseInsensitive])
+    private static let sudoUserRegex = try! NSRegularExpression(pattern: #"\s(\S+):$"#, options: [.caseInsensitive])
+    private static let loginRegex = try! NSRegularExpression(pattern: #"^([^@\s]+)@([^'\s]+)'s password:$"#, options: [.caseInsensitive])
+    private static let passphraseRegex = try! NSRegularExpression(pattern: #"^Enter passphrase for (key )?'?[^']*'?:$"#, options: [.caseInsensitive])
+    private static let passwordForRegex = try! NSRegularExpression(pattern: #"^Password for '?([^'\s]+?)'?:$"#, options: [.caseInsensitive])
+    private static let genericRegex = try! NSRegularExpression(pattern: #"^(Enter )?(\S+ )?password:$"#, options: [.caseInsensitive])
+
     /// Recognizes a prompt from the last line of output (ANSI sequences already removed).
     public static func recognize(_ line: String) -> PasswordPrompt? {
         let text = line.trimmingCharacters(in: .whitespaces)
@@ -35,25 +43,25 @@ public struct PasswordPrompt: Equatable, Sendable {
         // Choosing a new password (passwd) is never filled from the keychain.
         let lower = text.lowercased()
         if ["new ", "retype", "confirm", "repeat", "again"].contains(where: lower.contains) { return nil }
-        func match(_ pattern: String) -> [String]? {
-            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        func match(_ re: NSRegularExpression) -> [String]? {
+            guard let m = re.firstMatch(in: text, range: range) else { return nil }
             return (0..<m.numberOfRanges).map { i in
                 Range(m.range(at: i), in: text).map { String(text[$0]) } ?? ""
             }
         }
-        if let m = match(#"^\[sudo\] password for ([^:\s]+):$"#) { return PasswordPrompt(kind: .sudo, user: m[1], text: text) }
+        if let m = match(sudoStandardRegex) { return PasswordPrompt(kind: .sudo, user: m[1], text: text) }
         // Localized or sudo-rs style prompts: "[sudo] Passwort für alice:", "[sudo: authenticate] Password:".
-        if match(#"^\[sudo[^\]]*\] .*:$"#) != nil {
-            let user = match(#"\s(\S+):$"#)?[1]
+        if sudoAnyRegex.firstMatch(in: text, range: range) != nil {
+            let user = match(sudoUserRegex)?[1]
             return PasswordPrompt(kind: .sudo, user: user?.lowercased() == "password" ? nil : user, text: text)
         }
-        if let m = match(#"^([^@\s]+)@([^'\s]+)'s password:$"#) {
+        if let m = match(loginRegex) {
             return PasswordPrompt(kind: .login, user: m[1], host: m[2], text: text)
         }
-        if match(#"^Enter passphrase for (key )?'?[^']*'?:$"#) != nil { return PasswordPrompt(kind: .passphrase, text: text) }
-        if let m = match(#"^Password for '?([^'\s]+?)'?:$"#) { return PasswordPrompt(kind: .generic, user: m[1], text: text) }
-        if match(#"^(Enter )?(\S+ )?password:$"#) != nil { return PasswordPrompt(kind: .generic, text: text) }
+        if passphraseRegex.firstMatch(in: text, range: range) != nil { return PasswordPrompt(kind: .passphrase, text: text) }
+        if let m = match(passwordForRegex) { return PasswordPrompt(kind: .generic, user: m[1], text: text) }
+        if genericRegex.firstMatch(in: text, range: range) != nil { return PasswordPrompt(kind: .generic, text: text) }
         return nil
     }
 }
@@ -79,10 +87,16 @@ public struct PasswordPromptDetector {
         }
         for scalar in String(decoding: rest, as: UTF8.self).unicodeScalars {
             if inEscape {
-                // CSI ends with a letter; OSC ends with BEL or ST (ESC \).
+                // CSI ends with a letter; OSC ends with BEL or ST (ESC \); nF escapes (ESC ( B) consume intermediate + final byte.
                 if escapeKind == nil {
-                    escapeKind = Character(scalar)
-                    if scalar != "[" && scalar != "]" { inEscape = false; escapeKind = nil }
+                    if scalar.value >= 0x20 && scalar.value <= 0x2f {
+                        escapeKind = "("
+                    } else {
+                        escapeKind = Character(scalar)
+                        if scalar != "[" && scalar != "]" { inEscape = false; escapeKind = nil }
+                    }
+                } else if escapeKind == "(" {
+                    if !(scalar.value >= 0x20 && scalar.value <= 0x2f) { inEscape = false; escapeKind = nil }
                 } else if escapeKind == "[" {
                     if scalar.value >= 0x40 && scalar.value <= 0x7e { inEscape = false; escapeKind = nil }
                 } else if scalar == "\u{07}" || scalar == "\\" {
@@ -104,5 +118,7 @@ public struct PasswordPromptDetector {
 
     public mutating func reset() {
         line = ""
+        inEscape = false
+        escapeKind = nil
     }
 }

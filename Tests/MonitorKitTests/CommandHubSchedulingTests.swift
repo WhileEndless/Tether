@@ -35,4 +35,16 @@ import SSHTransport
         hub.backgrounded = false
         try await Task.sleep(for: .milliseconds(30))
     }
+
+    @Test func localCommandProbeInspectsProcessWithoutSubprocesses() {
+        let myPid = Int(getpid())
+        let cmd = LocalCommandProbe.commandLine(pid: pid_t(myPid))
+        #expect(cmd != nil && !(cmd ?? "").isEmpty)
+        let event = LocalCommandProbe.watchEvent(forShellPid: myPid)
+        #expect(event != .gone)
+        let frames = LocalCommandProbe.sample(anchors: [.posix(pid: myPid)])
+        #expect(frames.count == 1)
+        #expect(frames[0].problem == nil && frames[0].shellPid == myPid)
+        #expect(LocalCommandProbe.watchEvent(forShellPid: 999_999) == .gone)
+    }
 }

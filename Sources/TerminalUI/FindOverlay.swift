@@ -67,6 +67,37 @@ final class FindOverlay {
         !current.isHidden || !(line.path?.isEmpty ?? true) || !(others.path?.isEmpty ?? true)
     }
 
+    private struct MarksKey: Equatable {
+        var show: Bool
+        var track: CGRect?
+        var lineCount: Int
+        var visibleLines: Int
+        var matchesCount: Int
+        var firstMatchRow: Int
+        var lastMatchRow: Int
+        var earlierCount: Int
+        var firstEarlier: CGFloat
+        var lastEarlier: CGFloat
+        var index: Int?
+        var currentEarlier: Int?
+        var firstRow: Int
+        var lineBefore: Double
+        var rowsPerLine: Double
+    }
+    private var lastMarksKey: MarksKey?
+    private struct CurrentBoxKey: Equatable {
+        var matchRow: Int
+        var segmentCount: Int
+        var size: CGSize
+        var fontName: String
+        var fontSize: CGFloat
+        var matchColor: FindHighlightColor
+        var scale: CGFloat
+        var appearanceName: NSAppearance.Name
+        var cellsText: String
+    }
+    private var lastCurrentBoxKey: CurrentBoxKey?
+
     /// Redraws for the matches and the current one (an index into `matches`).
     /// - Parameter text: the characters of a row's cells, for drawing the current match's text.
     /// `earlier`: where matches in the recording before memory are, as shares of the whole session
@@ -116,6 +147,7 @@ final class FindOverlay {
             others.fillColor = matchColor.withAlphaComponent(0.33).cgColor
 
             // The current match: a solid box per row with the text drawn again on top.
+            // Reuse existing MatchBoxLayers when only the scroll position changed.
             var boxes: [(CGRect, [(Int, String)])] = []
             if let m = currentMatch {
                 for s in m.segments {
@@ -133,56 +165,92 @@ final class FindOverlay {
                 current.shadowOpacity = 0.35
                 current.shadowRadius = 2
                 current.shadowOffset = CGSize(width: 0, height: -1)
-                let ink = matchColor.findTextColor
-                current.sublayers = boxes.map { r, cells in
-                    let l = MatchBoxLayer()
-                    l.frame = r.offsetBy(dx: -frame.minX, dy: -frame.minY).insetBy(dx: -2, dy: -1)
-                    l.cells = cells
-                    l.cellWidth = g.cell.width
-                    l.font = font
-                    l.fill = matchColor.cgColor
-                    l.ink = ink.cgColor
-                    l.contentsScale = scale
-                    l.setNeedsDisplay()
-                    return l
-                }
-            }
-
-            // Marks on the scroller: every match, and the current one wider.
-            let marksPath = CGMutablePath(), currentPath = CGMutablePath()
-            if style.showScrollerMarks, let track = g.scroller, g.lineCount > 0 {
-                let inset = track.insetBy(dx: 3, dy: 2)
-                // The same place the scroller's knob takes for that line (`HistoryScroller.markOffset`).
-                func y(line: Double) -> CGFloat {
-                    (track.maxY - HistoryScroller.markOffset(line: line, total: g.lineCount, visible: g.visibleLines,
-                                                             height: track.height)).rounded()
-                }
-                func y(_ row: Int) -> CGFloat { y(line: g.share(row: row) * Double(max(g.lineCount, 1))) }
-                var last = CGFloat.nan
-                for (i, m) in matches.enumerated() where i != index {
-                    let p = y(m.row)
-                    if p == last { continue }
-                    last = p
-                    marksPath.addRect(CGRect(x: inset.minX + 2, y: p - 1, width: max(inset.width - 4, 2), height: 2))
-                }
-                if let m = currentMatch {
-                    currentPath.addRoundedRect(in: CGRect(x: inset.minX, y: y(m.row) - 1.5, width: inset.width, height: 3),
-                                               cornerWidth: 1.5, cornerHeight: 1.5)
-                }
-                for (i, f) in earlier.enumerated() {
-                    let p = y(line: Double(f) * Double(max(g.lineCount, 1)))
-                    if i == currentEarlier {
-                        currentPath.addRoundedRect(in: CGRect(x: inset.minX, y: p - 1.5, width: inset.width, height: 3),
-                                                   cornerWidth: 1.5, cornerHeight: 1.5)
-                    } else if p != last {
-                        last = p
-                        marksPath.addRect(CGRect(x: inset.minX + 2, y: p - 1, width: max(inset.width - 4, 2), height: 2))
+                let cellsText = boxes.flatMap { $0.1.map(\.1) }.joined()
+                let boxKey = CurrentBoxKey(
+                    matchRow: currentMatch?.row ?? -1,
+                    segmentCount: boxes.count,
+                    size: frame.size,
+                    fontName: font.fontName,
+                    fontSize: font.pointSize,
+                    matchColor: style.matchColor,
+                    scale: scale,
+                    appearanceName: appearance.name,
+                    cellsText: cellsText
+                )
+                if boxKey != lastCurrentBoxKey || current.sublayers?.count != boxes.count {
+                    lastCurrentBoxKey = boxKey
+                    let ink = matchColor.findTextColor
+                    current.sublayers = boxes.map { r, cells in
+                        let l = MatchBoxLayer()
+                        l.frame = r.offsetBy(dx: -frame.minX, dy: -frame.minY).insetBy(dx: -2, dy: -1)
+                        l.cells = cells
+                        l.cellWidth = g.cell.width
+                        l.font = font
+                        l.fill = matchColor.cgColor
+                        l.ink = ink.cgColor
+                        l.contentsScale = scale
+                        l.setNeedsDisplay()
+                        return l
                     }
                 }
             }
-            marks.path = marksPath
+
+            // Marks on the scroller: cache across pure-scroll updates so wheel events do not
+            // rebuild up to 20,000 rectangles on every tick.
+            let marksKey = MarksKey(
+                show: style.showScrollerMarks,
+                track: g.scroller,
+                lineCount: g.lineCount,
+                visibleLines: g.visibleLines,
+                matchesCount: matches.count,
+                firstMatchRow: matches.first?.row ?? -1,
+                lastMatchRow: matches.last?.row ?? -1,
+                earlierCount: earlier.count,
+                firstEarlier: earlier.first ?? -1,
+                lastEarlier: earlier.last ?? -1,
+                index: index,
+                currentEarlier: currentEarlier,
+                firstRow: g.firstRow,
+                lineBefore: g.lineBefore,
+                rowsPerLine: g.rowsPerLine
+            )
+            if marksKey != lastMarksKey {
+                lastMarksKey = marksKey
+                let marksPath = CGMutablePath(), currentPath = CGMutablePath()
+                if style.showScrollerMarks, let track = g.scroller, g.lineCount > 0 {
+                    let inset = track.insetBy(dx: 3, dy: 2)
+                    // The same place the scroller's knob takes for that line (`HistoryScroller.markOffset`).
+                    func y(line: Double) -> CGFloat {
+                        (track.maxY - HistoryScroller.markOffset(line: line, total: g.lineCount, visible: g.visibleLines,
+                                                                 height: track.height)).rounded()
+                    }
+                    func y(_ row: Int) -> CGFloat { y(line: g.share(row: row) * Double(max(g.lineCount, 1))) }
+                    var last = CGFloat.nan
+                    for (i, m) in matches.enumerated() where i != index {
+                        let p = y(m.row)
+                        if p == last { continue }
+                        last = p
+                        marksPath.addRect(CGRect(x: inset.minX + 2, y: p - 1, width: max(inset.width - 4, 2), height: 2))
+                    }
+                    if let m = currentMatch {
+                        currentPath.addRoundedRect(in: CGRect(x: inset.minX, y: y(m.row) - 1.5, width: inset.width, height: 3),
+                                                   cornerWidth: 1.5, cornerHeight: 1.5)
+                    }
+                    for (i, f) in earlier.enumerated() {
+                        let p = y(line: Double(f) * Double(max(g.lineCount, 1)))
+                        if i == currentEarlier {
+                            currentPath.addRoundedRect(in: CGRect(x: inset.minX, y: p - 1.5, width: inset.width, height: 3),
+                                                       cornerWidth: 1.5, cornerHeight: 1.5)
+                        } else if p != last {
+                            last = p
+                            marksPath.addRect(CGRect(x: inset.minX + 2, y: p - 1, width: max(inset.width - 4, 2), height: 2))
+                        }
+                    }
+                }
+                marks.path = marksPath
+                currentMark.path = currentPath
+            }
             marks.fillColor = matchColor.withAlphaComponent(0.85).cgColor
-            currentMark.path = currentPath
             currentMark.fillColor = lineColor.cgColor
         }
     }

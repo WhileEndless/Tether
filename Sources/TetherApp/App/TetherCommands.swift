@@ -259,10 +259,14 @@ struct TetherCommands: Commands {
     }
 
     private func sendFind(_ action: NSTextFinder.Action) {
-        // A file manager's list (or a Files tab): its search field.
-        // (A terminal with the keyboard keeps its own find bar, also when no window state is known.)
-        if action == .showFindInterface, let key = NSApp.keyWindow,
-           FileListKeys.KeyView.find(in: key, terminalShown: active != nil || key.firstResponder is TetherTerminalView) { return }
+        guard !AppLock.shared.isLocked else { return }
+        // A file browser (Files tab, standalone Files window, or focused host Files panel):
+        // jump straight to its search field. (A terminal with the keyboard keeps its own find bar.)
+        if action == .showFindInterface, let key = NSApp.keyWindow {
+            let terminalShown = active != nil || key.firstResponder is TetherTerminalView
+            if FileBrowserFindHost.find(in: key, terminalShown: terminalShown)
+                || FileListKeys.KeyView.find(in: key, terminalShown: terminalShown) { return }
+        }
         // Terminals use Tether's find bar (match count, highlighted matches); other views
         // (transcripts) keep their own.
         if let id = active?.id, let view = TerminalRegistry.shared.existingView(for: id) {

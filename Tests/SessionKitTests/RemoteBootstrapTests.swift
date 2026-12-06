@@ -7,6 +7,9 @@ import TestSupport
     @Test func tmuxEnablesVisiblePanePassthroughForTerminalClipboard() {
         let command = RemoteBootstrap.command(mode: .tmux, sessionName: "tether-test", attachOnly: false)
         #expect(command.contains("set-option -p -t \"=$N:\" allow-passthrough on"))
+        #expect(command.contains("set-option -t \"=$N:\" allow-passthrough on"))
+        #expect(command.contains("set-option -t \"=$N:\" extended-keys on"))
+        #expect(command.contains("set-option -t \"=$N:\" extended-keys-format csi-u"))
         #expect(!command.contains("allow-passthrough all"))
     }
 

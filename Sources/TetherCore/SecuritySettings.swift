@@ -144,12 +144,15 @@ public struct SecuritySettings: Codable, Equatable, Sendable {
         case missing
         /// A copy exists but could not be read (the user denied access to an old-style copy).
         case unreadable
+        case unavailable
     }
 
     public static func pinned() -> Pin {
         switch Keychain.lookUpAttribute(service: service, account: account) {
         case .missing:
             return .missing
+        case .unavailable:
+            return .unavailable
         case .found(let value?):
             return (try? JSONDecoder().decode(SecuritySettings.self, from: value)).map(Pin.pinned) ?? .unreadable
         case .found(nil):

@@ -205,6 +205,7 @@ final class AppModel {
         forwards = ForwardManager { SSHOptions(settings: store.settings) }
         config = SSHConfigLibrary(mainURL: store.settings.resolvedSSHConfigURL)
         library = libraryStore.load() ?? HostLibrary()
+        store.onDidChange = { [weak self] in self?.scheduleSettingsChanged() }
 
         sessions.prepare = { session in
             // A launch can restore many tabs.  Constructing every AppKit terminal here makes
@@ -247,8 +248,15 @@ final class AppModel {
         }
         sessions.didRemove = { id in
             TerminalRegistry.shared.remove(id)
-            AppModel.shared.workspaces.sessionRemoved(id)
-            AppModel.shared.commandSessionRemoved(id)
+            let app = AppModel.shared
+            app.workspaces.sessionRemoved(id)
+            app.commandSessionRemoved(id)
+            app.terminalFind.removeValue(forKey: id)
+            app.terminalFindStep.removeValue(forKey: id)
+            app.uploadBatches.removeValue(forKey: id)
+            app.resolvedCredentials.removeValue(forKey: id)
+            app.lastFilled.removeValue(forKey: id)
+            app.autoFilled.removeValue(forKey: id)
         }
 
         // A window coming back (unhidden, un-minimized, the app brought forward) can put a waiting
@@ -547,10 +555,29 @@ final class AppModel {
         libraryStore.saveSoon(library)
     }
 
-    func reloadConfig() {
-        config = SSHConfigLibrary(mainURL: settings.resolvedSSHConfigURL)
-        watchConfigFile()
-        configChanged()
+    @ObservationIgnored private var configRevision = 0
+    @ObservationIgnored private var configRead: Task<Void, Never>?
+    @discardableResult
+    func reloadConfig() -> Task<Void, Never> {
+        configRevision += 1
+        let revision = configRevision
+        let url = settings.resolvedSSHConfigURL
+        let old = config
+        configRead?.cancel()
+        let read = Task {
+            let loaded = await Task.detached {
+                guard old.mainURL == url else { return SSHConfigLibrary(mainURL: url) }
+                var next = old
+                next.reload()
+                return next
+            }.value
+            guard !Task.isCancelled, revision == configRevision, url == settings.resolvedSSHConfigURL else { return }
+            config = loaded
+            watchConfigFile()
+            configChanged()
+        }
+        configRead = read
+        return read
     }
 
     /// Hosts may point elsewhere now (HostName, Port, User, ProxyJump): which connection each one
@@ -565,9 +592,14 @@ final class AppModel {
 
     /// Applies a change to the ssh config and reloads it.
     func editConfig(alias: String?, _ change: (inout SSHConfigDocument) throws -> Void) throws {
+        guard config.mainURL == settings.resolvedSSHConfigURL else {
+            throw NSError(domain: "Tether.SSHConfig", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "The selected SSH config is still loading. Try saving again once its hosts appear."
+            ])
+        }
         try config.edit(alias: alias, backupDirectory: configBackupDirectory, change)
-        config.reload()
         configChanged()
+        reloadConfig()
     }
 
     func removeHost(_ alias: String) throws {
@@ -618,9 +650,7 @@ final class AppModel {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                 guard let self, self.configWatcher == nil else { return }
                 if FileManager.default.fileExists(atPath: url.path) {
-                    self.config.reload()
-                    self.configChanged()
-                    self.watchConfigFile()
+                    self.reloadConfig()
                 } else {
                     self.watchConfigFile()
                 }
@@ -630,8 +660,7 @@ final class AppModel {
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
         source.setEventHandler { [weak self] in
             guard let self else { return }
-            self.config.reload()
-            self.configChanged()
+            self.reloadConfig()
             // Atomic saves replace the file; re-arm the watcher on the new inode.
             if source.data.contains(.rename) || source.data.contains(.delete) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.watchConfigFile() }
@@ -677,8 +706,8 @@ final class AppModel {
             MainActor.assumeIsolated {
                 let model = AppModel.shared
                 model.isAsleep = true
-                // Whatever waits to be written goes now (the Mac may not wake).
-                DeferredWrites.shared.flush()
+                // Whatever waits to be written goes now (the Mac may not wake), without blocking `@MainActor`.
+                Task.detached(priority: .userInitiated) { DeferredWrites.shared.flush() }
                 for m in model.monitors.values { m.paused = true }
                 for h in model.commandHubs.values { h.stop() }
             }
@@ -736,6 +765,11 @@ final class AppModel {
         }
     }
 
+    /// Existing monitor for `target`, without eagerly allocating one (used by sidebar rows).
+    func existingMonitor(for target: ConnectionTarget) -> RemoteMonitor? {
+        monitors[target.key]
+    }
+
     func monitor(for target: ConnectionTarget) -> RemoteMonitor {
         if let m = monitors[target.key] { return m }
         let m = RemoteMonitor(executor: executor(for: target))
@@ -753,12 +787,15 @@ final class AppModel {
         let followStatus = isEnabled(.agentStatus, for: target)
         for s in sessions.sessions(for: target.key) where s.persistence == .tmux {
             let pane = entries.first { $0.kind == .tmux && $0.name == s.descriptor.remoteSessionName }?.activePane
-            let title = settings.tabTitleFromAgent ? pane?.agent?.label(fallbackTitle: pane?.title ?? "") : nil
+            let fallbackTitle = (pane?.title.isEmpty == false ? pane?.title : nil) ?? s.remoteTitle
+            let title = settings.tabTitleFromAgent ? pane?.agent?.label(fallbackTitle: fallbackTitle) : nil
             if s.agentTitle != title { s.agentTitle = title }
             // The agent's own status file says when it waits (plan approval, a question, a permission).
             if let agent = pane?.agent {
                 if followStatus {
-                    s.agentReported(kind: agent.agentKind, activity: agent.activity, at: agent.statusUpdatedAt ?? Date())
+                    s.agentReported(kind: agent.agentKind, activity: agent.activity,
+                                    at: agent.statusUpdatedAt ?? Date(),
+                                    authoritative: agent.hasExplicitStatus)
                 }
             } else if s.agent != nil, s.persistence == .tmux, pane != nil {
                 s.agentEnded()
@@ -1111,7 +1148,25 @@ final class AppModel {
 
     // MARK: Settings side effects
 
+    @ObservationIgnored private var settingsChangeScheduled = false
+    @ObservationIgnored private var lastAppliedSettings: AppSettings?
+
+    /// Coalesces rapid multi-property mutations (e.g. `adjustFont`) and avoids running once per
+    /// open window when `SettingsStore.settings` changes.
+    func scheduleSettingsChanged() {
+        guard !settingsChangeScheduled else { return }
+        settingsChangeScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.settingsChangeScheduled = false
+            self.settingsChanged()
+        }
+    }
+
     func settingsChanged() {
+        let current = settings
+        if lastAppliedSettings == current { return }
+        lastAppliedSettings = current
         applyAppearance()
         // A setting that decides sign-ins or connections changed: noted (an event after it reads
         // in its light).

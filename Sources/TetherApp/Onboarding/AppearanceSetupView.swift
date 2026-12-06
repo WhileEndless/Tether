@@ -37,7 +37,6 @@ struct AppearanceSetupView: View {
         .frame(width: 720, height: 640)
         .background(.background)
         .animation(.smooth(duration: 0.25), value: step)
-        .onChange(of: model.settings) { _, _ in model.settingsChanged() }
         // Seen once is enough, also when every default was kept.
         .onDisappear { store.save() }
     }

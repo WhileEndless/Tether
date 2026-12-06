@@ -44,7 +44,12 @@ public final class TerminalSession: Identifiable {
     public let id: UUID
     public var descriptor: SessionDescriptor
     public private(set) var phase: SessionPhase = .connecting {
-        didSet { if phase != oldValue { onStateChange?(self) } }
+        didSet {
+            if phase != oldValue {
+                if !phase.isOnline { heldCheck = nil }
+                onStateChange?(self)
+            }
+        }
     }
     public private(set) var persistence: ActivePersistence = .unknown {
         didSet { if persistence != oldValue { applyRecordingInterval() } }
@@ -96,10 +101,12 @@ public final class TerminalSession: Identifiable {
                       !RecordingCrypto.encryptNew || RecordingCrypto.isEncrypted(url),
                       let recorder = SessionRecorder(existing: url, key: key) else { return nil }
                 // The output it holds, to tell whether the tail shown is all of it.
-                let length = recorder.flushedLength()
+                // Use `initialLength` directly so tab restoration does not wait on `queue.sync`
+                // behind the background `RecordingIndex.build` pass.
+                let length = recorder.initialLength
                 return (recorder, RecordingReader.tail(of: url, lines: 2_000, key: key), length)
             }
-            if let self, let (recorder, tail, length) = opened, self.recorder == nil, !phase.isDead {
+            if let self, let (recorder, tail, length) = opened, self.recorder == nil, !phase.isDead, !intentionalStop {
                 self.recorder = recorder
                 continuedRecording = true
                 applyRecordingInterval()
@@ -143,17 +150,18 @@ public final class TerminalSession: Identifiable {
             // synchronously just to receive it.
             appendEarlierOutput(Array("\u{1b}[0m".utf8) + bytes
                 + Array(("\u{1b}[0m\u{1b}7\u{1b}[r\u{1b}8\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1005l"
-                    + "\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?2004l\u{1b}[?1l\u{1b}>\u{1b}[?25h\u{1b}[?7h\u{1b}(B\u{1b})B\u{0f}").utf8))
+                    + "\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1016l\u{1b}[?2004l\u{1b}[?2026l\u{1b}[=0;1u\u{1b}[?1l\u{1b}>\u{1b}[?25h\u{1b}[?7h\u{1b}(B\u{1b})B\u{0f}").utf8))
             fedAnything = true
             return
         }
         sink.showEarlierOutput(Array("\u{1b}[0m".utf8)[...] + bytes[...])
         if sink.screenTail(maxRows: 1) == nil { sink.showEarlierOutput(Array("\u{1b}[?1049l".utf8)[...]) }
         // Modes a program had set then are not in force now (the server says what is, on re-attach):
-        // mouse reports, bracketed paste, application keys, a scroll region, line-drawing characters,
-        // a hidden cursor. The scroll region is reset without moving the cursor.
+        // mouse reports, bracketed paste, synchronized output, kitty keyboard flags, application
+        // keys, a scroll region, line-drawing characters, a hidden cursor. The scroll region is
+        // reset without moving the cursor.
         sink.showEarlierOutput(Array(("\u{1b}[0m\u{1b}7\u{1b}[r\u{1b}8\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1005l"
-            + "\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?2004l\u{1b}[?1l\u{1b}>\u{1b}[?25h\u{1b}[?7h\u{1b}(B\u{1b})B\u{0f}").utf8)[...])
+            + "\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1016l\u{1b}[?2004l\u{1b}[?2026l\u{1b}[=0;1u\u{1b}[?1l\u{1b}>\u{1b}[?25h\u{1b}[?7h\u{1b}(B\u{1b})B\u{0f}").utf8)[...])
         fedAnything = true
     }
 
@@ -207,6 +215,8 @@ public final class TerminalSession: Identifiable {
                 // wait for an answer, and ours (typed into the pane a round trip later) would be
                 // echoed as text. There the agent's status is read on the host instead.
                 if agentStatusEnabled, tmux == nil { send(ProgramStatus.reply[...]) }
+            } else if status.isClear {
+                agentEnded()
             } else if case .update(_, _, _, let app) = status, let activity = status.activity {
                 let kind = app.flatMap { AgentKind(program: $0) } ?? agent?.kind ?? foregroundName.flatMap { AgentKind(program: $0) } ?? .other
                 agentReported(kind: kind, activity: activity, at: Date())
@@ -225,18 +235,63 @@ public final class TerminalSession: Identifiable {
     /// How long without output before `outputActive` goes back to false (Settings ▸ Tabs).
     @ObservationIgnored public var outputQuietDelay: TimeInterval = 3
     @ObservationIgnored private var lastOutputAt = Date.distantPast
-    @ObservationIgnored private(set) var lastInputAt = Date.distantPast
+    @ObservationIgnored public private(set) var lastInputAt = Date.distantPast
+    /// When visible (non-control) output last arrived from the terminal.
+    @ObservationIgnored public private(set) var lastVisibleOutputAt = Date.distantPast
     @ObservationIgnored private var quietCheck: DispatchWorkItem?
     @ObservationIgnored private var passthrough = TmuxPassthrough()
 
     private func noteOutput() {
         guard progress == nil, phase.isOnline else { return }
         let now = Date()
+        lastVisibleOutputAt = now
         guard now.timeIntervalSince(lastInputAt) > 0.15 else { return }       // the echo of typing
         lastOutputAt = now
         if !outputActive { outputActive = true }
         guard quietCheck == nil else { return }                              // one check at a time
         scheduleQuietCheck(after: outputQuietDelay)
+    }
+
+    /// True when `bytes` contains at least one printable character outside terminal escape sequences.
+    /// Pure control chunks (OSC 7501 status updates, OSC 9;4 clears, cursor visibility toggles,
+    /// mode queries, empty synchronized-output frames) do not count as active terminal output.
+    static func hasVisibleOutput(_ bytes: [UInt8]) -> Bool {
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            let b = bytes[i]
+            if b == 0x1b {
+                i += 1
+                guard i < n else { return false }
+                let next = bytes[i]
+                i += 1
+                if next == 0x5b { // CSI
+                    while i < n {
+                        let c = bytes[i]
+                        i += 1
+                        if c >= 0x40 && c <= 0x7e { break }
+                    }
+                } else if next == 0x5d || next == 0x50 || next == 0x5f || next == 0x58 || next == 0x5e {
+                    // OSC / DCS / APC / SOS / PM
+                    while i < n {
+                        let c = bytes[i]
+                        i += 1
+                        if c == 0x07 { break }
+                        if c == 0x1b, i < n, bytes[i] == 0x5c { i += 1; break }
+                    }
+                } else if next >= 0x20 && next <= 0x2f {
+                    while i < n {
+                        let c = bytes[i]
+                        i += 1
+                        if c >= 0x30 && c <= 0x7e { break }
+                    }
+                }
+                continue
+            }
+            if b >= 0x20 && b != 0x7f { return true }
+            i += 1
+        }
+        return false
     }
 
     private func scheduleQuietCheck(after delay: TimeInterval) {
@@ -263,6 +318,9 @@ public final class TerminalSession: Identifiable {
     public private(set) var agent: AgentState?
     /// The time of the newest report, also when it changed nothing shown (not observed).
     @ObservationIgnored private var agentUpdatedQuietly = Date.distantPast
+    /// True when `agent` came from an authoritative source (OSC 7501 or the agent's own status file),
+    /// so a status-less tmux presence poll (`found` / `.active`) does not downgrade it.
+    @ObservationIgnored private var agentAuthoritative = false
     /// Whether agents' status is followed (Settings ▸ Monitoring and the host's choice; set by the app).
     @ObservationIgnored public var agentStatusEnabled = true
     /// Whether an agent waiting for the user, or finishing, marks the tab and notifies (Settings).
@@ -271,7 +329,8 @@ public final class TerminalSession: Identifiable {
 
     /// An agent's status, from any source. Older than what is known: ignored. Going into
     /// "waiting" marks the tab and notifies once.
-    public func agentReported(kind: AgentKind, activity: AgentActivity, at date: Date) {
+    public func agentReported(kind: AgentKind, activity: AgentActivity, at date: Date, authoritative: Bool = true) {
+        if !authoritative, let current = agent, current.kind == kind, agentAuthoritative { return }
         if agent != nil, agentUpdatedQuietly > date { return }
         let before = agent?.activity
         // Only what is shown (the agent and its state) is published: a newer report saying the same
@@ -282,14 +341,26 @@ public final class TerminalSession: Identifiable {
             agent = AgentState(kind: kind, activity: activity, updated: date)
             agentUpdatedQuietly = date
         }
+        agentAuthoritative = authoritative
+        // An explicit non-working transition ends any lingering output-activity glow immediately.
+        if authoritative {
+            switch activity {
+            case .idle, .done, .waiting:
+                quietCheck?.cancel()
+                quietCheck = nil
+                if outputActive { outputActive = false }
+            case .working, .active:
+                break
+            }
+        }
         // A wait that began before Tether started (a tab brought back after a relaunch) was told
         // about then: shown on the tab, not notified again.
         if before == nil, restoredFromDisk, date < Self.launchedAt { return }
         switch activity {
         case .waiting(let why) where !(before?.isWaiting ?? false) && notifyAgentWaiting:
-            raiseAttention(.message(TerminalNotification(title: kind.title, body: "\(kind.title) \(why)")))
+            raiseAttention(.message(TerminalNotification(title: kind.title, body: "\(kind.title) \(why)", fromAgent: true)))
         case .done where before == .working && notifyAgentDone:
-            raiseAttention(.message(TerminalNotification(title: kind.title, body: "\(kind.title) is done")))
+            raiseAttention(.message(TerminalNotification(title: kind.title, body: "\(kind.title) is done", fromAgent: true)))
         default:
             break
         }
@@ -300,6 +371,7 @@ public final class TerminalSession: Identifiable {
 
     /// No agent runs in the terminal any more.
     public func agentEnded() {
+        agentAuthoritative = false
         if agent != nil { agent = nil }
     }
 
@@ -408,10 +480,39 @@ public final class TerminalSession: Identifiable {
         return await withCheckedContinuation { done in recorder.snapshot { done.resume(returning: $0) } }
     }
 
+    /// Markers queued while the recorded stream is mid-escape or mid-UTF-8 character, flushed as
+    /// soon as the stream reaches a safe boundary so markers never split SGR/CSI/UTF-8 bytes.
+    @ObservationIgnored private var pendingRecordingMarkers: [PendingRecordingMarker] = []
+    private enum PendingRecordingMarker {
+        case raw([UInt8])
+        case command(Date, Int?, Int)
+    }
+
+    private func appendRecordingMarker(_ bytes: [UInt8]) {
+        guard let recorder else { return }
+        if recordedEscapes.isInside {
+            pendingRecordingMarkers.append(.raw(bytes))
+        } else {
+            recorder.append(bytes)
+        }
+    }
+
+    private func flushPendingRecordingMarkers(to recorder: SessionRecorder) {
+        guard !pendingRecordingMarkers.isEmpty, !recordedEscapes.isInside else { return }
+        let markers = pendingRecordingMarkers
+        pendingRecordingMarkers.removeAll(keepingCapacity: true)
+        for m in markers {
+            switch m {
+            case .raw(let bytes): recorder.append(bytes)
+            case .command(let time, let column, let up): recorder.markCommand(at: time, column: column, up: up)
+            }
+        }
+    }
+
     /// Ctrl+L was typed: noted in the recording (invisibly), so what was on screen before the clear
     /// that follows is kept when the recording is shown again, as it was in the terminal.
     public func noteClearTyped() {
-        recorder?.append(ScrollbackRule.typedMarker)
+        appendRecordingMarker(ScrollbackRule.typedMarker)
     }
 
     /// The user ran a command (Return at a prompt): its place and time go into the recording.
@@ -421,7 +522,11 @@ public final class TerminalSession: Identifiable {
     public func noteCommand(column: Int? = nil, up: Int = 0) -> Date? {
         guard let recorder else { return nil }
         let time = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 * 1000).rounded() / 1000)
-        recorder.markCommand(at: time, column: column, up: up)
+        if recordedEscapes.isInside {
+            pendingRecordingMarkers.append(.command(time, column, up))
+        } else {
+            recorder.markCommand(at: time, column: column, up: up)
+        }
         // Only tmux gives output back after a crash: elsewhere a command's output is written soon.
         if persistence != .tmux { recorder.writeSoon(within: 5) }
         return time
@@ -439,6 +544,14 @@ public final class TerminalSession: Identifiable {
     /// The recording and how much output it holds right now (everything shown so far).
     public func recordingSnapshot() -> (url: URL, length: Int)? {
         recorder.map { ($0.url, $0.flushedLength()) }
+    }
+
+    /// Enqueues the byte boundary immediately, before later terminal output.
+    public func withRecordingLength(_ read: @escaping @Sendable (URL, Int) -> Void) -> Bool {
+        guard let recorder else { return false }
+        let url = recorder.url
+        recorder.flush { length in read(url, length) }
+        return true
     }
 
     /// Called whenever the session ends, archived or not.
@@ -493,6 +606,44 @@ public final class TerminalSession: Identifiable {
         default: return nil
         }
     }
+
+    /// Checks multiple tmux sessions on the same server in one SSH command (quietly, no sign-in
+    /// prompt). Returns a map of session name → `true` (present) / `false` (gone), or `nil` when
+    /// the server could not be asked.
+    static func remoteTmuxSessionsStillThere(names: [String], target: ConnectionTarget, options: SSHOptions) async -> [String: Bool]? {
+        guard !names.isEmpty, !target.isLocal else { return nil }
+        let r = await RemoteExecutor(target: target, options: options)
+            .run(RemoteScript(tmuxSessionsThere), arguments: names, timeout: 15, purpose: "monitor",
+                 maxOutput: 64 << 10)
+        guard !r.timedOut, r.status == 0 else { return nil }
+        var present: Set<String> = []
+        for line in r.output.split(whereSeparator: \.isNewline) {
+            present.insert(String(line))
+        }
+        var result: [String: Bool] = [:]
+        for name in names { result[name] = present.contains(name) }
+        return result
+    }
+
+    /// Exit 0 with one active session name per line (possibly empty when no tmux server runs);
+    /// exit 2 when tmux could not be asked (missing binary, unreachable socket with running server).
+    nonisolated static let tmuxSessionsThere = #"""
+export LC_ALL=C
+command -v tmux >/dev/null 2>&1 || exit 2
+out=$(tmux list-sessions -F '#{session_name}' 2>&1)
+st=$?
+if [ "$st" -eq 0 ]; then
+  printf '%s\n' "$out"
+  exit 0
+fi
+case $out in
+  *"no server running"*|*"error connecting to"*"No such file or directory"*) ;;
+  *) exit 2 ;;
+esac
+procs=$(ps -o comm= -u "$(id -u)" 2>/dev/null) || exit 2
+printf '%s\n' "$procs" | grep tmux | grep -qv 'tmux: client' && exit 2
+exit 0
+"""#
 
     /// Exit 0: the session is there; 1: the server answered and it is not (no tmux server runs, or
     /// it runs without it); anything else: could not tell (no tmux on the PATH, a socket that
@@ -663,13 +814,15 @@ exit 1
         // Held for a session that comes back (tmux, screen), or — before a new tab's first shell is
         // there — for whatever it turns out to be.
         let firstConnect = !wasOnline && phase == .connecting
-        guard passwordPrompt == nil, persistence == .tmux || persistence == .screen || firstConnect,
-              heldInput.count + bytes.count <= Self.heldInputLimit else { NSSound.beep(); return }
+        guard passwordPrompt == nil, persistence == .tmux || persistence == .screen || firstConnect else { NSSound.beep(); return }
+        guard heldInput.count + bytes.count <= Self.heldInputLimit else { heldInputOverflow = true; NSSound.beep(); return }
         if heldInput.isEmpty { heldSince = Date(); heldForFirstShell = firstConnect; heldForCommand = activity?.command }
         heldInput.append(contentsOf: bytes)
     }
 
     public func discardHeldInput() {
+        heldCheck = nil
+        heldInputOverflow = false
         heldInput = []
         heldSince = nil
         heldForFirstShell = false
@@ -715,7 +868,8 @@ exit 1
 
     /// The tab is online again: back in the same session (tmux/screen) — held input goes now, or is
     /// asked about when it waited long; a new shell gets none of it.
-    @ObservationIgnored private var checkingHeldInput = false
+    @ObservationIgnored private var heldCheck: UUID?
+    public private(set) var heldInputOverflow = false
 
     private func deliverHeldInput() {
         guard !heldInput.isEmpty else { return }
@@ -731,18 +885,23 @@ exit 1
         // A Return in it, and another program in front now than when it was typed (a prompt that
         // timed out, a program that ended): what it would run is not what it was typed for — asked
         // about. The same program in front: sent, as typed.
-        guard heldInput.contains(0x0d), !heldForFirstShell, let typedFor = heldForCommand, persistence == .tmux else {
+        guard heldInput.contains(0x0d) || heldInput.contains(0x0a), !heldForFirstShell else {
             sendHeldInput()
             return
         }
+        guard persistence == .tmux, let typedFor = heldForCommand, !typedFor.isEmpty else {
+            heldInputNeedsConfirmation = true
+            return
+        }
         // Keys typed during that one question wait behind what is held (never ahead of it).
-        checkingHeldInput = true
+        let check = UUID()
+        heldCheck = check
         Task { [weak self] in
             let now = await self?.foregroundCommand()
-            self?.checkingHeldInput = false
-            guard let self, !self.heldInput.isEmpty, self.phase.isOnline else { return }
-            if let now, !now.isEmpty, now != typedFor {
-                ConnectionLog.shared.info("Text typed while away waits for you: another program is in front now", .tab,
+            guard let self, self.heldCheck == check, !self.heldInput.isEmpty, self.phase.isOnline else { return }
+            self.heldCheck = nil
+            if now != typedFor || now?.isEmpty != false {
+                ConnectionLog.shared.info("Text typed while away waits for you: the original program could not be confirmed", .tab,
                                           host: self.descriptor.target.key, tab: self.logTab)
                 self.heldInputNeedsConfirmation = true
             } else {
@@ -840,6 +999,8 @@ exit 1
     @ObservationIgnored private var fedAnything = false
     @ObservationIgnored private var titleFilter = TitleSequenceFilter()
     @ObservationIgnored private var activityTask: Task<Void, Never>?
+    @ObservationIgnored private var activityNap: Task<Void, Never>?
+    @ObservationIgnored private var activityInterval: Double = 2
 
     public init(descriptor: SessionDescriptor, configuration: @escaping () -> SessionConfiguration) {
         id = descriptor.id
@@ -867,8 +1028,8 @@ exit 1
               let tty = await tmuxQuery("#{pane_tty}"), !tty.isEmpty else { return nil }
         let name = tty.hasPrefix("/dev/") ? String(tty.dropFirst(5)) : tty
         let executor = RemoteExecutor(target: descriptor.target, options: sshOptions(configurationProvider()))
-        let r = await executor.run(script: #"ps -t "$1" -o stat=,ruser=,args= 2>/dev/null"#, arguments: [name], timeout: 5, purpose: "monitor")
-        guard r.succeeded, let found = ForegroundProcess.parse(ps: r.output, command: command) else { return nil }
+        let r = await executor.run(script: #"ps -t "$1" -o stat=,ruser=,euser=,args= 2>/dev/null"#, arguments: [name], timeout: 5, purpose: "monitor")
+        guard r.succeeded, let found = ForegroundProcess.parseWithEffectiveUser(ps: r.output, command: command) else { return nil }
         return found
     }
 
@@ -878,6 +1039,7 @@ exit 1
         guard phase.isOnline else { return nil }
         switch persistence {
         case .tmux:
+            if let pid = tmux?.cachedPanePID, pid > 0 { return .posix(pid: pid) }
             return await tmuxQuery("#{pane_pid}").flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }.map { .posix(pid: $0) }
         case .screen:
             return .screen(session: descriptor.remoteSessionName)
@@ -1026,9 +1188,18 @@ exit 1
             passwordPrompt = nil
             promptDetector.reset()
         }
+        // Wake a backed-off idle activity poll when the user submits a command so tab titles update fast.
+        if activityInterval > 2.5, bytes.contains(0x0d) || bytes.contains(0x0a) {
+            activityNap?.cancel()
+        }
         switch phase {
         case .online:
-            if checkingHeldInput, heldInput.count + bytes.count <= Self.heldInputLimit { heldInput.append(contentsOf: bytes); return }
+            if heldCheck != nil || heldInputNeedsConfirmation {
+                if bytes.contains(0x03) { discardHeldInput(); return }
+                guard heldInput.count + bytes.count <= Self.heldInputLimit else { heldInputOverflow = true; NSSound.beep(); return }
+                heldInput.append(contentsOf: bytes)
+                return
+            }
             if let tmux { tmux.sendInput(bytes, byUser: true) } else { process?.send(data: bytes) }
         case .connecting:
             // Something on the server asks in the terminal (a question before the shell, a password
@@ -1045,6 +1216,21 @@ exit 1
         case .suspended, .dead:
             NSSound.beep()
         }
+    }
+
+    /// Sends a secret (a saved or entered password) directly to an online session.
+    /// Never buffers into `heldInput` (whose preview is shown on screen) and fails closed if the
+    /// session is offline or waiting on held-input confirmation.
+    @discardableResult
+    public func sendSecret(_ bytes: ArraySlice<UInt8>) -> Bool {
+        guard phase.isOnline, heldCheck == nil, !heldInputNeedsConfirmation else { return false }
+        lastInputAt = Date()
+        if passwordPrompt != nil {
+            passwordPrompt = nil
+            promptDetector.reset()
+        }
+        if let tmux { tmux.sendInput(bytes, byUser: true) } else { process?.send(data: bytes) }
+        return true
     }
 
     /// What the terminal sends by itself (focus and mouse reports, answers to a program's queries):
@@ -1421,9 +1607,7 @@ exit 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { process?.terminate() }
         // Nothing was done in it: keep no recording, only the fact that it was opened.
         if wasOnline && isUnused {
-            recorder?.discard()
-            recorder = nil
-            finish(reason: "Opened — closed without running anything", archive: true)
+            finish(reason: "Opened — closed without running anything", archive: true, discardRecording: true)
             return
         }
         finish(reason: killRemote ? "Closed by user" : "Detached by user", archive: wasOnline)
@@ -1465,6 +1649,14 @@ exit 1
     public func finishAbandon() {
         process?.terminate()
         recorder?.close()
+    }
+
+    func finishAbandonForQuit() async {
+        process?.terminate()
+        guard let recorder else { return }
+        await withCheckedContinuation { done in
+            recorder.closeInBackground { done.resume() }
+        }
     }
 
     /// `tmux kill-session` / `screen -X quit` for this private tab's own session, fire and forget.
@@ -1640,6 +1832,10 @@ exit 1
     /// session if it had one, instead of starting a new session.
     public func retryAfterFailure() {
         guard phase.isDead, endedByConnectionFailure else { return }
+        if let finishing = Self.finalizations[id] {
+            Task { await finishing.value; retryAfterFailure() }
+            return
+        }
         endedByConnectionFailure = false
         endedAt = nil
         recorder = nil      // the old one was closed; a new recording starts
@@ -2002,14 +2198,17 @@ exit 1
             driver.display = { [weak self] bytes in self?.display(bytes) }
             driver.refresh = { [weak self] bytes in self?.deliverOutput(bytes) }
             driver.size = { [weak self] in self?.realSize }
-            driver.screenTail = { [weak self] in
-                guard let sink = self?.sink, let tail = sink.screenTail(maxRows: 16) else { return nil }
-                // Lines only Tether wrote ("── Connection lost ──", "[Tether] …"): never on the server.
-                var lines = tail.lines, lastRow = tail.lastRow
-                while let last = lines.last, last.isEmpty || HistoryCatchUp.isTetherLine(last) { lines.removeLast(); lastRow -= 1 }
-                lines = Array(lines.filter { !HistoryCatchUp.isTetherLine($0) }.suffix(12))
-                guard lines.contains(where: { !$0.isEmpty }) else { return nil }
-                return HistoryCatchUp.Anchor(lines: lines, lastRow: lastRow, cursorRow: sink.screenCursorRow())
+            driver.screenTail = { [weak self, weak driver] reply in
+                guard let sink = self?.sink else { reply(nil); return }
+                sink.afterPendingOutput { [weak self, weak sink, weak driver] active in
+                    guard let driver, self?.tmux === driver else { return }
+                    guard active, let sink, let tail = sink.screenTail(maxRows: 16) else { reply(nil); return }
+                    var lines = tail.lines, lastRow = tail.lastRow
+                    while let last = lines.last, last.isEmpty || HistoryCatchUp.isTetherLine(last) { lines.removeLast(); lastRow -= 1 }
+                    lines = Array(lines.filter { !HistoryCatchUp.isTetherLine($0) }.suffix(12))
+                    guard lines.contains(where: { !$0.isEmpty }) else { reply(nil); return }
+                    reply(HistoryCatchUp.Anchor(lines: lines, lastRow: lastRow, cursorRow: sink.screenCursorRow()))
+                }
             }
             driver.localOnAlternateScreen = { [weak self] in
                 guard let sink = self?.sink else { return false }
@@ -2024,7 +2223,7 @@ exit 1
             driver.willRedraw = { [weak self] in
                 // Noted in the recording as well: shown again, it keeps that screen too.
                 self?.sink?.screenWillBeRedrawn()
-                self?.recorder?.append(ScrollbackRule.typedMarker)
+                self?.appendRecordingMarker(ScrollbackRule.typedMarker)
             }
             driver.note = { [weak self] message in
                 guard let self else { return }
@@ -2379,7 +2578,12 @@ exit 1
         }
     }
 
-    private func finish(reason: String, archive: Bool) {
+    private static var finalizations: [UUID: Task<Void, Never>] = [:]
+    public static func finishPendingRecordings() async {
+        while let task = finalizations.values.first { await task.value }
+    }
+
+    private func finish(reason: String, archive: Bool, discardRecording: Bool = false) {
         releaseGate()
         discardHeldInput()
         guard !phase.isDead else { return }
@@ -2390,7 +2594,22 @@ exit 1
         let sentence = reason.hasSuffix(".") ? reason : reason + "."
         let notice = "\r\n\u{1b}[2m[Tether] \(sentence) This session is now read-only.\u{1b}[0m\r\n"
         display(Array(notice.utf8))
-        recorder?.close()
+        if let ending = recorder {
+            if discardRecording { recorder = nil }
+            let (closed, signal) = AsyncStream<Void>.makeStream()
+            ending.closeInBackground(discard: discardRecording) { signal.finish() }
+            let task = Task { @MainActor in
+                for await _ in closed {}
+                Self.finalizations[id] = nil
+                notifyEnded(archive: archive)
+            }
+            Self.finalizations[id] = task
+        } else {
+            notifyEnded(archive: archive)
+        }
+    }
+
+    private func notifyEnded(archive: Bool) {
         // A recording continued from an earlier run holds that run's output: it is kept in the
         // archive even when this run never got online.
         if archive || continuedRecording { onDeath?(self) }
@@ -2409,6 +2628,7 @@ exit 1
     /// starts the clock again, and a tab is let go only when two checks in a row find it silent.
     private func startActivityPolling() {
         activityTask?.cancel()
+        activityNap?.cancel()
         let timeout = configurationProvider().stallTimeout
         activityTask = Task { [weak self] in
             var lastCheck = ProcessInfo.processInfo.systemUptime
@@ -2445,10 +2665,32 @@ exit 1
                     await self.measureLatencyOutOfBand()
                     lastCheck = ProcessInfo.processInfo.systemUptime
                 }
-                // A tab not on screen asks half as often (its marks may lag a little); still well
-                // within the stall timeout, so a dead connection is noticed as before.
-                interval = self.tmux == nil ? 10 : (suspect ? 1 : self.isOnScreen ? 2 : min(4, max(2, timeout * 0.66)))
-                try? await Task.sleep(for: .seconds(interval))
+                // Adaptive idle cadence: stay fast (2 s) while typing/outputting, then relax when
+                // completely idle while remaining safely under `stallTimeout` for remote sessions.
+                let nowDate = Date()
+                let quietSeconds = min(nowDate.timeIntervalSince(self.lastInputAt),
+                                       nowDate.timeIntervalSince(self.lastVisibleOutputAt))
+                let isQuiet = !self.outputActive && quietSeconds >= 12
+                if self.tmux == nil {
+                    interval = 30
+                } else if suspect {
+                    interval = 1
+                } else if self.descriptor.target.isLocal {
+                    interval = isQuiet ? (self.isOnScreen ? 10 : 20) : (self.isOnScreen ? 2 : 4)
+                } else {
+                    let safeCap = max(2, timeout * 0.55)
+                    if isQuiet {
+                        interval = min(self.isOnScreen ? 6 : 10, safeCap)
+                    } else {
+                        interval = self.isOnScreen ? 2 : min(4, safeCap)
+                    }
+                }
+                self.activityInterval = interval
+                let sleepFor = interval
+                let nap = Task<Void, Never> { try? await Task.sleep(for: .seconds(sleepFor)) }
+                self.activityNap = nap
+                await withTaskCancellationHandler { await nap.value } onCancel: { nap.cancel() }
+                if self.activityNap == nap { self.activityNap = nil }
             }
         }
     }
@@ -2500,6 +2742,8 @@ exit 1
         ConnectionLog.shared.info("Tab let go of its connection", .tab, host: descriptor.target.key, tab: logTab, detail: reason)
         if reason != "Paused while the Mac sleeps" { noteDrop(reason) }
         activityTask?.cancel()
+        activityNap?.cancel()
+        activityNap = nil
         intentionalStop = true
         process?.terminate()
         process = nil
@@ -2521,8 +2765,8 @@ exit 1
     private func recordLatency(_ rtt: TimeInterval) {
         latencyStore.record(rtt)
         func bucket(_ s: LatencyStats) -> Int { Int(((s.median ?? 0) * 100).rounded()) }
-        let changed = bucket(latencyStore) != bucket(latency) || latencyStore.quality != latency.quality
-        if changed || Date().timeIntervalSince(latencyPublishedAt) > 30 {
+        let changed = latency.samples.isEmpty || bucket(latencyStore) != bucket(latency) || latencyStore.quality != latency.quality
+        if changed {
             latency = latencyStore
             latencyPublishedAt = Date()
         }
@@ -2583,12 +2827,14 @@ exit 1
         guard !bytes.isEmpty else { return }
         fedAnything = true
         deliverOutput(bytes)
-        noteOutput()
+        if Self.hasVisibleOutput(bytes) { noteOutput() }
         if let recorder {
             // The recording notes the terminal's size before output laid out for it, so replays
             // and the recording's text lay it out the same way (`SizeMarker`, invisible).
             // It is noted again every megabyte, so any piece of the recording says it.
-            // Only between escape sequences: a marker inside one would split it (and hide a clear).
+            // Only between escape sequences and complete UTF-8 characters: a marker inside one
+            // would split it (and hide a clear or corrupt box-drawing/emoji bytes).
+            flushPendingRecordingMarkers(to: recorder)
             if let size = realSize, !recordedEscapes.isInside, recordedSize?.recording != recorder.url || recordedSize?.cols != size.cols
                 || recordedSize?.rows != size.rows || bytesSinceSizeMarker >= 1 << 20 {
                 recorder.append(SizeMarker.bytes(cols: size.cols, rows: size.rows))
@@ -2597,6 +2843,7 @@ exit 1
             }
             recorder.append(bytes)
             recordedEscapes.feed(bytes)
+            flushPendingRecordingMarkers(to: recorder)
             bytesSinceSizeMarker += bytes.count
         }
         if detectPrompts {
@@ -2664,8 +2911,17 @@ public struct ForegroundProcess: Equatable, Sendable {
     public var command: String
     /// The real user who started it (for sudo and su: the one who typed the command).
     public var user: String
+    /// The effective user the process runs as (e.g. "root" for setuid `sudo`), when reported.
+    public var effectiveUser: String? = nil
     /// Its arguments, without the program itself.
     public var arguments: [String]
+
+    public init(command: String, user: String, effectiveUser: String? = nil, arguments: [String]) {
+        self.command = command
+        self.user = user
+        self.effectiveUser = effectiveUser
+        self.arguments = arguments
+    }
 
     /// For `su`: the account whose password it asks for (`su - bob` → bob, plain `su` → root).
     public var suTarget: String {
@@ -2693,6 +2949,22 @@ public struct ForegroundProcess: Equatable, Sendable {
             fallback = p
         }
         return fallback.map { ForegroundProcess(command: command, user: $0.user, arguments: []) }
+    }
+
+    /// Picks the foreground process (`+` in its state) from `ps -o stat=,ruser=,euser=,args=`.
+    public static func parseWithEffectiveUser(ps output: String, command: String) -> ForegroundProcess? {
+        var fallback: ForegroundProcess?
+        for line in output.split(separator: "\n") {
+            let f = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true).map(String.init)
+            guard f.count == 4, f[0].contains("+") else { continue }
+            let words = f[3].split(separator: " ").map(String.init)
+            guard let first = words.first else { continue }
+            let name = (first as NSString).lastPathComponent.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            let p = ForegroundProcess(command: name, user: f[1], effectiveUser: f[2], arguments: Array(words.dropFirst()))
+            if name == command { return p }
+            fallback = p
+        }
+        return fallback.map { ForegroundProcess(command: command, user: $0.user, effectiveUser: $0.effectiveUser, arguments: []) }
     }
 }
 

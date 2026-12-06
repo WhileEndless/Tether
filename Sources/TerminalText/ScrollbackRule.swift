@@ -42,10 +42,15 @@ public enum ScrollbackRule {
         /// Markers are looked for in the output (a recording read back).
         let readsMarkers: Bool
 
-        public init(keepRedraws: Bool, knowsTyping: Bool = false, readsMarkers: Bool = false) {
+        /// Incomplete erase sequence held across calls (when a stream is split at an arbitrary
+        /// cut offset such as a command mark) so `ESC[2J`/`ESC[3J` is never cut in two.
+        var pendingErase: [UInt8] = []
+
+        public init(keepRedraws: Bool, knowsTyping: Bool = false, readsMarkers: Bool = false, typedSinceClear: Int = 1) {
             self.keepRedraws = keepRedraws
             self.knowsTyping = knowsTyping
             self.readsMarkers = readsMarkers
+            self.typedSinceClear = typedSinceClear
         }
 
         /// The user typed Return or Ctrl+L in the terminal (or Tether is about to redraw the screen
@@ -57,11 +62,28 @@ public enum ScrollbackRule {
     public static func feed(_ bytes: ArraySlice<UInt8>, terminal t: Terminal, programsMayClear: Bool = false,
                             context: inout Context, cleared: (() -> Void)? = nil,
                             feed: (ArraySlice<UInt8>) -> Void) {
+        let storage: [UInt8]
+        var slice: ArraySlice<UInt8>
+        if context.pendingErase.isEmpty {
+            storage = []
+            slice = bytes
+        } else {
+            var combined = context.pendingErase
+            combined.append(contentsOf: bytes)
+            context.pendingErase.removeAll(keepingCapacity: true)
+            storage = combined
+            slice = storage[...]
+        }
+        if let cut = partialEraseTailStart(in: slice) {
+            context.pendingErase = Array(slice[cut...])
+            slice = slice[..<cut]
+        }
+        guard !slice.isEmpty else { return }
         defer {
-            context.tail.append(contentsOf: bytes.suffix(Self.tailLength))
+            context.tail.append(contentsOf: slice.suffix(Self.tailLength))
             if context.tail.count > Self.tailLength { context.tail.removeFirst(context.tail.count - Self.tailLength) }
         }
-        var rest = bytes
+        var rest = slice
         while let (range, code) = findErase(in: rest) {
             feed(rest[rest.startIndex..<range.lowerBound])
             let inPiece = rest[rest.startIndex..<range.lowerBound]
@@ -69,7 +91,7 @@ public enum ScrollbackRule {
                 let typed = typingMarkers(in: inPiece)
                 if typed > 0 { context.knowsTyping = true; context.typed(typed) }
             }
-            let before = range.lowerBound - bytes.startIndex < Self.tailLength ? (context.tail + bytes[bytes.startIndex..<range.lowerBound])[...] : inPiece
+            let before = range.lowerBound - slice.startIndex < Self.tailLength ? (context.tail + slice[slice.startIndex..<range.lowerBound])[...] : inPiece
             var clears = keepsScreen(code, terminal: t, before: before, keepRedraws: context.keepRedraws)
             if clears, !context.keepRedraws, context.knowsTyping {
                 // A clear with nobody typing since the last one: a program redrawing on its own.
@@ -87,6 +109,26 @@ public enum ScrollbackRule {
                 if typed > 0 { context.knowsTyping = true; context.typed(typed) }
             }
         }
+    }
+
+    /// Flushes any incomplete erase prefix held at the end of a stream.
+    public static func flush(context: inout Context, feed: (ArraySlice<UInt8>) -> Void) {
+        guard !context.pendingErase.isEmpty else { return }
+        let held = context.pendingErase
+        context.pendingErase.removeAll(keepingCapacity: false)
+        feed(held[...])
+    }
+
+    /// Start index of a trailing incomplete `ESC[0/2/3J` prefix (`ESC`, `ESC[`, `ESC[0`, `ESC[2`, `ESC[3`).
+    private static func partialEraseTailStart(in bytes: ArraySlice<UInt8>) -> Int? {
+        guard !bytes.isEmpty else { return nil }
+        let end = bytes.endIndex
+        let last = bytes[end - 1]
+        if last == 0x1b { return end - 1 }
+        if bytes.count >= 2, bytes[end - 2] == 0x1b, last == 0x5b { return end - 2 }
+        if bytes.count >= 3, bytes[end - 3] == 0x1b, bytes[end - 2] == 0x5b,
+           last == 0x30 || last == 0x32 || last == 0x33 { return end - 3 }
+        return nil
     }
 
     /// How many of Tether's markers of a command run (`ESC]7771;mark=`) or Ctrl+L typed
@@ -204,7 +246,8 @@ public enum ScrollbackRule {
         return nil
     }
 
-    /// Scrolls the lines in use on the screen up into the scrollback, keeping the cursor where it is.
+    /// Scrolls the lines in use on the screen up into the scrollback, keeping the cursor where it is
+    /// without touching the application's saved cursor slot (`ESC 7` / `ESC 8`).
     public static func keepScreen(_ t: Terminal, feed: (ArraySlice<UInt8>) -> Void) {
         // Only for the normal full-screen scroll region (apps with their own region manage the screen).
         guard t.buffer.scrollTop == 0, t.buffer.scrollBottom == t.rows - 1 else { return }
@@ -214,7 +257,8 @@ public enum ScrollbackRule {
             if let line = t.getScrollInvariantLine(row: top + r), !isBlank(line) { lastUsed = r }
         }
         guard lastUsed >= 0 else { return }
-        let scroll = "\u{1b}7\u{1b}[\(t.rows);1H" + String(repeating: "\n", count: lastUsed + 1) + "\u{1b}8"
+        let cursor = t.getCursorLocation()
+        let scroll = "\u{1b}[\(t.rows);1H" + String(repeating: "\n", count: lastUsed + 1) + "\u{1b}[\(cursor.y + 1);\(cursor.x + 1)H"
         feed(Array(scroll.utf8)[...])
     }
 
@@ -234,11 +278,17 @@ public enum ScrollbackRule {
         return lo + 1
     }
 
-    /// Only spaces and empty cells. Checked cell by cell (every clear looks at each screen row):
-    /// no string is built for it.
+    /// Only spaces and empty cells with default visual background. Checked cell by cell (every
+    /// clear looks at each screen row): no string is built for it.
     public static func isBlank(_ line: BufferLine) -> Bool {
         for i in 0..<line.count {
             let cell = line[i]
+            let a = cell.attribute
+            if (a.bg != .defaultColor && a.bg != .defaultInvertedColor)
+                || a.style.contains(.inverse) || a.style.contains(.underline)
+                || a.underlineStyle != .none || a.style.contains(.crossedOut) {
+                return false
+            }
             guard cell.isSimpleRune else { return false }       // a grapheme cluster: visible text
             switch cell.getCharacter() {
             case " ", "\0", "\t", "\u{a0}": continue
@@ -246,5 +296,92 @@ public enum ScrollbackRule {
             }
         }
         return true
+    }
+
+    /// Scans `bytes` for DEC private mode switches (`CSI ? p1;p2;... h/l`) that enter or leave
+    /// the alternate screen (`47`, `1047`, `1049`), including combined sequences emitted by
+    /// Ratatui/crossterm/BubbleTea such as `ESC[?1049;2004h`.
+    public static func alternateScreenSwitches(in bytes: UnsafeRawBufferPointer, from start: Int = 0,
+                                               to end: Int? = nil) -> [(end: Int, on: Bool)] {
+        let limit = min(end ?? bytes.count, bytes.count)
+        guard start < limit else { return [] }
+        var result: [(end: Int, on: Bool)] = []
+        var i = start
+        while i + 4 < limit {
+            if bytes[i] == 0x1b, bytes[i + 1] == 0x5b, bytes[i + 2] == 0x3f {
+                var j = i + 3
+                var num = 0
+                var hasDigits = false
+                var hasAlt = false
+                var count = 0
+                while j < limit, count < 16 {
+                    let b = bytes[j]
+                    if b >= 0x30 && b <= 0x39 {
+                        hasDigits = true
+                        if num < 100_000 { num = num * 10 + Int(b - 0x30) }
+                        j += 1
+                    } else if b == 0x3b {
+                        if hasDigits, num == 47 || num == 1047 || num == 1049 { hasAlt = true }
+                        num = 0
+                        hasDigits = false
+                        count += 1
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if hasDigits, num == 47 || num == 1047 || num == 1049 { hasAlt = true }
+                if j < limit, hasAlt, bytes[j] == 0x68 || bytes[j] == 0x6c {
+                    result.append((end: j + 1, on: bytes[j] == 0x68))
+                    i = j + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+        return result
+    }
+
+    /// Whether `bytes` contains any alternate-screen enter (`CSI ? ... 47/1047/1049 ... h`).
+    public static func containsAlternateEnter(_ bytes: [UInt8]) -> Bool {
+        guard bytes.contains(0x1b) else { return false }
+        return bytes.withUnsafeBytes { raw in
+            alternateScreenSwitches(in: raw).contains { $0.on }
+        }
+    }
+
+    /// Replaces `CSI ? 2026 h/l` (synchronized output) with a same-length no-op private mode
+    /// (`CSI ? 9999 h/l`) before feeding headless background `Terminal` instances so SwiftTerm
+    /// never schedules cross-thread `DispatchQueue.main` 1-second timeout work items during
+    /// background history compaction or search.
+    public static func neutralizeSynchronizedOutput(_ data: [UInt8]) -> [UInt8] {
+        // Fast path: check for `2026` after `?` without copying when absent.
+        let has2026 = data.withUnsafeBufferPointer { b -> Bool in
+            guard b.count >= 8 else { return false }
+            var i = 0
+            while i + 7 < b.count {
+                if b[i] == 0x1b, b[i + 1] == 0x5b, b[i + 2] == 0x3f,
+                   b[i + 3] == 0x32, b[i + 4] == 0x30, b[i + 5] == 0x32, b[i + 6] == 0x36,
+                   (b[i + 7] == 0x68 || b[i + 7] == 0x6c) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        guard has2026 else { return data }
+        var out = data
+        var i = 0
+        while i + 7 < out.count {
+            if out[i] == 0x1b, out[i + 1] == 0x5b, out[i + 2] == 0x3f,
+               out[i + 3] == 0x32, out[i + 4] == 0x30, out[i + 5] == 0x32, out[i + 6] == 0x36,
+               (out[i + 7] == 0x68 || out[i + 7] == 0x6c) {
+                out[i + 3] = 0x39; out[i + 4] = 0x39; out[i + 5] = 0x39; out[i + 6] = 0x39
+                i += 8
+                continue
+            }
+            i += 1
+        }
+        return out
     }
 }

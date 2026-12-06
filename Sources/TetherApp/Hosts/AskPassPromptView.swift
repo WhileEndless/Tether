@@ -203,7 +203,9 @@ struct AskPassPromptView: View {
     }
 
     private func submit() {
-        model.resolvePrompt(prompt, answer: answer, save: save)
+        let value = answer
+        answer = ""
+        model.resolvePrompt(prompt, answer: value, save: save)
     }
 
     /// ssh's notice while a FIDO key (sk-ed25519, sk-ecdsa) waits to be touched.

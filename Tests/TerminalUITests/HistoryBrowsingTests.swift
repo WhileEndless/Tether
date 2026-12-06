@@ -237,6 +237,135 @@ import TerminalText
         #expect(status.current == 2)
     }
 
+    @Test func findGeometryAndRecordingScrollerLeavePendingOutputPaced() throws {
+        let f = try Fixture(lines: (1...2000).map(String.init), scrollback: 400)
+        let view = f.view
+        try #require(view.sessionScaleIndex != nil)
+        view.batchesWhileHidden = true
+        let t = view.getTerminal()
+        func atEnd() -> Bool {
+            t.getLine(row: t.getCursorLocation().y)?.translateToString(trimRight: true).contains("queue-end") == true
+        }
+        let bytes = Array((String(repeating: "line\r\n", count: 2000) + "queue-end").utf8)
+        enum Action: CaseIterable { case find, thumb, drag }
+        for action in Action.allCases {
+            view.feed(Array("\r\nstart\r\n".utf8)[...])
+            view.flushHiddenOutput()
+            view.feed(bytes[...])
+            try #require(!atEnd())
+            switch action {
+            case .find: _ = view.findGeometry
+            case .thumb: view.updateHistoryScroller()
+            case .drag: view.scrollHistory(toLine: f.recorder.index.lines)
+            }
+            #expect(!atEnd())
+            view.flushHiddenOutput()
+            #expect(atEnd())
+        }
+    }
+
+    @Test func pageReplacementKeepsThePublishedRowsAndTheirCharacters() async throws {
+        let f = try Fixture(lines: (1...4000).map { "\($0) 👩🏽‍💻 界" }, scrollback: 300)
+        f.view.scrollToTop()
+        try #require(await f.slide(up: true))
+        let h = try #require(f.view.history)
+        h.scrollTo(row: 0)
+        func visibleRow(_ view: TerminalView) -> String {
+            let t = view.getTerminal()
+            guard let row = t.getLine(row: 0) else { return "" }
+            return row.translateToString(trimRight: true, characterProvider: { t.getCharacter(for: $0) })
+        }
+        let original = visibleRow(h)
+        try #require(original.contains("👩🏽‍💻"))
+        var observed = false
+        h.onReplaySlice = { [weak h] in
+            h?.onReplaySlice = nil
+            observed = h?.feeding == true
+            #expect(f.view.displayedTerminal !== h)
+            #expect(!f.view.displayedTerminal.canBecomeKeyView)
+            #expect(visibleRow(f.view.displayedTerminal) == original)
+        }
+        try #require(await f.slide(up: true))
+        #expect(observed)
+        #expect(f.view.displayedTerminal === h)
+        #expect(visibleRow(h) == original)
+    }
+
+    @Test func nearbyHistoryKeepsTheSeamAndCrossesSeveralParts() async throws {
+        let f = try Fixture(lines: (1...18000).map(String.init), scrollback: 1200, maxLines: 16000, chunk: 8000)
+        f.view.scrollToTop()
+        let seam = f.top()
+        try #require(await f.slide(up: true))
+        let h = try #require(f.view.history)
+        #expect(f.top() == seam)
+        #expect(h.bufferRows <= 4200)
+        h.scrollDown(lines: 5)
+        f.view.requestNewerHistory()
+        #expect(!f.view.isBrowsingHistory)
+        #expect(f.top() == seam + 5)
+        f.view.scrollToTop()
+        try #require(await f.slide(up: true))
+        for _ in 0..<3 {
+            h.scrollTo(row: 0)
+            let anchor = f.top()
+            try #require(await f.slide(up: true))
+            #expect(f.top() == anchor)
+            h.scrollUp(lines: 10)
+            #expect(f.top() == anchor - 10)
+        }
+    }
+
+    @Test func enteringFromDeepInsideLiveMemoryPreservesTheVisibleLine() async throws {
+        let f = try Fixture(lines: (1...18000).map(String.init), scrollback: 6000, maxLines: 16000, chunk: 8000)
+        f.view.scrollTo(row: 4500)
+        let before = f.top()
+        try #require(before > 0)
+        try #require(await f.slide(up: true))
+        #expect(f.top() == before)
+        let h = try #require(f.view.history)
+        #expect(h.bufferRows > 4096)
+    }
+
+    @Test func alternateScreenUsesTheLastCompleteModeSwitch() {
+        for mode in ["47", "1047", "1049"] {
+            let enter = "\u{1b}[?" + mode + "h"
+            let leave = "\u{1b}[?" + mode + "l"
+            for initial in [true, false] {
+                func check(_ bytes: String, _ expected: Bool) {
+                    let slice = Data(("prefix" + bytes).utf8).dropFirst(6)
+                    #expect(HistoryTerminalView.alternateScreen(in: slice, from: initial) == expected)
+                }
+                check("", initial)
+                check("\u{1b}[?1049", initial)
+                check(enter + leave + "\u{1b}[?47", false)
+                check(leave + enter + "\u{1b}[0m", true)
+            }
+        }
+    }
+
+    @Test func wheelInsidePartDoesNotRearmAnUnproductivePrefetch() async throws {
+        let f = try Fixture(lines: (1...4000).map(String.init), scrollback: 400, maxLines: 400, chunk: 40)
+        let entered = await f.slide(up: true)
+        try #require(entered)
+        let h = try #require(f.view.history)
+        try await Task.sleep(for: .milliseconds(550)) // past the placement guard
+        let initial = try #require(h.shown)
+        h.scrollTo(row: 2)
+        for _ in 0..<200 where h.loading { try await Task.sleep(for: .milliseconds(10)) }
+        let prefetched = try #require(h.shown)
+        try #require(prefetched.start < initial.start)
+        // One small chunk still leaves us just inside the prefetch margin.
+        try #require((2..<150).contains(h.getTerminal().buffer.yDisp))
+        h.request(up: true) // wheel monitor's edge check after native scrolling
+        try await Task.sleep(for: .milliseconds(550))
+        h.scrollUp(lines: 1)
+        #expect(!h.loading)
+        #expect(h.shown == prefetched)
+        let moved = await f.slide(up: true)
+        #expect(moved)
+        #expect((h.shown?.start ?? prefetched.start) < prefetched.start)
+    }
+
     /// Back and forth across the seam between the recording and memory, in random steps: what is
     /// on screen is always one run of consecutive lines — never an earlier part left showing, never
     /// a line twice or missing.
@@ -644,26 +773,21 @@ import TerminalText
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
         window.layoutIfNeeded()
-        // Drawn a little at a time, so the window is resized while the rows go in.
-        HistoryTerminalView.sliceTime = 0.0001
-        defer { HistoryTerminalView.sliceTime = 0.03 }
         f.view.updateHistoryScroller()
         f.view.scrollHistory(toLine: 1000)
+        let drawing = try #require(f.view.history)
         var resizedWhileDrawing = false
-        for _ in 0..<2000 {
-            if f.view.history?.feeding == true {
-                window.setContentSize(NSSize(width: 450, height: 400))
-                window.layoutIfNeeded()
-                resizedWhileDrawing = true
-                break
-            }
-            try await Task.sleep(for: .milliseconds(1))
+        drawing.onReplaySlice = { [weak drawing] in
+            drawing?.onReplaySlice = nil
+            resizedWhileDrawing = drawing?.feeding == true
+            window.setContentSize(NSSize(width: 450, height: 400))
+            window.layoutIfNeeded()
         }
-        #expect(resizedWhileDrawing)
         for _ in 0..<500 where !f.view.isBrowsingHistory || f.view.history?.loading == true || f.view.history?.feeding == true {
             try await Task.sleep(for: .milliseconds(10))
         }
         try await Task.sleep(for: .milliseconds(200))
+        #expect(resizedWhileDrawing)
         let h = try #require(f.view.history)
         #expect(h.getTerminal().cols < 80, "drawn for the new width")
         #expect(h.getTerminal().cols == f.view.getTerminal().cols, "lines wrap as in the live terminal")
@@ -755,6 +879,7 @@ import TerminalText
         defer { window.orderOut(nil) }
         for i in 0..<2_000 { view.feed(Array("line \(i)\(i % 100 == 0 ? " needle" : "")\r\n".utf8)[...]) }
         view.setFind(TerminalFindQuery(term: "needle"))
+        await view.findSession?.memoryTask?.value
         #expect(view.findSession?.matches.count == 20)
         for round in 0..<5 {
             for i in 0..<300 { view.feed(Array("more \(round)-\(i)\(i % 50 == 0 ? " needle" : "")\r\n".utf8)[...]) }

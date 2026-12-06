@@ -38,6 +38,7 @@ struct HostEditorView: View {
     @State private var persistence: PersistenceMode?
     @State private var notes = ""
     @State private var setUpKeyAfterSave = false
+    @State private var keyAlreadyWorks = false
     @State private var error: String?
     @State private var keys: [KeySetup.LocalKey] = []
 
@@ -171,15 +172,18 @@ struct HostEditorView: View {
         }
         .frame(width: 560, height: 680)
         .onAppear(perform: load)
-    }
-
-    private var keyAlreadyWorks: Bool {
-        request.alias.map { !model.offersKeySetup($0) } ?? false
+        .task(id: request.alias) {
+            let loadedKeys = await Task.detached(priority: .userInitiated) { KeySetup.existingKeys() }.value
+            keys = loadedKeys
+            if let aliasName = request.alias {
+                keyAlreadyWorks = !model.offersKeySetup(aliasName)
+            }
+        }
     }
 
     private func load() {
-        keys = KeySetup.existingKeys()
-        if let a = request.alias, let entry = model.config.entry(for: a) {
+        let aliasName = request.alias
+        if let a = aliasName, let entry = model.config.entry(for: a) {
             alias = a
             hostName = entry.hostName ?? ""
             user = entry.user ?? ""
@@ -240,9 +244,11 @@ struct HostEditorView: View {
                 }
                 if old != newAlias {
                     model.updateMetadata(for: newAlias) { $0 = model.metadata(for: old) }
-                    // Read off the main thread: macOS may ask whether Tether may use the item first.
-                    Task {
-                        if let pw = await PasswordVault.passwordOffThread(for: old) {
+                    if PasswordVault.hasPassword(for: old) {
+                        // Require Touch ID (when enabled) before moving a saved password to the new alias.
+                        Task {
+                            guard await SecretGate.shared.authorize("move the saved password for \(old) to \(newAlias)", byUser: true),
+                                  let pw = await PasswordVault.passwordOffThread(for: old) else { return }
                             Credentials.save(pw, for: newAlias)
                             Credentials.remove(old)
                         }
@@ -259,6 +265,7 @@ struct HostEditorView: View {
             }
             if auth == .password && !password.isEmpty {
                 Credentials.save(password, for: newAlias)
+                password = ""
             } else if auth != .password {
                 Credentials.remove(newAlias)
             }

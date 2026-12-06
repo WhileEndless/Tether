@@ -106,6 +106,7 @@ struct HistoryCostProbe {
         // Into the recording, then on up.
         stall.start()
         var t0 = ProcessInfo.processInfo.systemUptime
+        view.scrollToTop()
         let started = view.loadOlderHistory()
         print("HPROBE load started: \(started) loading=\(String(describing: view.history?.loading))")
         try await waitLoaded()

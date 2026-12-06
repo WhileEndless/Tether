@@ -68,7 +68,11 @@ extension RemoteFileSystem {
     /// search ends). GNU find prints details itself; elsewhere (BusyBox, BSD) stat gives them.
     /// Arguments: folder, mode, POSIX pattern, (the Windows pattern), hidden (1/0), limit.
     static let searchScript = #"""
-export LC_ALL=C
+export LC_NUMERIC=C
+# Prefer a UTF-8 locale so `-i`/`-iname` folds non-ASCII letters (e.g. Turkish/European) properly.
+for loc in "${LC_CTYPE:-}" "${LANG:-}" C.UTF-8 en_US.UTF-8; do
+  case "$loc" in *[Uu][Tt][Ff]*8*) export LC_CTYPE="$loc"; break ;; esac
+done
 T=$(printf '\t')
 cd -- "$1" 2>/dev/null || { echo "Cannot open directory: $1" >&2; exit 1; }
 pwd
@@ -88,13 +92,14 @@ search() {
 }
 details() {
   if stat -c %s . >/dev/null 2>&1; then
-    while IFS= read -r f; do stat -c "%F${T}%a${T}%U${T}%G${T}%s${T}%Y${T}${T}%n" -- "$f" 2>/dev/null; done
+    tr '\n' '\0' | xargs -0 sh -c '[ "$#" -gt 0 ] && stat -c "%F'"${T}"'%a'"${T}"'%U'"${T}"'%G'"${T}"'%s'"${T}"'%Y'"${T}${T}"'%n" -- "$@"' _ 2>/dev/null
   else
-    while IFS= read -r f; do stat -f "%HT${T}%Lp${T}%Su${T}%Sg${T}%z${T}%m${T}%Y${T}%N" -- "$f" 2>/dev/null; done
+    tr '\n' '\0' | xargs -0 sh -c '[ "$#" -gt 0 ] && stat -f "%HT'"${T}"'%Lp'"${T}"'%Su'"${T}"'%Sg'"${T}"'%z'"${T}"'%m'"${T}"'%Y'"${T}"'%N" "$@"' _ 2>/dev/null
   fi
 }
 if [ "$mode" = content ]; then
-  search -type f -size -40960 -print 2>/dev/null | tr '\n' '\0' | xargs -0 grep -l -i -F -e "$pat" -- 2>/dev/null | head -n "$max" | details
+  G=""; printf x | grep -I x >/dev/null 2>&1 && G="-I"
+  search -type f -size -40960 -print 2>/dev/null | tr '\n' '\0' | xargs -0 sh -c 'g=$1; p=$2; shift 2; [ "$#" -gt 0 ] && exec grep $g -l -i -F -e "$p" -- "$@"' _ "$G" "$pat" 2>/dev/null | head -n "$max" | details
 elif find . -maxdepth 0 -printf '' >/dev/null 2>&1; then
   search ! -path . -iname "$pat" -printf '%y\t%m\t%u\t%g\t%s\t%T@\t%l\t%P\n' 2>/dev/null | head -n "$max"
 else

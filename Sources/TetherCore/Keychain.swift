@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 /// Small secrets in the login keychain: encrypted by macOS, unlocked with the user's login, and
@@ -65,7 +66,15 @@ public enum Keychain {
     /// are not secret. (An ad-hoc signed build is a new app to the keychain, and reading an item's
     /// data would ask the user again after each update — builds signed with the local certificate
     /// are not, but one without it must still work quietly.)
-    public enum Lookup: Equatable, Sendable { case missing, found(Data?) }
+    public enum Lookup: Equatable, Sendable { case missing, unavailable, found(Data?) }
+
+    static func attributeLookup(status: OSStatus, attributes: [String: Any]?) -> Lookup {
+        switch status {
+        case errSecSuccess: return .found(attributes?[kSecAttrGeneric as String] as? Data)
+        case errSecItemNotFound: return .missing
+        default: return .unavailable
+        }
+    }
 
     public static func lookUpAttribute(service: String, account: String) -> Lookup {
         if inMemory {
@@ -76,8 +85,8 @@ public enum Keychain {
         query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return .missing }
-        return .found((item as? [String: Any])?[kSecAttrGeneric as String] as? Data)
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return attributeLookup(status: status, attributes: item as? [String: Any])
     }
 
     /// Stores `value` in the "generic" attribute of a new item (see `lookUpAttribute`), replacing any
@@ -91,16 +100,36 @@ public enum Keychain {
             return true
         }
         let previous = lookUpAttribute(service: service, account: account)
-        SecItemDelete(base(service: service, account: account) as CFDictionary)
-        func add(_ value: Data) -> Bool {
-            var add = base(service: service, account: account)
-            add[kSecAttrGeneric as String] = value
-            add[kSecValueData as String] = Data()
-            add[kSecAttrLabel as String] = label
-            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        guard previous != .unavailable else { return false }
+        // Avoid prompting or losing an existing pin if the default keychain is missing, locked or read-only.
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        func update(_ value: Data) -> OSStatus {
+            var query = base(service: service, account: account)
+            query[kSecUseAuthenticationContext as String] = context
+            let changes: [String: Any] = [
+                kSecAttrGeneric as String: value,
+                kSecValueData as String: Data(),
+                kSecAttrLabel as String: label,
+            ]
+            return SecItemUpdate(query as CFDictionary, changes as CFDictionary)
         }
-        if add(value) { return true }
-        if case .found(let old?) = previous { _ = add(old) }
+        func add(_ value: Data) -> OSStatus {
+            var item = base(service: service, account: account)
+            item[kSecAttrGeneric as String] = value
+            item[kSecValueData as String] = Data()
+            item[kSecAttrLabel as String] = label
+            item[kSecUseAuthenticationContext as String] = context
+            return SecItemAdd(item as CFDictionary, nil)
+        }
+        if case .found = previous {
+            let status = update(value)
+            if status == errSecSuccess { return true }
+            guard status == errSecItemNotFound else { return false }
+        }
+        let addStatus = add(value)
+        if addStatus == errSecSuccess { return true }
+        if addStatus == errSecDuplicateItem { return update(value) == errSecSuccess }
         return false
     }
 

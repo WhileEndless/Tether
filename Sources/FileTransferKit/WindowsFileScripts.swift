@@ -60,16 +60,18 @@ try { $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop } catch { [Conso
 $root = $item.FullName.TrimEnd('\', '/')
 Slash $item.FullName
 $mode = $A[1]; $pat = $A[3]; $hidden = $A[4] -eq '1'; $max = [int]$A[5] + 1
-function Visible($f) {
-  if ($hidden) { return $true }
-  $rel = $f.FullName.Substring($root.Length).TrimStart('\', '/')
-  if (($rel -split '[\\/]') | Where-Object { $_ -like '.*' }) { return $false }
-  return -not ($f.Attributes -band [IO.FileAttributes]::Hidden)
+function Walk($dir) {
+  $list = if ($hidden) { Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue } else { Get-ChildItem -LiteralPath $dir -ErrorAction SilentlyContinue }
+  foreach ($f in $list) {
+    if (-not $hidden -and ($f.Name -like '.*' -or ($f.Attributes -band [IO.FileAttributes]::Hidden))) { continue }
+    $f
+    if ($f.PSIsContainer -and -not $f.LinkType) { Walk $f.FullName }
+  }
 }
-Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
-  (Visible $_) -and $(if ($mode -eq 'content') {
+Walk $item.FullName | Where-Object {
+  if ($mode -eq 'content') {
     (-not $_.PSIsContainer) -and $_.Length -lt 20MB -and (Select-String -LiteralPath $_.FullName -SimpleMatch -Pattern $pat -Quiet -ErrorAction SilentlyContinue)
-  } else { $_.Name -like $pat })
+  } else { $_.Name -like $pat }
 } | Select-Object -First $max | ForEach-Object {
   $kind = if ($_.LinkType) { 'l' } elseif ($_.PSIsContainer) { 'd' } else { 'f' }
   $bits = if ($_.PSIsContainer) { '755' } elseif ($_.IsReadOnly) { '444' } else { '644' }
@@ -179,9 +181,11 @@ Move-Item -LiteralPath $s -Destination $d -ErrorAction Stop
 """#
 
     static let delete = pathHelper + #"""
-$p = WinPath $A[0]
-if ($p -match '^[A-Za-z]:[\\/]?$') { [Console]::Error.WriteLine('Refusing to delete a drive root.'); exit 1 }
-Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+foreach ($raw in $A) {
+  $p = WinPath $raw
+  if ($p -match '^[A-Za-z]:[\\/]?$') { [Console]::Error.WriteLine('Refusing to delete a drive root.'); exit 1 }
+  Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+}
 """#
 
     static let details = pathHelper + #"""

@@ -41,7 +41,7 @@ public enum BufferSearch {
     /// lines from the one holding that scroll-invariant row on (the rows before did not change
     /// since the last look, see `TerminalFindSession`).
     public static func matches(in terminal: Terminal, regex: NSRegularExpression, limit: Int = 10_000,
-                               from: Int? = nil) -> [BufferMatch] {
+                               from: Int? = nil, onTimeout: (() -> Void)? = nil) -> [BufferMatch] {
         var results: [BufferMatch] = []
         guard limit > 0 else { return results }
         var text = ""
@@ -49,9 +49,24 @@ public enum BufferSearch {
         var cells: [(row: Int, columns: Range<Int>)] = []
         let cols = terminal.cols
 
+        let deadline = onTimeout.map { _ in ContinuousClock.now + .milliseconds(50) }
+        var expired = false
         func flush() {
             defer { text = ""; cells.removeAll(keepingCapacity: true) }
-            guard !text.isEmpty, results.count < limit else { return }
+            guard !expired, !text.isEmpty, results.count < limit else { return }
+            if let deadline {
+                do {
+                    guard ContinuousClock.now < deadline else { throw SearchTimeout() }
+                    let ranges = try ranges(in: text, regex: regex, limit: limit - results.count,
+                                            includingEmpty: false, deadline: deadline)
+                    for range in ranges { results.append(match(cells[range.location..<NSMaxRange(range)])) }
+                } catch {
+                    expired = true
+                    results.removeAll()
+                    onTimeout?()
+                }
+                return
+            }
             let ns = text as NSString
             for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) where m.range.length > 0 {
                 results.append(match(cells[m.range.location..<(m.range.location + m.range.length)]))
@@ -63,7 +78,7 @@ public enum BufferSearch {
         var line = terminal.getScrollInvariantLine(row: row)
         while let current = line {
             if !current.isWrapped { flush() }
-            if results.count >= limit { break }
+            if expired || results.count >= limit { break }
             let next = terminal.getScrollInvariantLine(row: row + 1)
             // Blank cells at the end of a line are padding, not output (inside a wrapped line they
             // are text): they are not read at all.
@@ -89,6 +104,100 @@ public enum BufferSearch {
         }
         flush()
         return results
+    }
+
+    /// Frozen rows are decoded on their terminal's actor (including its grapheme table).
+    /// Only immutable text and cell coordinates cross to the serial matching worker.
+    private struct SearchLine: Sendable {
+        var text = ""
+        var cells: [(row: Int, columns: Range<Int>)] = []
+    }
+
+    public struct SearchTimeout: LocalizedError {
+        public var errorDescription: String? { "Search took too long on one line. Try a simpler expression." }
+    }
+
+    /// Foundation calls back during backtracking even when no match has been found yet.
+    public static func ranges(in text: String, regex: NSRegularExpression, limit: Int = .max,
+                              includingEmpty: Bool = true, deadline: ContinuousClock.Instant? = nil) throws -> [NSRange] {
+        try Task.checkCancellation()
+        let until = deadline ?? (ContinuousClock.now + .milliseconds(50))
+        var expired = false
+        var ranges: [NSRange] = []
+        regex.enumerateMatches(in: text, options: .reportProgress,
+                               range: NSRange(location: 0, length: text.utf16.count)) { match, _, stop in
+            if Task.isCancelled || ContinuousClock.now >= until {
+                expired = true
+                stop.pointee = true
+            } else if let match, includingEmpty || match.range.length > 0 {
+                ranges.append(match.range)
+                if ranges.count >= limit { stop.pointee = true }
+            }
+        }
+        try Task.checkCancellation()
+        if expired { throw SearchTimeout() }
+        return ranges
+    }
+
+    private actor Matcher {
+        static let shared = Matcher()
+        func scan(_ lines: [SearchLine], regex: NSRegularExpression, limit: Int) throws -> [BufferMatch] {
+            var found: [BufferMatch] = []
+            for line in lines where !line.text.isEmpty {
+                let ranges = try BufferSearch.ranges(in: line.text, regex: regex, limit: limit - found.count,
+                                                     includingEmpty: false)
+                for range in ranges {
+                    found.append(BufferSearch.match(line.cells[range.location..<NSMaxRange(range)]))
+                }
+                if found.count >= limit { break }
+            }
+            return found
+        }
+    }
+
+    @MainActor public static func matchesAsync(in terminal: Terminal, regex: NSRegularExpression, limit: Int,
+                                                from: Int) async throws -> [BufferMatch] {
+        guard limit > 0 else { return [] }
+        let base = lineStart(in: terminal, row: max(from, terminal.buffer.totalLinesTrimmed))
+        let cols = terminal.cols
+        var rows: [BufferLine] = []
+        while let row = terminal.getScrollInvariantLine(row: base + rows.count) {
+            rows.append(BufferLine(from: row))
+        }
+        var found: [BufferMatch] = [], batch: [SearchLine] = []
+        var line = SearchLine()
+        var began = ContinuousClock.now
+        for (i, row) in rows.enumerated() {
+            try Task.checkCancellation()
+            if !row.isWrapped && !line.text.isEmpty {
+                batch.append(line)
+                line = SearchLine()
+            }
+            var end = min(cols, row.count)
+            if i + 1 == rows.count || !rows[i + 1].isWrapped {
+                while end > 0 {
+                    let ch = terminal.getCharacter(for: row[end - 1])
+                    if ch != " " && ch != "\0" { break }
+                    end -= 1
+                }
+            }
+            for col in 0..<end where row[col].width > 0 {
+                let cell = row[col], ch = terminal.getCharacter(for: cell)
+                line.text.append(ch == "\0" ? " " : ch)
+                let span = col..<(col + max(1, Int(cell.width)))
+                for _ in 0..<ch.utf16.count { line.cells.append((base + i, span)) }
+            }
+            if batch.count >= 64 || began.duration(to: .now) >= .milliseconds(3) {
+                found += try await Matcher.shared.scan(batch, regex: regex, limit: limit - found.count)
+                if found.count >= limit { return found }
+                batch.removeAll(keepingCapacity: true)
+                await Task.yield()
+                began = .now
+            }
+        }
+        batch.append(line)
+        found += try await Matcher.shared.scan(batch, regex: regex, limit: limit - found.count)
+        return found
     }
 
     /// The text of the line (wrapped rows joined) that starts at `row`, as `matches` reads it.

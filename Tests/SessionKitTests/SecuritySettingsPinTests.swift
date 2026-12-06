@@ -1,12 +1,26 @@
 import Foundation
 import Testing
-import TetherCore
+import Security
+@testable import TetherCore
+
+@objc(TetherIsolatedTestBundleMarker) final class IsolatedTestBundleMarker: NSObject {}
 
 /// The keychain copy of the security settings is read without a keychain prompt (keychain is
 /// in memory under tests).
 @Suite(.serialized) struct SecuritySettingsPinTests {
     let service = "Tether Security Settings"
     let account = "settings"
+
+    init() throws {
+        try #require(AppPaths.isRunningTests)
+    }
+
+    @Test func accessFailuresNeverMeanAnItemIsMissing() {
+        #expect(Keychain.attributeLookup(status: errSecItemNotFound, attributes: nil) == .missing)
+        for error in [errSecNoDefaultKeychain, errSecInteractionNotAllowed, errSecNotAvailable, errSecAuthFailed] {
+            #expect(Keychain.attributeLookup(status: error, attributes: nil) == .unavailable)
+        }
+    }
 
     func custom() -> SecuritySettings {
         var s = AppSettings()

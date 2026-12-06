@@ -66,7 +66,7 @@ public enum KubeScripts {
     /// Commands accepted as the Kubernetes client (anything else reported by a host is ignored).
     public static let tools = ["kubectl", "k3s kubectl", "microk8s kubectl", "oc"]
 
-    static let podPath = #"{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.phase}{"\t"}{.spec.nodeName}{"\t"}{.metadata.creationTimestamp}{"\t"}{.metadata.deletionTimestamp}{"\t"}{range .status.containerStatuses[*]}{.ready}{","}{.restartCount}{","}{.state.waiting.reason}{.state.terminated.reason}{";"}{end}{"\n"}{end}"#
+    static let podPath = #"{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.phase}{"\t"}{.spec.nodeName}{"\t"}{.metadata.creationTimestamp}{"\t"}{.metadata.deletionTimestamp}{"\t"}{range .status.containerStatuses[*]}{.ready}{","}{.restartCount}{","}{.state.waiting.reason}{.state.terminated.reason}{";"}{end}{"\t"}{range .status.initContainerStatuses[*]}{.ready}{","}{.restartCount}{","}{.state.waiting.reason}{.state.terminated.reason}{";"}{end}{"\n"}{end}"#
     static let nodePath = #"{range .items[*]}{.metadata.name}{"\t"}{range .status.conditions[?(@.type=="Ready")]}{.status}{end}{"\t"}{.status.nodeInfo.kubeletVersion}{"\n"}{end}"#
 
     /// Lists pods and nodes. Sections: @@k8s-tool, @@k8s-context, @@k8s-pods, @@k8s-nodes, or
@@ -150,10 +150,22 @@ extension ProbeParser {
     private static func pod(_ line: String) -> KubePod? {
         let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
         guard f.count >= 6, !f[1].isEmpty else { return nil }
-        let containers = (f.count > 6 ? f[6] : "").split(separator: ";").compactMap { c -> KubePod.Container? in
+        var containers = (f.count > 6 ? f[6] : "").split(separator: ";").compactMap { c -> KubePod.Container? in
             let p = c.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
             guard p.count >= 2 else { return nil }
             return KubePod.Container(ready: p[0] == "true", restarts: Int(p[1]) ?? 0, reason: p.count > 2 ? p[2] : "")
+        }
+        // Surface failing/waiting init containers (e.g. Init:CrashLoopBackOff) when not yet completed.
+        if f.count > 7, !f[7].isEmpty {
+            let failingInit = f[7].split(separator: ";").compactMap { c -> KubePod.Container? in
+                let p = c.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                guard p.count >= 2 else { return nil }
+                let ready = p[0] == "true"
+                let reason = p.count > 2 ? p[2] : ""
+                guard !ready, !reason.isEmpty, reason != "Completed" else { return nil }
+                return KubePod.Container(ready: false, restarts: Int(p[1]) ?? 0, reason: reason)
+            }
+            if !failingInit.isEmpty { containers = failingInit + containers }
         }
         return KubePod(namespace: f[0], name: f[1], phase: f[2], node: f[3], created: iso.date(from: f[4]),
                        terminating: !f[5].isEmpty, containers: containers)
@@ -177,12 +189,16 @@ extension ProbeParser {
             let spec = item["spec"] as? [String: Any] ?? [:]
             let status = item["status"] as? [String: Any] ?? [:]
             guard let name = meta["name"] as? String else { return nil }
-            let containers = (status["containerStatuses"] as? [[String: Any]] ?? []).map { c -> KubePod.Container in
-                let state = c["state"] as? [String: Any] ?? [:]
-                let reason = ((state["waiting"] as? [String: Any])?["reason"] as? String)
-                    ?? ((state["terminated"] as? [String: Any])?["reason"] as? String) ?? ""
-                return KubePod.Container(ready: c["ready"] as? Bool ?? false, restarts: c["restartCount"] as? Int ?? 0, reason: reason)
+            let parseContainers: (String) -> [KubePod.Container] = { key in
+                (status[key] as? [[String: Any]] ?? []).map { c in
+                    let state = c["state"] as? [String: Any] ?? [:]
+                    let reason = ((state["waiting"] as? [String: Any])?["reason"] as? String)
+                        ?? ((state["terminated"] as? [String: Any])?["reason"] as? String) ?? ""
+                    return KubePod.Container(ready: c["ready"] as? Bool ?? false, restarts: c["restartCount"] as? Int ?? 0, reason: reason)
+                }
             }
+            let failingInit = parseContainers("initContainerStatuses").filter { !$0.ready && !$0.reason.isEmpty && $0.reason != "Completed" }
+            let containers = failingInit + parseContainers("containerStatuses")
             return KubePod(namespace: meta["namespace"] as? String ?? "", name: name, phase: status["phase"] as? String ?? "",
                            node: spec["nodeName"] as? String ?? "", created: (meta["creationTimestamp"] as? String).flatMap(iso.date(from:)),
                            terminating: meta["deletionTimestamp"] != nil, containers: containers)

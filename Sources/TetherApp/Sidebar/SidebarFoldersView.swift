@@ -134,8 +134,9 @@ struct HostNode<Label: View, Children: View>: View {
         if model.sessions.sessions(for: key).contains(where: { !$0.phase.isDead }) { return true }
         if !model.fileTabs.tabs(for: key).isEmpty { return true }
         guard !target.isLocal else { return false }
+        guard let monitor = model.existingMonitor(for: target) else { return false }
         let open = Set(model.sessions.sessions(for: key).map(\.descriptor.remoteSessionName))
-        return model.monitor(for: target).remoteSessions.contains { !open.contains($0.name) }
+        return monitor.remoteSessions.contains { !open.contains($0.name) }
     }
 }
 

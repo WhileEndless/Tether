@@ -32,6 +32,17 @@ public enum SessionExport {
     public static func writeText(recording: URL?, from offset: Int = 0, length: Int? = nil, dropLast: Int, lines: [String], to url: URL,
                                  key: SymmetricKey? = RecordingCrypto.key) throws {
         try write(to: url) { out in
+            // Buffer UTF-8 lines into 128 KB chunks to avoid hundreds of thousands of per-line write(2) syscalls.
+            let flushThreshold = 128 << 10
+            var buffer = Data(capacity: flushThreshold + 4096)
+            func emitLine(_ line: String) throws {
+                buffer.append(contentsOf: line.utf8)
+                buffer.append(0x0a)
+                if buffer.count >= flushThreshold {
+                    try out.write(contentsOf: buffer)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+            }
             if let recording {
                 // Lines are held back deep enough to find the seam (also where a program redrawing
                 // made the text much longer than memory), so none also in `lines` is written.
@@ -40,7 +51,7 @@ public enum SessionExport {
                 func take(_ new: [String]) throws {
                     for line in new {
                         try held.push(line) { item in
-                            try out.write(contentsOf: Data((item.line + "\n").utf8))
+                            try emitLine(item.line)
                             return true
                         }
                     }
@@ -51,9 +62,10 @@ public enum SessionExport {
                 try take(text.finish())
                 let tail = held.rest.map(\.line)
                 let cut = dropLast > 0 ? HistorySeam.overlap(tail: tail, memoryHead: lines, expected: dropLast) : 0
-                for line in tail.dropLast(cut) { try out.write(contentsOf: Data((line + "\n").utf8)) }
+                for line in tail.dropLast(cut) { try emitLine(line) }
             }
-            for line in lines { try out.write(contentsOf: Data((line + "\n").utf8)) }
+            for line in lines { try emitLine(line) }
+            if !buffer.isEmpty { try out.write(contentsOf: buffer) }
         }
     }
 
@@ -68,15 +80,18 @@ public enum SessionExport {
 
     /// The recording's output in order, from byte `start` up to byte `length` (the end when nil).
     private static func forEachChunk(of recording: URL, from start: Int = 0, length: Int?, key: SymmetricKey?, _ body: (Data) throws -> Void) throws {
-        var at = 0
+        var at = max(start, 0)
         let end = length ?? Int.max
-        try RecordingReader.forEachChunk(of: recording, key: key) { chunk in
+        guard at < end else { return }
+        try RecordingReader.forEachChunk(of: recording, from: at, key: key) { chunk in
             let chunkStart = at
             at += chunk.count
             guard chunkStart < end else { return false }
-            guard at > start else { return true }        // before the place asked for
-            let lower = max(start - chunkStart, 0), upper = min(end - chunkStart, chunk.count)
-            if upper > lower { try body(Data(chunk[chunk.startIndex + lower ..< chunk.startIndex + upper])) }
+            let upper = min(end - chunkStart, chunk.count)
+            if upper > 0 {
+                let slice = upper < chunk.count ? Data(chunk[chunk.startIndex ..< (chunk.startIndex + upper)]) : chunk
+                try body(slice)
+            }
             return at < end
         }
     }

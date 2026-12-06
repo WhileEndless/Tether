@@ -25,6 +25,7 @@ final class KeyboardRouter {
                 view.sendMapped(mapping.bytes)
                 return nil
             }
+            if view.handleModifiedReturn(event) { return nil }
             return event
         }
     }

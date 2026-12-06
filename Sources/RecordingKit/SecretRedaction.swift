@@ -56,6 +56,18 @@ public struct SecretRedactor: Sendable {
             return out
         }
 
+        /// Scans without building an output buffer (stops on first secret match).
+        mutating func scanForAnyMatch(_ data: some Sequence<UInt8>) -> Bool {
+            for b in data {
+                line.append(b)
+                if b == 0x0a || line.count >= SecretRedactor.maxLine {
+                    _ = take()
+                    if masked > 0 { return true }
+                }
+            }
+            return masked > 0
+        }
+
         public mutating func finish() -> [UInt8] { take() }
 
         private mutating func take() -> [UInt8] {
@@ -72,9 +84,9 @@ public struct SecretRedactor: Sendable {
                 return maskBody(line)
             }
             var bytes = line
+            var ns = text as NSString
+            var range = NSRange(location: 0, length: ns.length)
             for rule in redactor.rules {
-                let ns = text as NSString
-                let range = NSRange(location: 0, length: ns.length)
                 if let end = rule.end {
                     // The block's first line stays (it says what was there); the end may be on it too.
                     if let m = rule.regex.firstMatch(in: text, range: range) {
@@ -95,15 +107,21 @@ public struct SecretRedactor: Sendable {
                     masked += 1
                     changed = true
                 }
-                if changed { text = Self.latin1(bytes) }
+                if changed {
+                    text = Self.latin1(bytes)
+                    ns = text as NSString
+                    range = NSRange(location: 0, length: ns.length)
+                }
             }
             return bytes
         }
 
+        private static let redactedPrefix = Array("[REDACTED".utf8)
+
         /// Whether the range is (inside) a mask already, so a later, wider rule leaves it alone.
         private func isMasked(_ bytes: [UInt8], _ r: NSRange) -> Bool {
             let slice = bytes[r.location..<(r.location + r.length)]
-            return slice.allSatisfy { $0 == UInt8(ascii: "*") } || slice.starts(with: Array("[REDACTED".utf8))
+            return slice.allSatisfy { $0 == UInt8(ascii: "*") } || slice.starts(with: Self.redactedPrefix)
         }
 
         /// A line inside a block: everything but its line ending and leading spaces is masked.
@@ -115,7 +133,7 @@ public struct SecretRedactor: Sendable {
         }
 
         static func latin1(_ bytes: [UInt8]) -> String {
-            String(String.UnicodeScalarView(bytes.map { Unicode.Scalar($0) }))
+            String(bytes: bytes, encoding: .isoLatin1) ?? String(String.UnicodeScalarView(bytes.map { Unicode.Scalar($0) }))
         }
     }
 
@@ -170,13 +188,13 @@ extension SecretRedactor {
         if RecordingCrypto.isEncrypted(url) && fileKey == nil { return .notNow }
         // Looked through first without writing anything: most files have nothing to mask, and a
         // copy of each (decrypted, recompressed, encrypted again) would be written for nothing.
+        // Stop scanning as soon as the first match is found.
         do {
             var scan = stream()
             try RecordingReader.forEachChunk(ofFile: url, key: loaded) { chunk in
-                _ = scan.feed(chunk)
-                return true
+                !scan.scanForAnyMatch(chunk)
             }
-            _ = scan.finish()
+            if scan.masked == 0 { _ = scan.finish() }
             guard scan.masked > 0 else { return .done(masked: 0) }
         } catch {
             return .failed
@@ -199,6 +217,7 @@ extension SecretRedactor {
             try writer.write(Data(stream.finish()))
             try writer.finish()
             guard stream.masked > 0 else { return .done(masked: 0) }    // nothing to change: the file stays
+            try output.synchronize()
             try output.close()
             let date = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
             _ = try fm.replaceItemAt(url, withItemAt: tmp)

@@ -7,10 +7,12 @@ struct ConfigFileEditorView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
+    @State private var hostCount = 0
     @State private var original = ""
     @State private var error: String?
     /// The file is there but could not be read: an empty editor saved would replace it.
     @State private var readFailed = false
+    @State private var loadedURL: URL?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -27,11 +29,12 @@ struct ConfigFileEditorView: View {
             .padding()
             TextEditor(text: $text)
                 .font(.system(.body, design: .monospaced))
+                .disabled(loadedURL != model.settings.resolvedSSHConfigURL || readFailed)
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .background(Color(nsColor: .textBackgroundColor))
             HStack {
-                Text("\(SSHConfigDocument(text: text).hosts.count) host blocks")
+                Text("\(hostCount) host blocks")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Open Backups Folder") { NSWorkspace.shared.open(model.configBackupDirectory) }
@@ -39,20 +42,38 @@ struct ConfigFileEditorView: View {
                 Button("Save") { save() }
                     .keyboardShortcut("s")
                     .prominentGlassButtonStyle()
-                    .disabled(text == original || readFailed)
+                    .disabled(text == original || readFailed || loadedURL != model.settings.resolvedSSHConfigURL)
             }
             .padding()
         }
         .frame(width: 720, height: 560)
-        .onAppear {
+        .task(id: text) {
+            let snapshot = text
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let count = await Task.detached { SSHConfigDocument(text: snapshot).hosts.count }.value
+            if !Task.isCancelled { hostCount = count }
+        }
+        .task(id: model.settings.resolvedSSHConfigURL) {
             let url = model.settings.resolvedSSHConfigURL
-            if let read = try? String(contentsOf: url, encoding: .utf8) {
-                original = read
-            } else if FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) {
+            loadedURL = nil
+            readFailed = false
+            error = nil
+            let result = await Task.detached {
+                Result { try String(contentsOf: url, encoding: .utf8) }
+            }.value
+            guard !Task.isCancelled, url == model.settings.resolvedSSHConfigURL else { return }
+            switch result {
+            case .success(let value): original = value
+            case .failure(let failure as NSError) where failure.domain == NSCocoaErrorDomain && failure.code == NSFileReadNoSuchFileError:
+                original = ""
+            case .failure:
+                original = ""
                 readFailed = true
                 error = "The file could not be read, so it cannot be edited here."
             }
             text = original
+            loadedURL = url
         }
     }
 

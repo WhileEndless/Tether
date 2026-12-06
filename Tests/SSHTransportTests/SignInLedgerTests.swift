@@ -70,4 +70,13 @@ import Testing
         ledger.handLateSave(login: "web", password: "late", to: "t2")
         #expect(ledger.ended(token: "t2", end: .succeeded)?.password == "late")
     }
+
+    /// Pending late saves are cleared on lock so they never linger in memory.
+    @Test func clearLateSavesDropsPendingEntries() {
+        let ledger = SignInLedger()
+        ledger.saveLate(login: "web", .init(password: "late", item: "web"))
+        ledger.clearLateSaves()
+        ledger.handLateSave(login: "web", password: "late", to: "t1")
+        #expect(ledger.ended(token: "t1", end: .succeeded) == nil)
+    }
 }

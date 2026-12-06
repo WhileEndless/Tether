@@ -16,11 +16,12 @@ final class ProcessBridge: LocalProcessDelegate, @unchecked Sendable {
     private var exitCode: Int32?
     private var lastReceive = DispatchTime.now().uptimeNanoseconds
     private var exitObserved: UInt64 = 0
-    // Accessed only by deliveryQueue. Batch tiny PTY reads before allocating queue entries or
-    // encrypted files; interactive output is held for at most four milliseconds.
+    // Accessed only by deliveryQueue. Idle/interactive reads flush immediately (0 ms echo delay);
+    // sustained bursts coalesce for up to 4 ms or 64 KiB before allocating queue entries or files.
     private var incoming: [UInt8] = []
     private var flushGeneration = 0
     private var flushScheduled = false
+    private var lastFlush: UInt64 = 0
     private var size: winsize
     private let jobID = UUID()
     @MainActor weak var owner: TerminalSession?
@@ -55,9 +56,14 @@ final class ProcessBridge: LocalProcessDelegate, @unchecked Sendable {
 
     func dataReceived(slice: ArraySlice<UInt8>) {
         guard !lock.withLock({ cancelled }) else { return }
-        lock.withLock { lastReceive = DispatchTime.now().uptimeNanoseconds }
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { lastReceive = now }
+        let wasEmpty = incoming.isEmpty
         incoming.append(contentsOf: slice)
-        if incoming.count >= 64 << 10 { flushInput(); return }
+        if incoming.count >= 64 << 10 || (wasEmpty && now &- lastFlush >= 4_000_000) {
+            flushInput()
+            return
+        }
         guard !flushScheduled else { return }
         flushScheduled = true
         let generation = flushGeneration
@@ -70,6 +76,7 @@ final class ProcessBridge: LocalProcessDelegate, @unchecked Sendable {
     private func flushInput() {
         flushGeneration += 1
         flushScheduled = false
+        lastFlush = DispatchTime.now().uptimeNanoseconds
         let bytes = incoming
         incoming.removeAll(keepingCapacity: true)
         guard !bytes.isEmpty, !lock.withLock({ cancelled }) else { return }
@@ -122,11 +129,10 @@ final class ProcessBridge: LocalProcessDelegate, @unchecked Sendable {
     @MainActor private func received(_ data: Data?) {
         guard !lock.withLock({ cancelled }), let owner, owner.isCurrent(process) else { cancel(); return }
         if let data, !data.isEmpty {
-            ready = Array(data)
+            ready.removeAll(keepingCapacity: ready.capacity <= (64 << 10))
+            ready.append(contentsOf: data)
             readyOffset = 0
-            OutputScheduler.shared.enqueue(id: jobID, visible: { [weak self] in self?.owner?.isOnScreen == true }) { [weak self] in
-                self?.step() ?? false
-            }
+            scheduleDelivery()
             return
         }
         let end = lock.withLock { () -> (Bool, Int32?, Bool) in reading = false; return (ended, exitCode, more) }
@@ -137,13 +143,23 @@ final class ProcessBridge: LocalProcessDelegate, @unchecked Sendable {
         }
     }
 
+    @MainActor private func scheduleDelivery() {
+        OutputScheduler.shared.enqueue(id: jobID, visible: { [weak self] in self?.owner?.isOnScreen == true }) { [weak self] in
+            self?.step() ?? false
+        }
+    }
+
     @MainActor private func step() -> Bool {
         guard !lock.withLock({ cancelled }), let owner, owner.isCurrent(process) else { cancel(); return false }
-        let end = min(readyOffset + 2048, ready.count)
+        if let sink = owner.sink, sink.needsOutputCatchUp {
+            sink.afterPendingOutput { [weak self] _ in self?.scheduleDelivery() }
+            return false
+        }
+        let end = min(readyOffset + 4096, ready.count)
         owner.processOutput(ready[readyOffset..<end])
         readyOffset = end
         if end < ready.count { return true }
-        ready.removeAll(keepingCapacity: true)
+        ready.removeAll(keepingCapacity: ready.capacity <= (64 << 10))
         readyOffset = 0
         lock.withLock { reading = false }
         requestRead()

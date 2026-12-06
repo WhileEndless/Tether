@@ -59,6 +59,25 @@ public final class CommandSampler {
     /// Problems of the looks, for the user to inspect (never shown in the terminal).
     public private(set) var diagnostics = DiagnosticLog()
 
+    /// Coarse activity indicator for tab and sidebar icons: only changes when a command crosses
+    /// between quiet and active CPU/I/O, avoiding 3 s SwiftUI redraws while idle.
+    public struct ActivitySummary: Equatable, Sendable {
+        /// Rounded CPU % when >= 1%, nil while practically idle (< 1%).
+        public var cpuPercent: Int?
+        /// True when combined disk + network I/O is at least 20 KB/s.
+        public var ioBusy: Bool
+        public init(cpuPercent: Int? = nil, ioBusy: Bool = false) {
+            self.cpuPercent = cpuPercent
+            self.ioBusy = ioBusy
+        }
+    }
+
+    public private(set) var activitySummary = ActivitySummary()
+    /// Executable name of the running foreground command leader (only mutates on change).
+    public private(set) var leaderName: String?
+    /// Full command line of the running foreground command leader (only mutates on change).
+    public private(set) var leaderCommandLine: String?
+
     public func clearDiagnostics() { diagnostics.clear() }
     public static let liveSamples = 60
 
@@ -75,6 +94,8 @@ public final class CommandSampler {
     @ObservationIgnored public var keepConnections = true
     /// Rates per process on the host, when its traffic stream runs (Linux with nethogs).
     @ObservationIgnored public var traffic: ProcessTraffic?
+    /// Whether the terminal had recent user input or visible output (keeps quiescent backoff responsive).
+    @ObservationIgnored public var hasRecentTerminalActivity: () -> Bool = { false }
 
     @ObservationIgnored private let anchor: () async -> ShellAnchor?
     @ObservationIgnored private let context: () -> Context
@@ -84,6 +105,7 @@ public final class CommandSampler {
     /// What tmux named while a look found the shell idle: the shell itself.
     @ObservationIgnored private var idleForeground: String?
     @ObservationIgnored private var watchers = 0
+    @ObservationIgnored private var quiescentLooks = 0
     @ObservationIgnored private var previous: CommandFrame?
     @ObservationIgnored private var failures = 0
     /// After a reconnect, the open record still has to be matched against what runs now.
@@ -121,11 +143,19 @@ public final class CommandSampler {
     /// A view shows this terminal's command details (faster looks, also while idle).
     public func watch() {
         watchers += 1
+        quiescentLooks = 0
         hub?.wake()
     }
 
     public func unwatch() {
         watchers = max(watchers - 1, 0)
+    }
+
+    /// Input or visible output occurred in this terminal: snap back from quiescent backoff.
+    public func noteTerminalActivity() {
+        guard quiescentLooks > 0 else { return }
+        quiescentLooks = 0
+        if online && status == .running { hub?.wake() }
     }
 
     /// The terminal closed: a running record stops being tracked, a short one seen last is kept.
@@ -151,14 +181,20 @@ public final class CommandSampler {
     @ObservationIgnored private var shortCommand: (pid: Int, commandLine: String, since: Date)?
 
     var isOnline: Bool { online }
+    var isWatchedByUI: Bool { watchers > 0 }
     var currentEpoch: Int { epoch }
 
     /// Seconds between looks, set by the app (Settings ▸ Monitoring); faster while details show
-    /// and right after a command appeared (its CPU and speeds need a second look).
+    /// and right after a command appeared (its CPU and speeds need a second look). Backs off
+    /// automatically when a foreground program (e.g. idle TUI or agent) shows zero CPU/I/O.
     @ObservationIgnored public var lookInterval: TimeInterval = 3
 
     var interval: TimeInterval {
         if watchers > 0 || (status == .running && samples.count < 2) { return min(2, lookInterval) }
+        if status == .running && !hasRecentTerminalActivity() {
+            if quiescentLooks >= 6 { return max(lookInterval, 20) }
+            if quiescentLooks >= 3 { return max(lookInterval, 10) }
+        }
         // Without a watcher or tmux, a new command is only noticed by looking: not too seldom.
         return watchedBusy == nil && foreground == nil ? max(lookInterval, 5) : lookInterval
     }
@@ -174,12 +210,18 @@ public final class CommandSampler {
         return foreground != idleForeground
     }
 
+    /// Seconds until this terminal next wants a look, or nil when idle and watched (no look needed).
+    func timeUntilDue(at now: Date) -> TimeInterval? {
+        guard shouldLook else { return nil }
+        guard let last = lastLookAt else { return 0 }
+        let wait = failures > 0 ? Backoff.delay(base: interval, doublings: failures, longest: 30, maxDoublings: 4) : interval
+        return max(0, wait - now.timeIntervalSince(last))
+    }
+
     /// Whether this terminal wants a look now (its interval passed, with a pause after failures).
     func isDue(at now: Date) -> Bool {
-        guard shouldLook else { return false }
-        guard let last = lastLookAt else { return true }
-        let wait = failures > 0 ? Backoff.delay(base: interval, doublings: failures, longest: 30, maxDoublings: 4) : interval
-        return now.timeIntervalSince(last) >= wait - 0.05
+        guard let remaining = timeUntilDue(at: now) else { return false }
+        return remaining <= 0.05
     }
 
     /// The shell's anchor, asked fresh (tmux) and remembered for the watcher.
@@ -250,6 +292,7 @@ public final class CommandSampler {
         case .busy(let pid, let commandLine):
             endShortCommand(at: date)
             watchedBusy = true
+            quiescentLooks = 0
             idleSeenAt = nil
             if let record, record.isRunning, record.pid == pid { break }
             // Another program took over: the one recorded ended now (more exact than its last look).
@@ -259,6 +302,10 @@ public final class CommandSampler {
             endShortCommand(at: date)
             finish(.finished, at: date)
             watchedBusy = false
+            quiescentLooks = 0
+            if activitySummary != ActivitySummary() { activitySummary = ActivitySummary() }
+            if leaderName != nil { leaderName = nil }
+            if leaderCommandLine != nil { leaderCommandLine = nil }
             if online { idleSeenAt = date }
             // The watcher is sure: no look is needed to show that nothing runs.
             if online, status == .running || status == .waiting {
@@ -309,6 +356,10 @@ public final class CommandSampler {
         misses = 0
         guard let leader = new.leader else {
             status = .idle
+            quiescentLooks = 0
+            if activitySummary != ActivitySummary() { activitySummary = ActivitySummary() }
+            if leaderName != nil { leaderName = nil }
+            if leaderCommandLine != nil { leaderCommandLine = nil }
             idleSeenAt = new.takenAt
             idleForeground = foreground
             if !resumeChecked { resume(with: nil, at: new.takenAt) }
@@ -320,6 +371,8 @@ public final class CommandSampler {
             return
         }
         status = .running
+        if leaderName != leader.name { leaderName = leader.name }
+        if leaderCommandLine != leader.commandLine { leaderCommandLine = leader.commandLine }
         if !resumeChecked { resume(with: leader, at: new.takenAt) }
         let same: Bool
         if let last = previous?.leader {
@@ -334,6 +387,7 @@ public final class CommandSampler {
             finish(.finished)
             samples = []
             previous = nil
+            quiescentLooks = 0
             if keepHistory, let history {
                 let c = context()
                 // The watcher saw it start (to the half second): a better start than ps's whole seconds.
@@ -345,6 +399,16 @@ public final class CommandSampler {
         }
         let rates = traffic?.rates(for: Set(new.processes.map(\.pid)))
         let sample = Self.sample(new, previous: previous, traffic: rates)
+        let io = [sample.received, sample.sent, sample.read, sample.written].compactMap { $0 }.reduce(0, +)
+        let cpuVal = sample.cpu.flatMap { $0.isFinite ? $0 : nil }
+        let summary = ActivitySummary(cpuPercent: cpuVal.flatMap { $0 >= 1.0 ? Int($0.rounded()) : nil },
+                                      ioBusy: io >= 20_000)
+        if activitySummary != summary { activitySummary = summary }
+        if (cpuVal ?? 0) < 1.0 && io < 20_000 {
+            quiescentLooks = min(quiescentLooks + 1, 10)
+        } else {
+            quiescentLooks = 0
+        }
         processCPU = Self.cpuByProcess(new, previous: previous)
         connections = Self.connections(new, previous: previous)
         // The time since the previous look (also after a slower, backed-off one); a longer gap is a

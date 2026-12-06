@@ -97,18 +97,18 @@ struct LatencyBadge: View {
     var fallback: Double? = nil
 
     var body: some View {
-        let quality = stats?.quality ?? (fallback == nil ? .unknown : .good)
+        let quality = stats?.quality ?? .unknown
         HStack(spacing: 6) {
             Circle().fill(color(quality)).frame(width: 8, height: 8)
-            Text("Latency").uiFont(.caption).foregroundStyle(.secondary)
+            Text(stats?.median == nil && fallback != nil ? "Last command response" : "Latency").uiFont(.caption).foregroundStyle(.secondary)
             Text(LatencyStats.format(stats?.median ?? fallback))
                 .font(.callout.monospacedDigit().weight(.semibold))
             if let j = stats?.jitter {
                 Text("Jitter ±\(LatencyStats.format(j))").uiFont(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
-            Text(quality.rawValue).uiFont(.caption).foregroundStyle(color(quality))
+            if stats?.median != nil { Text(quality.rawValue).uiFont(.caption).foregroundStyle(color(quality)) }
         }
-        .help("Latency: round-trip time to the server (median of recent samples). Jitter: how much it varies between samples — high jitter makes typing feel uneven.")
+        .help(stats?.median == nil && fallback != nil ? "Elapsed time including remote command execution." : "Latency: round-trip time to the server (median of recent samples). Jitter: how much it varies between samples — high jitter makes typing feel uneven.")
     }
 
     func color(_ q: LatencyStats.Quality) -> Color {
@@ -271,7 +271,6 @@ struct MetricTile: View {
                 Text(valueText ?? "\(Int((value * 100).rounded()))%")
                     .font(.system(.title3, design: .rounded).weight(.semibold).monospacedDigit())
                     .foregroundStyle(value > 0.9 ? .red : value > 0.75 ? .orange : .primary)
-                    .contentTransition(.numericText(value: value))
                 }
             }
             if series.count > 1 {
@@ -284,7 +283,6 @@ struct MetricTile: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 12).fill(.quaternary.opacity(0.5)))
-        .animation(.smooth, value: value)
     }
 }
 

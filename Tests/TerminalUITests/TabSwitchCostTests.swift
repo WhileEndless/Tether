@@ -25,6 +25,112 @@ import TetherCore
         return (session, view)
     }
 
+    @Test func typingAdvancesThePendingDisplayDeadline() {
+        let (session, view) = terminal(lines: 0, scrollback: 100)
+        defer { TetherTerminalView.drawHoldOverride = nil; TerminalRegistry.shared.remove(session.id) }
+        TetherTerminalView.drawHoldOverride = 0
+        view.setNeedsDisplay(view.bounds)
+        TetherTerminalView.drawHoldOverride = 0.1
+        view.setNeedsDisplay(view.bounds)
+        let idle = view.heldDeadline
+        TetherTerminalView.drawHoldOverride = 0.033
+        view.sendMapped([0x61])
+        let interactive = view.heldDeadline
+        #expect(interactive < idle)
+        view.setNeedsDisplay(view.bounds)
+        #expect(view.heldDeadline == interactive)
+    }
+
+    @Test func wheelAdvancesOnlyAPendingLiveScroll() async throws {
+        _ = NSApplication.shared
+        let (session, view) = terminal(lines: 200, scrollback: 500)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.contentView = view
+        window.orderFrontRegardless()
+        defer {
+            TetherTerminalView.drawHoldOverride = nil
+            window.orderOut(nil)
+            window.close()
+            TerminalRegistry.shared.remove(session.id)
+        }
+        view.flushHiddenOutput()
+        view.scrollDown(lines: 500)
+        let bottom = view.getTerminal().buffer.yDisp
+        #expect(bottom > 1)
+        TetherTerminalView.drawHoldOverride = 0
+        view.setNeedsDisplay(view.bounds)
+        TetherTerminalView.drawHoldOverride = 1
+        view.setNeedsDisplay(view.bounds)
+        let idle = view.heldDeadline
+
+        func wheel(_ lines: Int32) async throws {
+            let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                          wheel1: lines, wheel2: 0, wheel3: 0))
+            let event = try #require(NSEvent(cgEvent: cg))
+            view.willHandleWheel(up: event.scrollingDeltaY > 0)
+            view.scrollWheel(with: event)
+            await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+        }
+
+        try await wheel(-1)
+        #expect(view.getTerminal().buffer.yDisp == bottom)
+        #expect(view.heldDeadline == idle)
+        #expect(view.heldDirty != nil)
+        try await wheel(1)
+        #expect(view.getTerminal().buffer.yDisp < bottom)
+        #expect(view.heldDirty == nil)
+    }
+
+    @Test func liveWheelCommitsOnceWithoutOpaqueLayerConflict() async throws {
+        _ = NSApplication.shared
+        let (session, view) = terminal(lines: 200, scrollback: 500)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.contentView = view
+        window.orderFrontRegardless()
+        defer {
+            TetherTerminalView.drawHoldOverride = nil
+            window.orderOut(nil)
+            window.close()
+            TerminalRegistry.shared.remove(session.id)
+        }
+        view.flushHiddenOutput()
+        view.scrollDown(lines: 500)
+        #expect(view.layer?.isOpaque == false)
+
+        let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                      wheel1: 1, wheel2: 0, wheel3: 0))
+        let event = try #require(NSEvent(cgEvent: cg))
+        let before = view.getTerminal().buffer.yDisp
+        view.willHandleWheel(up: true)
+        view.scrollWheel(with: event)
+        // Both of SwiftTerm's scrollTo invalidations collapse into one commit, leaving nothing
+        // held for willHandleWheel's next-turn async block to double-draw.
+        #expect(view.getTerminal().buffer.yDisp == before - 1)
+        #expect(view.heldDirty == nil)
+        await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+        #expect(view.heldDirty == nil)
+    }
+
+    @Test func snapshotMatchesWrappedUnicodeAndTheFollowingOutputIsSeparate() async throws {
+        let (session, view) = terminal(lines: 0, scrollback: 100)
+        defer { TerminalRegistry.shared.remove(session.id) }
+        view.feed(Array(String(repeating: "界e\u{301}", count: 100).utf8)[...])
+        let capture = view.requestTextSnapshot()
+        view.feed(Array("\r\nlater".utf8)[...])
+        let cut = try await capture()
+        #expect(cut.logical == [String(repeating: "界e\u{301}", count: 100)])
+        let next = try await view.textSnapshot()
+        #expect(next.physical == view.scrollbackText().lines)
+        #expect(next.logical.last == "later")
+        #expect(!cut.logical.contains("later"))
+    }
+
     @Test func switchingTabsIsQuickAndKeepsTheWidth() async throws {
         _ = NSApplication.shared
         let (a, viewA) = terminal(lines: 40_000, scrollback: 50_000)

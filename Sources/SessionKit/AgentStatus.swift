@@ -31,6 +31,12 @@ public enum ProgramStatus: Equatable, Sendable {
         return .update(state: state, kind: fields["kind"], message: decoded("msg") ?? decoded("title"), app: fields["app"])
     }
 
+    /// True when the program explicitly cleared its status (`state=clear`).
+    public var isClear: Bool {
+        if case .update(let state, _, _, _) = self { return state == "clear" }
+        return false
+    }
+
     /// What the update means for the tab (nil: nothing to show, e.g. `clear`).
     public var activity: AgentActivity? {
         guard case .update(let state, let kind, let message, _) = self else { return nil }
@@ -60,6 +66,13 @@ public enum ProgramStatus: Equatable, Sendable {
 /// the complete supported Codex payload as well as its small DCS wrapper.
 public struct TmuxPassthrough {
     private var held: [UInt8] = []
+    /// Incremental state while inside an active `ESC P tmux;` payload so multi-chunk payloads
+    /// (e.g. 134 KiB Codex OSC 52 clipboard transfers arriving in 2 KiB slices) are scanned in O(N)
+    /// total instead of rescanning the accumulated prefix from byte 0 on every chunk.
+    private var inPayload = false
+    private var rawHeld: [UInt8] = []
+    private var decoded: [UInt8] = []
+    private var pendingEsc = false
     private static let start = Array("\u{1b}Ptmux;".utf8)
     static let limit = 256 * 1024
 
@@ -67,42 +80,88 @@ public struct TmuxPassthrough {
 
     public mutating func filter(_ bytes: [UInt8]) -> [UInt8] {
         // Nearly every chunk: nothing held and no `ESC P` in it — passed on without copying.
-        if held.isEmpty, !Self.holdsDCS(bytes), Self.partialStart(bytes) == nil { return bytes }
-        var input = held + bytes
-        held = []
-        guard input.count >= 2, Self.find(Self.start, in: input, from: 0) != nil || Self.partialStart(input) != nil else { return input }
+        if !inPayload, held.isEmpty, !Self.holdsDCS(bytes), Self.partialStart(bytes) == nil { return bytes }
         var out: [UInt8] = []
-        out.reserveCapacity(input.count)
         var i = 0
+        let input: [UInt8]
+        if inPayload {
+            input = bytes
+        } else if held.isEmpty {
+            input = bytes
+        } else {
+            var combined = held
+            combined.append(contentsOf: bytes)
+            held = []
+            input = combined
+        }
+        out.reserveCapacity(input.count)
         while i < input.count {
-            if let s = Self.find(Self.start, in: input, from: i) {
-                out += input[i..<s]
-                var j = s + Self.start.count
-                var inner: [UInt8] = []
+            if inPayload {
                 var ended = false
-                while j < input.count {
-                    if input[j] == 0x1b, j + 1 < input.count {
-                        if input[j + 1] == 0x1b { inner.append(0x1b); j += 2; continue }
-                        if input[j + 1] == 0x5c { j += 2; ended = true; break }      // ESC \ ends it
-                    } else if input[j] == 0x1b {
-                        break                                                    // cut after an ESC
+                let rawStart = i
+                while i < input.count {
+                    let b = input[i]
+                    if pendingEsc {
+                        pendingEsc = false
+                        if b == 0x1b {
+                            decoded.append(0x1b)
+                            i += 1
+                            continue
+                        }
+                        if b == 0x5c {
+                            i += 1
+                            ended = true
+                            break
+                        }
+                        decoded.append(0x1b)
+                        decoded.append(b)
+                        i += 1
+                        continue
                     }
-                    inner.append(input[j]); j += 1
+                    if b == 0x1b {
+                        pendingEsc = true
+                        i += 1
+                        continue
+                    }
+                    decoded.append(b)
+                    i += 1
                 }
-                if !ended {
-                    if input.count - s <= Self.limit { held = Array(input[s...]); return out }
-                    out += input[s...]                                           // too long: as it was
+                if ended {
+                    out.append(contentsOf: decoded)
+                    inPayload = false
+                    pendingEsc = false
+                    rawHeld.removeAll(keepingCapacity: false)
+                    decoded.removeAll(keepingCapacity: false)
+                } else {
+                    rawHeld.append(contentsOf: input[rawStart..<i])
+                    if rawHeld.count > Self.limit {
+                        out.append(contentsOf: rawHeld)
+                        inPayload = false
+                        pendingEsc = false
+                        rawHeld.removeAll(keepingCapacity: false)
+                        decoded.removeAll(keepingCapacity: false)
+                    }
                     return out
                 }
-                out += inner
-                i = j
+            }
+            if i >= input.count { break }
+            if let s = Self.find(Self.start, in: input, from: i) {
+                out.append(contentsOf: input[i..<s])
+                inPayload = true
+                pendingEsc = false
+                rawHeld = Self.start
+                decoded.removeAll(keepingCapacity: true)
+                i = s + Self.start.count
             } else {
-                if let p = Self.partialStart(input), p >= i { out += input[i..<p]; held = Array(input[p...]); return out }
-                out += input[i...]
+                if let p = Self.partialStart(input), p >= i {
+                    out.append(contentsOf: input[i..<p])
+                    held = Array(input[p...])
+                    return out
+                }
+                out.append(contentsOf: input[i...])
                 break
             }
         }
-        input = []
         return out
     }
 

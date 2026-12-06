@@ -60,7 +60,7 @@ import TmuxControl
         driver.write = { log.written.append($0) }
         driver.display = { log.shown += $0 }
         driver.size = { (80, 2) }
-        driver.screenTail = { HistoryCatchUp.Anchor(lines: anchor, lastRow: lastRow) }
+        driver.screenTail = { $0(HistoryCatchUp.Anchor(lines: anchor, lastRow: lastRow)) }
         driver.lastPosition = { last }
         return (driver, log)
     }

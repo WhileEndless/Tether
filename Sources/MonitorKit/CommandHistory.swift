@@ -254,6 +254,9 @@ public final class CommandHistoryStore {
     @ObservationIgnored private let runID = String(UUID().uuidString.prefix(8)).lowercased()
     /// Pending files whose records were read into `records` (removed once their host is written).
     @ObservationIgnored private var mergedPending: Set<URL> = []
+    /// Per-host flush deadlines so a short command (`soon: true`, 1 s) on one host does not
+    /// prematurely flush long-running sample batches (`300 s`) on unrelated hosts.
+    @ObservationIgnored private var hostDeadlines: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private let writer = DispatchQueue(label: "tether.command-history", qos: .utility)
@@ -326,6 +329,7 @@ public final class CommandHistoryStore {
         guard let i = records.firstIndex(where: { $0.id == id }), records[i].isRunning else { return }
         if let processes { records[i].note(processes: processes, cpu: cpu, weight: weight, at: date) }
         if let connections { records[i].note(connections: connections, at: date) }
+        changed(records[i].hostKey, soon: false, record: id)
     }
 
     /// The terminal was disconnected for `seconds` while the command ran.
@@ -374,6 +378,7 @@ public final class CommandHistoryStore {
     public func forgetEncryptedFiles() {
         for name in sealedFiles {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name + ".json"))
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name + ".journal"))
             fileSizes[name] = nil
         }
         lockedFiles.subtract(sealedFiles)
@@ -415,6 +420,13 @@ public final class CommandHistoryStore {
         saveTask = nil
         writeDirty()
         writer.sync {}
+    }
+
+    public func finishWrites() async {
+        saveTask?.cancel()
+        saveTask = nil
+        writeDirty()
+        await withCheckedContinuation { done in writer.async { done.resume() } }
     }
 
     /// Reads the files (once; later calls do nothing). Readers load on first use too, but loading
@@ -490,14 +502,27 @@ public final class CommandHistoryStore {
             guard let plain = unpack(packed), let list = try? decoder.decode(HostFile.self, from: plain) else {
                 return .unreadable(size: data.count)
             }
-            return .records(list.records + readJournal(of: file, codec: codec), size: data.count)
+            switch readJournal(of: file, codec: codec) {
+            case .locked(let journalBytes):
+                return .locked(size: data.count + journalBytes)
+            case .records(let extra, let journalBytes):
+                return .records(list.records + extra, size: data.count + journalBytes)
+            }
         }
     }
 
+    private enum JournalContents {
+        case locked(size: Int)
+        case records([CommandRecord], size: Int)
+    }
+
     /// Records added to a file's journal since it was written, in order (later ones are newer).
-    /// A frame cut short (a crash while adding) ends it.
-    nonisolated static func readJournal(of file: URL, codec: Codec) -> [CommandRecord] {
-        guard let data = try? Data(contentsOf: file.deletingPathExtension().appendingPathExtension("journal")) else { return [] }
+    /// A frame cut short (a crash while adding) ends it. If any frame is locked, returns `.locked`
+    /// so the host's next rewrite never deletes unreadable encrypted journal records.
+    private nonisolated static func readJournal(of file: URL, codec: Codec) -> JournalContents {
+        guard let data = try? Data(contentsOf: file.deletingPathExtension().appendingPathExtension("journal")) else {
+            return .records([], size: 0)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         var out: [CommandRecord] = []
@@ -506,9 +531,15 @@ public final class CommandHistoryStore {
             let length = Int(data[pos..<(pos + 4)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
             let start = pos + 4
             guard length > 0, start + length <= data.endIndex else { break }
-            if case .data(let packed) = codec.open(data.subdata(in: start..<(start + length))),
-               let plain = unpack(packed), let list = try? decoder.decode([CommandRecord].self, from: plain) {
-                out += list
+            switch codec.open(data.subdata(in: start..<(start + length))) {
+            case .locked:
+                return .locked(size: data.count)
+            case .data(let packed):
+                if let plain = unpack(packed), let list = try? decoder.decode([CommandRecord].self, from: plain) {
+                    out += list
+                }
+            case .unreadable:
+                break
             }
             pos = start + length
         }
@@ -516,7 +547,7 @@ public final class CommandHistoryStore {
         // added after it, or it would never be read. Not cut off here — a reading can overlap a frame
         // being added — but noted, and the host's next write is the whole file, which removes the journal.
         if pos < data.endIndex { _ = tornJournals.withLock { $0.insert(file.deletingPathExtension().path) } }
-        return out
+        return .records(out, size: data.count)
     }
 
     /// Journals found to end in a frame cut short (by their host file's path).
@@ -534,8 +565,11 @@ public final class CommandHistoryStore {
         defer { try? handle.close() }
         let end = try handle.seekToEnd()
         var length = UInt32(frame.count).bigEndian
+        var payload = Data(capacity: 4 + frame.count)
+        withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
+        payload.append(frame)
         do {
-            try handle.write(contentsOf: Data(bytes: &length, count: 4) + frame)
+            try handle.write(contentsOf: payload)
         } catch {
             // Part of it may be there (a full disk): cut it off, or frames added later would sit
             // behind a broken one and never be read.
@@ -623,33 +657,53 @@ public final class CommandHistoryStore {
     private func changed(_ hostKey: String, soon: Bool, record: UUID? = nil) {
         dirty.insert(hostKey)
         if let record { changedRecords[hostKey, default: []].insert(record) } else { rewrite.insert(hostKey) }
-        if soon {
-            saveTask?.cancel()
-            saveTask = nil
-        } else if saveTask != nil {
-            return
+        let target = ContinuousClock.now.advanced(by: .seconds(soon ? 1 : 300))
+        if let existing = hostDeadlines[hostKey] {
+            if target < existing { hostDeadlines[hostKey] = target }
+        } else {
+            hostDeadlines[hostKey] = target
         }
+        rescheduleSave()
+    }
+
+    private func rescheduleSave() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard let earliest = hostDeadlines.values.min() else { return }
         saveTask = Task { [weak self] in
-            // Samples of a running command only now and then (a long build would rewrite the
-            // host's whole file every half minute); starts and ends at once.
-            try? await Task.sleep(for: .seconds(soon ? 1 : 300))
+            let remaining = ContinuousClock.now.duration(to: earliest)
+            if remaining > .zero { try? await Task.sleep(for: remaining) }
             guard !Task.isCancelled, let self else { return }
             self.saveTask = nil
-            self.writeDirty()
+            self.writeDirty(onlyDue: true)
+            self.rescheduleSave()
         }
     }
 
     /// Encoding, compression and sealing run on the writer queue (a host's file can be large); only
     /// a snapshot of the records is taken here. The sizes come back afterwards: over the limit, the
     /// oldest finished records go and the files are written again.
-    private func writeDirty() {
+    private func writeDirty(onlyDue: Bool = false) {
         prune()
-        let hosts = dirty
-        dirty = []
-        let changedNow = changedRecords, rewriteNow = rewrite
-        changedRecords = [:]
-        rewrite = []
+        let now = ContinuousClock.now
+        let hosts: Set<String>
+        if onlyDue {
+            hosts = Set(dirty.filter { host in
+                guard let deadline = hostDeadlines[host] else { return true }
+                return deadline <= now
+            })
+        } else {
+            hosts = dirty
+        }
         guard !hosts.isEmpty else { return }
+        dirty.subtract(hosts)
+        for h in hosts { hostDeadlines[h] = nil }
+        var changedNow: [String: Set<UUID>] = [:]
+        var rewriteNow: Set<String> = []
+        for h in hosts {
+            if let ids = changedRecords.removeValue(forKey: h) { changedNow[h] = ids }
+            if rewrite.remove(h) != nil { rewriteNow.insert(h) }
+        }
         // A host whose file cannot be opened now gets this run's pending file instead (never the
         // file itself); one that can is written whole, and its merged pending files go.
         // Only some records of a host changed, its file is there and its journal is still small:
@@ -705,6 +759,7 @@ public final class CommandHistoryStore {
                     guard let sealed = codec.seal(packed) else { sizes[host] = .some(nil); continue }
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                     try sealed.write(to: url, options: [.atomic])
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
                     sizes[host] = pending ? .some(0) : .some(sealed.count)
                     // The file holds everything now: its journal goes (also one cut short).
                     if !pending {

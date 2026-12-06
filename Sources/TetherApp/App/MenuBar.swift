@@ -48,7 +48,7 @@ struct MenuBarContent: View {
         if AppLock.shared.isLocked {
             Button("Unlock Tether…") { open() }
             Divider()
-            Button("Quit Tether") { NSApp.terminate(nil) }
+            Button("Quit Tether") { AppDelegate.requestTermination() }
         } else {
             unlockedMenu
         }
@@ -84,7 +84,7 @@ struct MenuBarContent: View {
         Divider()
         SettingsLink { Text("Settings…") }
             .keyboardShortcut(",")
-        Button("Quit Tether") { NSApp.terminate(nil) }
+        Button("Quit Tether") { AppDelegate.requestTermination() }
             .keyboardShortcut("q")
     }
 

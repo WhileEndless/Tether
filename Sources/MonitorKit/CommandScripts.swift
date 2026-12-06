@@ -65,7 +65,7 @@ need() {
   case $1 in
     stat) STAT=$(cat /proc/[0-9]*/stat 2>/dev/null) ;;
     ps) PSALL=$(ps -A -o pid= -o ppid= -o pgid= -o tpgid= -o stat= -o uid= -o user= -o time= -o rss= -o etime= -o args= 2>/dev/null) ;;
-    ssp) SSP=$({ ss -tunap 2>/dev/null || netstat -tunap 2>/dev/null; }) ;;
+    ssp) if command -v ss >/dev/null 2>&1; then SSP=$(ss -unap 2>/dev/null); else SSP=$(netstat -tunap 2>/dev/null); fi ;;
     ssi) SSI=$(ss -tinp 2>/dev/null) ;;
     icmp) ICMP=$(for f in icmp icmp6 raw raw6; do awk -v k="$f" 'NR > 1 && $10 ~ /^[1-9][0-9]*$/ { print k ":" $10 }' "/proc/net/$f" 2>/dev/null; done) ;;
     nettop) NT=$(nettop -L 1 -n -x -J bytes_in,bytes_out 2>/dev/null) ;;
@@ -97,13 +97,26 @@ probe() {
       '"$TREE")
     echo "@@procs"; printf '%s\n' "$T"
     P=$(printf '%s\n' "$T" | awk 'NR > 1 && NR <= 65 { print $1 }')
-    # Owner and disk counters of all processes in one awk (unreadable files, e.g. other users'
-    # io, are left out first: some awks stop at a file they cannot open).
-    F=""; for p in $P; do for f in "/proc/$p/status" "/proc/$p/io"; do [ -r "$f" ] && F="$F $f"; done; done
-    D=$([ -n "$F" ] && awk '{ split(FILENAME, a, "/"); p = a[3] }
-      FILENAME ~ /status$/ && $1 == "Uid:" { u[p] = $2 } FILENAME ~ /io$/ && $1 == "read_bytes:" { r[p] = $2 }
-      FILENAME ~ /io$/ && $1 == "write_bytes:" { w[p] = $2 }
-      END { for (p in u) print p "\t" u[p] "\t" ((p in r) ? r[p] " " w[p] : "-") }' $F 2>/dev/null)
+    # Owner and disk counters of all processes in one awk via getline (immune to short-lived PIDs
+    # exiting mid-probe, which would abort awk if passed as filename arguments).
+    D=$([ -n "$P" ] && awk -v plist="$P" 'BEGIN {
+      n = split(plist, ps, /[ \t\n]+/)
+      for (i = 1; i <= n; i++) {
+        p = ps[i]; if (p == "") continue
+        f = "/proc/" p "/status"
+        while ((getline l < f) > 0) {
+          if (l ~ /^Uid:/) { split(l, a, /[ \t]+/); u[p] = a[2]; break }
+        }
+        close(f)
+        f = "/proc/" p "/io"
+        while ((getline l < f) > 0) {
+          if (l ~ /^read_bytes:/) { split(l, a, /[ \t]+/); r[p] = a[2] }
+          else if (l ~ /^write_bytes:/) { split(l, a, /[ \t]+/); w[p] = a[2] }
+        }
+        close(f)
+      }
+      for (p in u) print p "\t" u[p] "\t" ((p in r) ? r[p] " " w[p] : "-")
+    }' 2>/dev/null)
     echo "@@detail"; printf '%s\n' "$D"
     # Command lines: arguments are NUL-separated; line breaks inside them become spaces too.
     echo "@@cmdline"
@@ -116,22 +129,23 @@ probe() {
     PIDS=" $(printf '%s ' $P)"
     need ssp; need ssi
     echo "@@sockets"
-    printf '%s\n' "$SSP" | awk -v pids="$PIDS" '
-      { for (i = 1; i <= NF; i++) {
+    { printf '%s\n' "$SSI"; printf '%s\n' "$SSP"; } | awk -v pids="$PIDS" '
+      /^[^ \t]/ { for (i = 1; i <= NF; i++) {
           p = ""
           if (match($i, /pid=[0-9]+/)) p = substr($i, RSTART + 4, RLENGTH - 4)
           else if ($i ~ /^[0-9]+\//) { p = $i; sub(/\/.*/, "", p) }
           if (p != "" && index(pids, " " p " ")) { print p "\t" $0; break } } }'
     echo "@@flows"; printf '%s\n' "$SSI" | tcp_counters "$PIDS"
     # ICMP (ping) and raw sockets: ss does not list them; their inodes are in /proc/net, matched
-    # against the processes' open files — only when the host has any such socket at all.
+    # against the processes' open files in a single batched ls+awk — only when the host has any.
     need icmp
     if [ -n "$ICMP" ]; then
       echo "@@icmp"
-      for p in $P; do
-        ls -l "/proc/$p/fd" 2>/dev/null | awk -v p="$p" -v want=" $(echo $ICMP) " '$NF ~ /^socket:\[/ { i = $NF; gsub(/[^0-9]/, "", i)
-          if (index(want, ":" i " ")) { k = substr(want, 1, index(want, ":" i " ") - 1); sub(/.* /, "", k); print p "\t" (k ~ /^icmp/ ? "ICMP" : "RAW") } }'
-      done
+      FDDIRS=""; for p in $P; do [ -d "/proc/$p/fd" ] && FDDIRS="$FDDIRS /proc/$p/fd"; done
+      [ -n "$FDDIRS" ] && ls -l $FDDIRS 2>/dev/null | awk -v want=" $(echo $ICMP) " '
+        /^\/proc\/[0-9]+\/fd:$/ { p = $0; sub(/^\/proc\//, "", p); sub(/\/fd:$/, "", p); next }
+        $NF ~ /^socket:\[/ { i = $NF; gsub(/[^0-9]/, "", i)
+          if (p != "" && index(want, ":" i " ")) { k = substr(want, 1, index(want, ":" i " ") - 1); sub(/.* /, "", k); print p "\t" (k ~ /^icmp/ ? "ICMP" : "RAW") } }'
     fi
   else
     need ps
@@ -170,7 +184,7 @@ export LC_ALL=C
 I="${1:-2}"
 if [ "$(uname -s)" = Darwin ] && command -v nettop >/dev/null 2>&1; then
   printf '@@source\nnettop\n@@end\n'
-  while :; do echo "@@flows"; nettop -L 1 -n -x -J bytes_in,bytes_out 2>/dev/null | nettop_flows ""; echo "@@end"; sleep "$I"; done
+  while :; do { echo "@@flows"; nettop -L 1 -n -x -J bytes_in,bytes_out 2>/dev/null | nettop_flows ""; echo "@@end"; } || exit 0; sleep "$I"; done
 fi
 # nethogs only where it may capture (root, or passwordless sudo for it): it also sees UDP and
 # every user's processes. Otherwise the kernel's TCP counters do without capturing anything.
@@ -200,6 +214,7 @@ if [ -n "$N" ]; then
   # ignores a broken pipe and would otherwise keep nethogs (as root) running on the server.
   # Closing script's terminal also ends a nethogs started through sudo.
   trap '' PIPE
+  trap 'kill $(below $$) 2>/dev/null; exit 0' HUP TERM INT
   eval "$C" 2>&1 | while IFS= read -r l; do
     l=${l%"$CR"}
     case "$l" in Refreshing:*) o='@@end\n@@nethogs\n' ;; *) o='' ;; esac
@@ -216,13 +231,12 @@ if [ -n "$N" ]; then
 fi
 if command -v ss >/dev/null 2>&1 && ss -tinp >/dev/null 2>&1; then
   printf '@@source\ntcp\n@@end\n'
-  while :; do echo "@@flows"; ss -tinp 2>/dev/null | tcp_counters ""; echo "@@end"; sleep "$I"; done
+  while :; do { echo "@@flows"; ss -tinp 2>/dev/null | tcp_counters ""; echo "@@end"; } || exit 0; sleep "$I"; done
 fi
 printf '@@source\nconnections\n@@end\n'
 while :; do
-  echo "@@sockets"
-  netstat -tunap 2>/dev/null | tail -n +3
-  echo "@@end"; sleep "$I"
+  { echo "@@sockets"; netstat -tunap 2>/dev/null | tail -n +3; echo "@@end"; } || exit 0
+  sleep "$I"
 done
 """#
 }
@@ -285,11 +299,13 @@ extension ProbeScripts {
     /// per check; other systems run one `ps` per check for all terminals together.
     public static let commandWatch = #"""
 export LC_ALL=C
-D=0.5
+D=0.5; M=""
 if [ "$1" = -i ]; then D="$2"; shift 2; fi
+if [ "$1" = -m ]; then M="$2"; shift 2; fi
+LINUX=""; [ -r /proc/self/stat ] && LINUX=1
+if [ -z "$LINUX" ] && [ -n "$M" ]; then D=$(printf '%s %s\n' "$D" "$M" | awk '{ print ($1 < $2) ? $2 : $1 }'); fi
 sleep "$D" 2>/dev/null || D=$(printf '%s\n' "$D" | awk '{ v = int($1 + 0.999); print (v < 1 ? 1 : v) }')
 B=$(printf '%s\n' "$D" | awk '{ v = int(10 / $1); print (v < 1 ? 1 : v) }')
-LINUX=""; [ -r /proc/self/stat ] && LINUX=1
 SH=""
 while [ $# -ge 2 ]; do
   s="$2"
@@ -325,12 +341,12 @@ while :; do
     fi
     eval "prev=\${L$i-}"
     if [ "$cur" != "$prev" ]; then
-      case $cur in busy*) echo "$i $cur $(args "${cur#busy }" | head -c 1000)" ;; *) echo "$i $cur" ;; esac
+      case $cur in busy*) echo "$i $cur $(args "${cur#busy }" | head -c 1000)" ;; *) echo "$i $cur" ;; esac || exit 0
       eval "L$i=\$cur"; n=0
     fi
     i=$((i + 1))
   done
-  n=$((n + 1)); if [ "$n" -ge "$B" ]; then echo .; n=0; fi
+  n=$((n + 1)); if [ "$n" -ge "$B" ]; then echo . || exit 0; n=0; fi
   sleep "$D"
 done
 """#

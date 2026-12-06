@@ -22,6 +22,12 @@ extension AppModel {
         sampler.showLive = isEnabled(.commandStats, for: target)
         sampler.lookInterval = settings.commandLookInterval
         sampler.traffic = monitor(for: target).traffic
+        sampler.hasRecentTerminalActivity = { [weak session] in
+            guard let session else { return false }
+            if session.outputActive { return true }
+            let now = Date()
+            return now.timeIntervalSince(session.lastInputAt) < 10 || now.timeIntervalSince(session.lastVisibleOutputAt) < 10
+        }
         commandSamplers[id] = sampler
         // One hub per host does the looking for all its terminals.
         commandHub(for: target).register(sampler)
