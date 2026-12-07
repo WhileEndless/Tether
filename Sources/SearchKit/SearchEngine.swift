@@ -1,4 +1,5 @@
 import Foundation
+import os
 import CryptoKit
 import RecordingKit
 import TerminalText
@@ -23,6 +24,13 @@ public struct SearchQuery: Sendable, Equatable {
         } catch {
             throw SearchError.invalidPattern("Invalid regular expression")
         }
+    }
+
+    /// Builds a `FastMatcher` with literal/UTF-8 fast paths for plain-text queries.
+    public func makeMatcher() throws -> BufferSearch.FastMatcher {
+        let regex = try makeRegex()
+        return BufferSearch.FastMatcher(pattern: pattern, isRegex: isRegex,
+                                        caseSensitive: caseSensitive, wholeWord: wholeWord, regex: regex)
     }
 }
 
@@ -132,20 +140,22 @@ public enum SearchEngine {
     }
 
     /// Like `search`, but also reports which source is being searched (for progress bars).
-    /// Searches multiple recording sources concurrently (bounded to at most 4 workers) so
-    /// multi-session and archive searches scale across CPU cores.
+    /// Searches multiple recording sources concurrently at `.utility` priority (bounded to at most
+    /// 3 workers) with a shared match budget so multi-session and archive searches stay fast without
+    /// starving the main thread or doing excess work past `query.limit`.
     public static func events(_ query: SearchQuery, in sources: [SearchSource]) -> AsyncThrowingStream<Event, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task.detached(priority: .userInitiated) {
+            let task = Task.detached(priority: .utility) {
                 do {
-                    let regex = try query.makeRegex()
-                    let maxConcurrent = min(max(ProcessInfo.processInfo.activeProcessorCount / 2, 2), 4)
+                    let matcher = try query.makeMatcher()
+                    let regex = matcher.regex
+                    let maxConcurrent = min(max(ProcessInfo.processInfo.activeProcessorCount / 3, 2), 3)
                     if sources.count <= 1 || maxConcurrent <= 1 {
                         var total = 0
                         for (i, source) in sources.enumerated() {
                             try Task.checkCancellation()
                             continuation.yield(.searching(index: i, total: sources.count, source: source))
-                            let matches = try searchSource(source, regex: regex, query: query, remaining: query.limit - total)
+                            let matches = try searchSource(source, regex: regex, query: query, remaining: query.limit - total, matcher: matcher)
                             total += matches.count
                             if !matches.isEmpty { continuation.yield(.found(Progress(source: source, matches: matches))) }
                             if total >= query.limit { break }
@@ -153,6 +163,7 @@ public enum SearchEngine {
                         continuation.finish()
                         return
                     }
+                    let sharedBudget = OSAllocatedUnfairLock(initialState: query.limit)
                     var total = 0
                     var nextIndex = 0
                     try await withThrowingTaskGroup(of: (Int, SearchSource, [SearchMatch]).self) { group in
@@ -161,9 +172,9 @@ public enum SearchEngine {
                             let source = sources[i]
                             nextIndex += 1
                             continuation.yield(.searching(index: i, total: sources.count, source: source))
-                            let limit = query.limit
-                            group.addTask {
-                                let matches = try searchSource(source, regex: regex, query: query, remaining: limit)
+                            let budget = sharedBudget.withLock { $0 }
+                            group.addTask(priority: .utility) {
+                                let matches = try searchSource(source, regex: regex, query: query, remaining: budget, matcher: matcher, sharedBudget: sharedBudget)
                                 return (i, source, matches)
                             }
                         }
@@ -184,9 +195,9 @@ public enum SearchEngine {
                                 let nextSource = sources[i]
                                 nextIndex += 1
                                 continuation.yield(.searching(index: i, total: sources.count, source: nextSource))
-                                let remaining = query.limit - total
-                                group.addTask {
-                                    let matches = try searchSource(nextSource, regex: regex, query: query, remaining: remaining)
+                                let remaining = max(query.limit - total, 0)
+                                group.addTask(priority: .utility) {
+                                    let matches = try searchSource(nextSource, regex: regex, query: query, remaining: remaining, matcher: matcher, sharedBudget: sharedBudget)
                                     return (i, nextSource, matches)
                                 }
                             }
@@ -202,104 +213,144 @@ public enum SearchEngine {
     }
 
     public static func searchSource(_ source: SearchSource, regex: NSRegularExpression, query: SearchQuery,
-                             remaining: Int, progress: ((Int) -> Void)? = nil,
+                             remaining: Int, matcher: BufferSearch.FastMatcher? = nil,
+                             sharedBudget: OSAllocatedUnfairLock<Int>? = nil,
+                             progress: ((Int) -> Void)? = nil,
                              partial: (([SearchMatch]) -> Void)? = nil) throws -> [SearchMatch] {
-        var matcher = LineMatcher(sourceID: source.id, regex: regex, context: query.contextLines, limit: remaining)
+        let fast = matcher ?? BufferSearch.FastMatcher(pattern: query.pattern, isRegex: query.isRegex,
+                                                       caseSensitive: query.caseSensitive, wholeWord: query.wholeWord, regex: regex)
+        var lineMatcher = LineMatcher(sourceID: source.id, matcher: fast, context: query.contextLines, limit: remaining, sharedBudget: sharedBudget)
         if let lines = source.lines {
             for line in lines {
-                if !matcher.add(line) { break }
+                if !lineMatcher.add(line) { break }
             }
-            if let error = matcher.error { throw error }
-            return matcher.finish()
+            if let error = lineMatcher.error { throw error }
+            return lineMatcher.finish()
         }
         guard case .recording(let url, _) = source.kind else { return [] }
         // The end of a live session's recording is also in memory (searched there): the last lines
         // are held back until the end shows how many of them to leave out (`HistorySeam`).
         let hold = source.skipTrailingLines > 0 ? source.skipTrailingLines * 2 + HistorySeam.margin : 0
         var held = SeamTail(hold: hold, memoryHead: source.memoryHead)
-        let quick = source.quickBefore.map { before in Prefilter(regex: regex, before: before) }
+        let quick = source.quickBefore.map { before in Prefilter(matcher: fast, before: before) }
         var lastSkipped = -1
         // With the progress, the matches so far (when there are new ones): a find shows them at once.
         var told = 0
         let report: ((Int) -> Void)? = progress.map { progress in
             { at in
                 progress(at)
-                if let partial, matcher.soFar.count > told { told = matcher.soFar.count; partial(matcher.soFar) }
+                if let partial, lineMatcher.soFar.count > told { told = lineMatcher.soFar.count; partial(lineMatcher.soFar) }
             }
         }
         try forEachLine(url, pending: source.pendingOutput, writtenLength: source.writtenLength, skipping: quick, progress: report, skipped: { lastSkipped = $0 }) { line, offset in
             if hold > 0 {
-                return held.push(line, offset: offset) { matcher.add($0.line, offset: $0.offset) }
+                return held.push(line, offset: offset) { lineMatcher.add($0.line, offset: $0.offset) }
             }
-            return matcher.add(line, offset: offset)
+            return lineMatcher.add(line, offset: offset)
         }
-        if let error = matcher.error { throw error }
+        if let error = lineMatcher.error { throw error }
         if hold > 0 {
             let tail = held.rest
             // Looked at quickly, the place where memory starts must have been laid out in full: if
             // memory's first lines are not there, everything is looked at again, in full.
             if quick != nil, let first = tail.first?.offset, lastSkipped >= first - SearchEngine.offsetPiece,
                !HistorySeam.headFound(tail: tail.map(\.line), memoryHead: source.memoryHead) {
+                // Refund any match slots consumed by the discarded quick pass before full rescan.
+                let refunded = lineMatcher.soFar.count
+                if let sharedBudget, refunded > 0 {
+                    sharedBudget.withLock { $0 += refunded }
+                }
                 var full = source
                 full.quickBefore = nil
-                return try searchSource(full, regex: regex, query: query, remaining: remaining, progress: progress, partial: partial)
+                return try searchSource(full, regex: regex, query: query, remaining: remaining, matcher: fast, sharedBudget: sharedBudget, progress: progress, partial: partial)
             }
             let drop = HistorySeam.overlap(tail: tail.map(\.line), memoryHead: source.memoryHead, expected: source.skipTrailingLines)
             for item in tail.dropLast(drop) {
-                if !matcher.add(item.line, offset: item.offset) { break }
+                if !lineMatcher.add(item.line, offset: item.offset) { break }
             }
-            if let error = matcher.error { throw error }
+            if let error = lineMatcher.error { throw error }
         }
-        return matcher.finish()
+        return lineMatcher.finish()
     }
 
     /// Finds matches in lines given one at a time, with `context` lines before and after each.
     struct LineMatcher {
         let sourceID: String
-        let regex: NSRegularExpression
+        let matcher: BufferSearch.FastMatcher
         let context: Int
         let limit: Int
+        let sharedBudget: OSAllocatedUnfairLock<Int>?
         private(set) var error: Error?
         private var index = 0
         private var recent: [String] = []
         /// Matches still collecting the lines after them.
         private var open: [Int] = []
         private var result: [SearchMatch] = []
+        private var budgetExhausted = false
         /// The matches found so far (their context lines may still be coming).
         var soFar: [SearchMatch] { result }
 
         init(sourceID: String, regex: NSRegularExpression, context: Int, limit: Int) {
+            self.init(sourceID: sourceID, matcher: BufferSearch.FastMatcher(regex: regex), context: context, limit: limit, sharedBudget: nil)
+        }
+
+        init(sourceID: String, matcher: BufferSearch.FastMatcher, context: Int, limit: Int,
+             sharedBudget: OSAllocatedUnfairLock<Int>? = nil) {
             self.sourceID = sourceID
-            self.regex = regex
+            self.matcher = matcher
             self.context = max(context, 0)
             self.limit = limit
+            self.sharedBudget = sharedBudget
         }
 
         /// False once nothing more is wanted (enough matches, their context complete).
         mutating func add(_ text: String, offset: Int? = nil) -> Bool {
             defer { index += 1 }
-            var stillOpen: [Int] = []
-            for i in open {
-                result[i].after.append(text)
-                if result[i].after.count < context { stillOpen.append(i) }
+            if index & 255 == 0 {
+                if Task.isCancelled { self.error = CancellationError(); return false }
+                if let sharedBudget, !budgetExhausted, sharedBudget.withLock({ $0 <= 0 }) {
+                    budgetExhausted = true
+                }
             }
-            open = stillOpen
-            if result.count < limit {
+            if !open.isEmpty {
+                var stillOpen: [Int] = []
+                stillOpen.reserveCapacity(open.count)
+                for i in open {
+                    result[i].after.append(text)
+                    if result[i].after.count < context { stillOpen.append(i) }
+                }
+                open = stillOpen
+            }
+            if result.count < limit && !budgetExhausted {
                 let found: [NSRange]
-                do { found = try BufferSearch.ranges(in: text, regex: regex) }
+                do { found = try matcher.ranges(in: text) }
                 catch { self.error = error; return false }
                 if !found.isEmpty {
-                    result.append(SearchMatch(sourceID: sourceID, line: index, text: text,
-                                              ranges: found.filter { $0.length > 0 }, before: recent, after: [],
-                                              offset: offset))
-                    if context > 0 { open.append(result.count - 1) }
+                    let nonEmpty = found.filter { $0.length > 0 }
+                    if !nonEmpty.isEmpty {
+                        if let sharedBudget {
+                            let claimed = sharedBudget.withLock { rem -> Bool in
+                                guard rem > 0 else { return false }
+                                rem -= 1
+                                return true
+                            }
+                            if !claimed {
+                                budgetExhausted = true
+                                return !open.isEmpty
+                            }
+                        }
+                        result.append(SearchMatch(sourceID: sourceID, line: index, text: text,
+                                                  ranges: nonEmpty, before: recent, after: [],
+                                                  offset: offset))
+                        if context > 0 { open.append(result.count - 1) }
+                    }
                 }
             }
             if context > 0 {
                 recent.append(text)
                 if recent.count > context { recent.removeFirst() }
             }
-            return result.count < limit || !open.isEmpty
+            return (result.count < limit && !budgetExhausted) || !open.isEmpty
         }
 
         func finish() -> [SearchMatch] { result }
@@ -387,6 +438,8 @@ public enum SearchEngine {
         private var inAlternate = false
         private var quiet = 0
         private var tail = Data()
+        private var prefilterScratchIn: [UInt8] = []
+        private var prefilterScratchOut: [UInt8] = []
         private let quick: Prefilter?
         private let progress: ((Int) -> Void)?
         private let skipped: ((Int) -> Void)?
@@ -428,7 +481,7 @@ public enum SearchEngine {
         static let reachStep = 2048
 
         /// Feeds a piece that started at `start` and hands on the lines it finished.
-        private func feed(_ bytes: Data, start: Int, _ body: (String, Int, Int) throws -> Bool) throws {
+        private func feed(_ bytes: Data.SubSequence, start: Int, _ body: (String, Int, Int) throws -> Bool) throws {
             if made.isEmpty { made.append((layoutStart, text.rowsReached)) }
             var at = bytes.startIndex, position = start
             while at < bytes.endIndex {
@@ -470,14 +523,14 @@ public enum SearchEngine {
                 offset += end - piece
                 if let progress, offset - reported >= 1 << 18 { reported = offset; progress(offset) }
                 if let quick {
-                    let wanted = offset > quick.before || quick.mayMatch(tail, bytes)
+                    let wanted = offset > quick.before || quick.mayMatch(tail, bytes, scratchIn: &prefilterScratchIn, scratchOut: &prefilterScratchOut)
                     tail = Data(bytes.suffix(256))
                     if wanted {
                         if !active {
                             // Afresh, from a little before (a line drawn across the cut is kept whole).
                             restart(at: context.first.map { $0.end - $0.bytes.count } ?? start)
                             let now = offset
-                            for c in context { offset = c.end; try feed(c.bytes, start: c.end - c.bytes.count, body) }
+                            for c in context { offset = c.end; try feed(c.bytes[...], start: c.end - c.bytes.count, body) }
                             offset = now
                             context = []
                             active = true
@@ -488,7 +541,7 @@ public enum SearchEngine {
                         // Stopped only well after the last piece that could match: what is still on
                         // the screen then is mostly not what it was.
                         if quiet > 8 {
-                            try feed(Data(bytes), start: start, body)
+                            try feed(bytes, start: start, body)
                             inAlternate = text.inAlternateScreen
                             let before = text.rowsTaken
                             try emit(text.finish(), from: before, body)
@@ -498,7 +551,7 @@ public enum SearchEngine {
                             continue
                         }
                     } else {
-                        if let alternate = Prefilter.alternateScreen(after: Data(bytes)) { inAlternate = alternate }
+                        if let alternate = Prefilter.alternateScreen(after: bytes) { inAlternate = alternate }
                         skipped?(offset)
                         context.append((Data(bytes), offset))
                         if context.count > 2 { context.removeFirst() }
@@ -506,7 +559,7 @@ public enum SearchEngine {
                         continue
                     }
                 }
-                try feed(Data(bytes), start: start, body)
+                try feed(bytes, start: start, body)
                 piece = end
             }
             return !stopped
@@ -525,18 +578,29 @@ public enum SearchEngine {
     /// is looked at too). Never says no to a piece that holds a match on one line.
     public struct Prefilter: Sendable {
         let regex: NSRegularExpression
+        let matcher: BufferSearch.FastMatcher?
         /// Only before this position (after it everything is laid out).
         public let before: Int
 
         public init(regex: NSRegularExpression, before: Int) {
             // `^` and `$` at every line of the piece, as they are for the lines laid out.
             self.regex = (try? NSRegularExpression(pattern: regex.pattern, options: regex.options.union(.anchorsMatchLines))) ?? regex
+            self.matcher = nil
+            self.before = before
+        }
+
+        public init(matcher: BufferSearch.FastMatcher, before: Int) {
+            let anchored = (try? NSRegularExpression(pattern: matcher.regex.pattern,
+                                                     options: matcher.regex.options.union(.anchorsMatchLines))) ?? matcher.regex
+            self.regex = anchored
+            self.matcher = matcher
             self.before = before
         }
 
         /// Whether `bytes` enter (true) or leave (false) a full-screen program's screen last
-        /// (`ESC[?1049h`, `?1047`, `?47`; `l` leaves), read from the end.
-        static func alternateScreen(after bytes: Data) -> Bool? {
+        /// (`ESC[?1049h`, `?1047`, `?47`, including combined private modes like `ESC[?1049;1006h`;
+        /// `l` leaves), read from the end with zero heap allocations.
+        static func alternateScreen(after bytes: Data.SubSequence) -> Bool? {
             bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool? in
                 let b = raw.bindMemory(to: UInt8.self)
                 var i = b.count - 1
@@ -544,10 +608,22 @@ public enum SearchEngine {
                     let c = b[i]
                     if c == 0x68 || c == 0x6c {                      // h, l
                         var j = i - 1
-                        while j >= 0, b[j] >= 0x30, b[j] <= 0x39 { j -= 1 }
+                        while j >= 0, (b[j] >= 0x30 && b[j] <= 0x39) || b[j] == 0x3b { j -= 1 }
                         if j >= 2, b[j] == 0x3f, b[j - 1] == 0x5b, b[j - 2] == 0x1b {
-                            let digits = String(decoding: UnsafeBufferPointer(rebasing: b[(j + 1)..<i]), as: UTF8.self)
-                            if digits == "1049" || digits == "1047" || digits == "47" { return c == 0x68 }
+                            var k = j + 1
+                            var num = 0
+                            var hasDigits = false
+                            while k <= i {
+                                if k < i, b[k] >= 0x30 && b[k] <= 0x39 {
+                                    if num < 100_000 { num = num * 10 + Int(b[k] - 0x30) }
+                                    hasDigits = true
+                                } else {
+                                    if hasDigits && (num == 1049 || num == 1047 || num == 47) { return c == 0x68 }
+                                    num = 0
+                                    hasDigits = false
+                                }
+                                k += 1
+                            }
                         }
                     }
                     i -= 1
@@ -556,40 +632,60 @@ public enum SearchEngine {
             }
         }
 
-        func mayMatch(_ bytes: Data) -> Bool { mayMatch(Data(), bytes) }
+        func mayMatch(_ bytes: Data) -> Bool {
+            var scratchIn: [UInt8] = []
+            var scratchOut: [UInt8] = []
+            return mayMatch(Data(), bytes[...], scratchIn: &scratchIn, scratchOut: &scratchOut)
+        }
 
-        /// `before` (the end of the piece before) and `piece` as one.
-        func mayMatch(_ before: Data, _ piece: Data) -> Bool {
-            var bytes = [UInt8]()
-            bytes.reserveCapacity(before.count + piece.count)
-            bytes.append(contentsOf: before)
-            bytes.append(contentsOf: piece)
-            var out = [UInt8]()
-            out.reserveCapacity(bytes.count)
-            var i = bytes.startIndex
-            let end = bytes.endIndex
+        /// `before` (the end of the piece before) and `piece` as one, reusing caller scratch
+        /// buffers so scanning multi-megabyte recordings allocates zero per-chunk buffers.
+        func mayMatch(_ before: Data, _ piece: Data.SubSequence,
+                      scratchIn: inout [UInt8], scratchOut: inout [UInt8]) -> Bool {
+            scratchIn.removeAll(keepingCapacity: true)
+            let needed = before.count + piece.count
+            if scratchIn.capacity < needed { scratchIn.reserveCapacity(needed) }
+            scratchIn.append(contentsOf: before)
+            scratchIn.append(contentsOf: piece)
+            scratchOut.removeAll(keepingCapacity: true)
+            if scratchOut.capacity < needed { scratchOut.reserveCapacity(needed) }
+            var i = 0
+            let end = scratchIn.count
             while i < end {
-                let b = bytes[i]
+                let b = scratchIn[i]
                 if b == 0x1b, i + 1 < end {
-                    let kind = bytes[i + 1]
+                    let kind = scratchIn[i + 1]
                     i += 2
                     if kind == 0x5b {                      // CSI: up to a final byte
-                        while i < end, !(0x40...0x7e).contains(bytes[i]) { i += 1 }
+                        while i < end, !(scratchIn[i] >= 0x40 && scratchIn[i] <= 0x7e) { i += 1 }
                         // Text put together on the screen (moved over, inserted, deleted within a
                         // line): this look cannot tell what it says, so the piece is laid out.
-                        if i < end, [0x43, 0x44, 0x40, 0x50, 0x58].contains(bytes[i]) { return true }   // C D @ P X
+                        if i < end {
+                            switch scratchIn[i] {
+                            case 0x43, 0x44, 0x40, 0x50, 0x58: return true   // C D @ P X
+                            default: break
+                            }
+                        }
                         i += 1
                     } else if kind == 0x5d || kind == 0x50 || kind == 0x5f { // OSC, DCS, APC: up to BEL or ST
-                        while i < end, bytes[i] != 0x07, !(bytes[i] == 0x1b && i + 1 < end && bytes[i + 1] == 0x5c) { i += 1 }
-                        i += bytes.indices.contains(i) && bytes[i] == 0x1b ? 2 : 1
+                        while i < end, scratchIn[i] != 0x07, !(scratchIn[i] == 0x1b && i + 1 < end && scratchIn[i + 1] == 0x5c) { i += 1 }
+                        i += (i < end && scratchIn[i] == 0x1b) ? 2 : 1
                     }
                     continue
                 }
                 if b == 0x08 { return true }               // a backspace: corrected typing
-                out.append(b < 0x20 && b != 0x09 ? 0x0a : b)
+                scratchOut.append(b < 0x20 && b != 0x09 ? 0x0a : b)
                 i += 1
             }
-            let s = String(decoding: out, as: UTF8.self)
+            if let matcher, !matcher.isRegex {
+                // Fast UTF-8 byte scan without allocating a Swift String or touching ICU regex.
+                let possible = scratchOut.withUnsafeBufferPointer { matcher.mayMatchUTF8($0) }
+                if !possible { return false }
+                if matcher.isExactUTF8Literal { return true }
+                let s = String(decoding: scratchOut, as: UTF8.self)
+                return (try? matcher.ranges(in: s, limit: 1).isEmpty) != true
+            }
+            let s = String(decoding: scratchOut, as: UTF8.self)
             return (try? BufferSearch.ranges(in: s, regex: regex, limit: 1).isEmpty) != true
         }
     }

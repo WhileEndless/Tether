@@ -44,6 +44,7 @@ extension SearchEngine {
     /// on past a part that cannot. Returns false when some output was not looked through so.
     @discardableResult
     public static func findBackward(read: @escaping (Int, Int) -> Data, length: Int, regex: NSRegularExpression,
+                                    matcher: BufferSearch.FastMatcher? = nil,
                                     memoryLines: Int, memoryHead: [String], limit: Int = .max,
                                     segment: Int = backwardSegment,
                                     progress: ((Double) -> Void)? = nil,
@@ -108,13 +109,13 @@ extension SearchEngine {
             bytes.append(lead.data)
             bytes.append(data)
             bytes.append(follow)
-            let markers = Self.sizeMarkers(in: bytes)
+            let firstMarker = SizeMarker.first(in: bytes)
             // Laid out at the size the recording says there (the first marker in it, else the one
             // the segment after started with).
-            let cols = markers.first?.cols ?? size?.cols ?? ScreenText.defaultCols
-            let rows = markers.first?.rows ?? size?.rows ?? ScreenText.defaultRows
+            let cols = firstMarker?.cols ?? size?.cols ?? ScreenText.defaultCols
+            let rows = firstMarker?.rows ?? size?.rows ?? ScreenText.defaultRows
             size = (cols, rows)
-            let quick = first ? nil : Prefilter(regex: regex, before: .max)
+            let quick = first ? nil : (matcher.map { Prefilter(matcher: $0, before: .max) } ?? Prefilter(regex: regex, before: .max))
             let layout = LineLayout(start: lead.start, cols: cols, rows: rows, startsInAlternate: Self.startsInAlternateScreen(bytes),
                                     quick: quick)
             var lines: [(text: String, start: Int, end: Int)] = []
@@ -132,8 +133,14 @@ extension SearchEngine {
                 lines.removeLast(min(drop, lines.count))
             }
             var matches: [FoundLine] = []
-            for line in lines {
-                let ranges = try BufferSearch.ranges(in: line.text, regex: regex, includingEmpty: false)
+            for (idx, line) in lines.enumerated() {
+                if idx & 255 == 0 { try Task.checkCancellation() }
+                let ranges: [NSRange]
+                if let matcher {
+                    ranges = try matcher.ranges(in: line.text, includingEmpty: false)
+                } else {
+                    ranges = try BufferSearch.ranges(in: line.text, regex: regex, includingEmpty: false)
+                }
                 if !ranges.isEmpty { matches.append(FoundLine(text: line.text, ranges: ranges, start: line.start, end: line.end)) }
             }
             // The newest kept when there are more than `limit`.

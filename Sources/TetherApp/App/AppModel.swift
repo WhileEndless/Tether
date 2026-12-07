@@ -32,6 +32,7 @@ final class AppModel {
     let sessions: SessionManager
     let transfers: TransferManager
     let forwards: ForwardManager
+    let syncManager: SyncManager
 
     private(set) var config: SSHConfigLibrary
     private(set) var library: HostLibrary
@@ -203,8 +204,31 @@ final class AppModel {
                            archiveThreshold: store.settings.transferArchiveThreshold, compression: store.settings.transferCompression)
         })
         forwards = ForwardManager { SSHOptions(settings: store.settings) }
+        syncManager = SyncManager(options: { SSHOptions(settings: store.settings) })
         config = SSHConfigLibrary(mainURL: store.settings.resolvedSSHConfigURL)
         library = libraryStore.load() ?? HostLibrary()
+        syncManager.isAsleep = { [weak self] in self?.isAsleep ?? false }
+        syncManager.onSyncFinished = { [weak self] profile, summary, failed in
+            guard let self else { return }
+            self.recordSyncOutcome(profileID: profile.id, summary: summary, failed: failed)
+            FileBrowserModel.invalidate(profile.sourceTarget)
+            FileBrowserModel.invalidate(profile.destinationTarget)
+            for browser in FileBrowserModel.live.allObjects where browser.shownCount > 0 {
+                if profile.matches(directory: browser.directory, on: browser.target) {
+                    Task { await browser.reload(force: true) }
+                }
+            }
+            Notifier.shared.fileWorkEnded("Sync “\(profile.displayName)”: \(summary)",
+                                          on: profile.sourceTarget.displayName, failed: failed)
+        }
+        syncManager.onAutoSyncConflicts = { profile, count in
+            Notifier.shared.fileWorkEnded(
+                "Sync “\(profile.displayName)” paused: \(count) conflict\(count == 1 ? "" : "s") need review",
+                on: profile.sourceTarget.displayName,
+                failed: true
+            )
+        }
+        syncManager.startScheduler(profiles: { [weak self] in self?.library.syncProfiles ?? [] })
         store.onDidChange = { [weak self] in self?.scheduleSettingsChanged() }
 
         sessions.prepare = { session in
@@ -480,6 +504,58 @@ final class AppModel {
         var m = metadata(for: key)
         change(&m)
         library.metadata[key] = m
+        libraryStore.saveSoon(library)
+    }
+
+    // MARK: Directory Sync Profiles
+
+    var syncProfiles: [DirectorySyncProfile] { library.syncProfiles }
+
+    func syncProfiles(for target: ConnectionTarget) -> [DirectorySyncProfile] {
+        library.syncProfiles.filter { $0.involves(target) }
+    }
+
+    func syncProfiles(matching directory: String, on target: ConnectionTarget) -> [DirectorySyncProfile] {
+        library.syncProfiles.filter { $0.matches(directory: directory, on: target) }
+    }
+
+    func saveSyncProfile(_ profile: DirectorySyncProfile) {
+        if let idx = library.syncProfiles.firstIndex(where: { $0.id == profile.id }) {
+            library.syncProfiles[idx] = profile
+        } else {
+            library.syncProfiles.append(profile)
+        }
+        libraryStore.saveSoon(library)
+    }
+
+    func deleteSyncProfile(_ id: UUID) {
+        syncManager.cancel(profileID: id)
+        syncManager.removeBaseline(for: id)
+        library.syncProfiles.removeAll { $0.id == id }
+        libraryStore.saveSoon(library)
+    }
+
+    func renameSyncTarget(from oldAlias: String, to newAlias: String) {
+        guard oldAlias != newAlias else { return }
+        var changed = false
+        for i in library.syncProfiles.indices {
+            if case .alias(let a) = library.syncProfiles[i].sourceTarget, a == oldAlias {
+                library.syncProfiles[i].sourceTarget = .alias(newAlias)
+                changed = true
+            }
+            if case .alias(let a) = library.syncProfiles[i].destinationTarget, a == oldAlias {
+                library.syncProfiles[i].destinationTarget = .alias(newAlias)
+                changed = true
+            }
+        }
+        if changed { libraryStore.saveSoon(library) }
+    }
+
+    private func recordSyncOutcome(profileID: UUID, summary: String, failed: Bool) {
+        guard let idx = library.syncProfiles.firstIndex(where: { $0.id == profileID }) else { return }
+        library.syncProfiles[idx].lastSyncedAt = Date()
+        library.syncProfiles[idx].lastSummary = summary
+        library.syncProfiles[idx].lastFailed = failed
         libraryStore.saveSoon(library)
     }
 

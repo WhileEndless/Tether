@@ -87,6 +87,8 @@ final class SearchModel {
     var query = SearchQuery(pattern: "")
     var filters = SearchFilters()
     private(set) var groups: [SearchResultGroup] = []
+    /// Cached sum of `groups.map(\.matches.count)` so SwiftUI status bar updates don't rescan.
+    private(set) var totalMatches = 0
     /// Where the search for the current query stands. "No matches" is only true once `finished`.
     enum Phase { case idle, waiting, running, finished, stopped }
     private(set) var phase = Phase.idle
@@ -101,12 +103,12 @@ final class SearchModel {
     private(set) var skippedCompressed = 0
     var selection = Set<SearchMatch.ID>()
 
-    private var task: Task<Void, Never>?
+    @ObservationIgnored private var task: Task<Void, Never>?
+    /// O(1) lookup table from `SearchMatch.ID` to its source & match (replaces O(N) linear scan).
+    @ObservationIgnored private var matchLookup: [SearchMatch.ID: (SearchSource, SearchMatch)] = [:]
     /// Only the newest search may publish progress or results. Cancellation of filesystem work is
     /// cooperative, so this also prevents a late detached reader from repainting stale results.
-    private var generation = 0
-
-    var totalMatches: Int { groups.reduce(0) { $0 + $1.matches.count } }
+    @ObservationIgnored private var generation = 0
 
     func apply(_ preset: SearchPreset) {
         filters.host = preset.host
@@ -129,6 +131,8 @@ final class SearchModel {
         generation &+= 1
         let run = generation
         groups = []
+        totalMatches = 0
+        matchLookup.removeAll(keepingCapacity: true)
         error = nil
         selection = []
         guard !query.pattern.isEmpty else { phase = .idle; return }
@@ -181,25 +185,62 @@ final class SearchModel {
                     }
                 }
                 try Task.checkCancellation()
-                let (more, skipped) = await Task.detached(priority: .userInitiated) { collected.recordings() }.value
+                let (more, skipped) = await Task.detached(priority: .utility) { collected.recordings() }.value
                 try Task.checkCancellation()
                 guard run == generation else { return }
                 skippedCompressed += skipped
                 sources += more
                 searchedSources = sources.count
+                // Batch UI updates so streaming across dozens of recordings doesn't trigger
+                // dozens of full SwiftUI List re-diffs per second on the main thread.
+                var pendingGroups: [SearchResultGroup] = []
+                var pendingProgress: (index: Int, title: String)?
+                var lastProgressAt: TimeInterval = 0
+                var lastBatchAt: TimeInterval = 0
+                @MainActor func flushPending(now: TimeInterval) {
+                    if let p = pendingProgress {
+                        progressIndex = p.index
+                        progressTitle = p.title
+                        pendingProgress = nil
+                        lastProgressAt = now
+                    }
+                    if !pendingGroups.isEmpty {
+                        var added = 0
+                        for g in pendingGroups {
+                            added += g.matches.count
+                            for m in g.matches { matchLookup[m.id] = (g.source, m) }
+                        }
+                        groups.append(contentsOf: pendingGroups)
+                        totalMatches += added
+                        pendingGroups.removeAll(keepingCapacity: true)
+                        lastBatchAt = now
+                    }
+                }
                 for try await event in SearchEngine.events(q, in: sources) {
                     guard run == generation else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
                     switch event {
                     case .searching(let index, _, let source):
-                        progressIndex = index
-                        progressTitle = "\(source.host) · \(source.title)"
+                        pendingProgress = (index, "\(source.host) · \(source.title)")
+                        if now - lastProgressAt >= 0.1 {
+                            progressIndex = index
+                            progressTitle = "\(source.host) · \(source.title)"
+                            pendingProgress = nil
+                            lastProgressAt = now
+                        }
                     case .found(let progress):
                         // A terminal's text was only needed to search it (the results keep the matches).
                         var source = progress.source
                         source.lines = nil
-                        groups.append(SearchResultGroup(source: source, matches: progress.matches))
+                        pendingGroups.append(SearchResultGroup(source: source, matches: progress.matches))
+                        // Flush the very first batch immediately for instant first-result feedback,
+                        // then coalesce subsequent groups every ~80 ms.
+                        if groups.isEmpty || now - lastBatchAt >= 0.08 {
+                            flushPending(now: now)
+                        }
                     }
                 }
+                flushPending(now: ProcessInfo.processInfo.systemUptime)
                 progressIndex = searchedSources
                 if run == generation { phase = .finished }
             } catch is CancellationError {
@@ -368,12 +409,12 @@ final class SearchModel {
     // MARK: Selection helpers
 
     func match(_ id: SearchMatch.ID) -> (SearchSource, SearchMatch)? {
-        for g in groups { if let m = g.matches.first(where: { $0.id == id }) { return (g.source, m) } }
-        return nil
+        matchLookup[id]
     }
 
     var selectedMatches: [(SearchSource, SearchMatch)] {
-        groups.flatMap { g in g.matches.filter { selection.contains($0.id) }.map { (g.source, $0) } }
+        if selection.count == 1, let id = selection.first, let hit = matchLookup[id] { return [hit] }
+        return groups.flatMap { g in g.matches.filter { selection.contains($0.id) }.map { (g.source, $0) } }
     }
 
     func copy(_ items: [(SearchSource, SearchMatch)], matchesOnly: Bool, context: Bool) {

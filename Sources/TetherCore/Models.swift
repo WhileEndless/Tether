@@ -144,17 +144,21 @@ public struct HostMetadata: Codable, Hashable, Sendable {
     }
 }
 
-/// The library of groups and per-host metadata, keyed by SSH config alias.
+/// The library of groups, per-host metadata, and directory sync profiles.
 public struct HostLibrary: Codable, Sendable {
     public var groups: [HostGroup]
     public var metadata: [String: HostMetadata]
     /// User-defined sidebar order of host aliases. Hosts not listed keep their config file order.
     public var hostOrder: [String]
+    /// Saved directory sync pairs (stored at library level so both endpoints share one config).
+    public var syncProfiles: [DirectorySyncProfile]
 
-    public init(groups: [HostGroup] = [], metadata: [String: HostMetadata] = [:], hostOrder: [String] = []) {
+    public init(groups: [HostGroup] = [], metadata: [String: HostMetadata] = [:], hostOrder: [String] = [],
+                syncProfiles: [DirectorySyncProfile] = []) {
         self.groups = groups
         self.metadata = metadata
         self.hostOrder = hostOrder
+        self.syncProfiles = syncProfiles
     }
 
     public init(from decoder: Decoder) throws {
@@ -162,6 +166,7 @@ public struct HostLibrary: Codable, Sendable {
         groups = try c.decodeIfPresent([HostGroup].self, forKey: .groups) ?? []
         metadata = try c.decodeIfPresent([String: HostMetadata].self, forKey: .metadata) ?? [:]
         hostOrder = try c.decodeIfPresent([String].self, forKey: .hostOrder) ?? []
+        syncProfiles = try c.decodeIfPresent([DirectorySyncProfile].self, forKey: .syncProfiles) ?? []
     }
 }
 

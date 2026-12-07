@@ -10,7 +10,16 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
     /// to `fraction` of the transcript (used to open search results).
     var revealText: String?
     var revealFraction: Double = 0
+    /// Optional search query opened from the Search window so the exact term is highlighted.
+    var revealQuery: TerminalFindQuery?
+    /// Called whenever the find state changes ("3 of 14").
+    public var onFindStatus: ((TerminalFindStatus) -> Void)?
     private var theme: TerminalTheme
+    private var findQuery: TerminalFindQuery?
+    private var findMatches: [BufferMatch] = []
+    private var findCurrent: Int?
+    private var findInvalidPattern = false
+    private let findOverlay = FindOverlay()
 
     private var metricsScale: CGFloat = 1
 
@@ -89,6 +98,24 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyTheme()
+        drawFind()
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        guard findQuery != nil, !isReplaying else { return }
+        if inLiveResize {
+            drawFind()
+        } else {
+            rescanFind(keepCurrentRow: findCurrent.flatMap { findMatches.indices.contains($0) ? findMatches[$0].row : nil })
+        }
+    }
+
+    public override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        if findQuery != nil, !isReplaying {
+            rescanFind(keepCurrentRow: findCurrent.flatMap { findMatches.indices.contains($0) ? findMatches[$0].row : nil })
+        }
     }
 
     public override func viewDidChangeBackingProperties() {
@@ -138,11 +165,19 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
 
     /// Feeds small transcripts synchronously in one turn, and yields between 512 KiB / 8 ms slices
     /// on large transcripts (up to 16 MB) so opening Full History never freezes the app.
+    private var isReplaying = false
+    private var findTimedOut = false
+
     private func replayChunked(_ raw: [UInt8], completion: @escaping () -> Void) {
+        isReplaying = true
+        let finish: () -> Void = { [weak self] in
+            self?.isReplaying = false
+            completion()
+        }
         let filtered = ImageSequenceFilter.filtered(raw)
         if filtered.count <= 512 << 10 {
             replayFiltered(filtered[...])
-            completion()
+            finish()
             return
         }
         let lines = filtered.withUnsafeBufferPointer { b in b.reduce(0) { $0 + ($1 == 0x0a ? 1 : 0) } }
@@ -154,7 +189,7 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
         var rest = filtered[...]
         if let (_, first) = SizeMarker.find(in: rest) { resizeForReplay(first) }
         func step() {
-            guard window != nil else { return }
+            guard window != nil else { isReplaying = false; return }
             let startTime = DispatchTime.now().uptimeNanoseconds
             while !rest.isEmpty {
                 let sliceEnd = min(rest.startIndex + (256 << 10), rest.endIndex)
@@ -174,7 +209,7 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
                 if DispatchTime.now().uptimeNanoseconds - startTime >= 8_000_000 { break }
             }
             if rest.isEmpty {
-                completion()
+                finish()
             } else {
                 DispatchQueue.main.async { [weak self] in guard self != nil else { return }; step() }
             }
@@ -223,28 +258,188 @@ public final class ReadOnlyTerminalView: TerminalView, TerminalViewDelegate {
     }
 
     private func revealPending() {
-        guard let text = revealText, !text.isEmpty else { return }
         let t = getTerminal()
         let base = t.buffer.totalLinesTrimmed
-        var rows: [Int] = []
-        var row = base
-        while let line = t.getScrollInvariantLine(row: row) {
-            if line.translateToString(trimRight: true).contains(text) { rows.append(row - base) }
-            row += 1
+        // Find total buffer rows for fraction calculation.
+        var totalRows = 0
+        while t.getScrollInvariantLine(row: base + totalRows) != nil { totalRows += 1 }
+        let total = max(totalRows, 1)
+
+        if let text = revealText, !text.isEmpty {
+            let trimmedTarget = text.trimmingCharacters(in: .whitespaces)
+            var candidates: [(startRow: Int, endRow: Int)] = []
+            var row = base
+            while let line = t.getScrollInvariantLine(row: row) {
+                if !line.isWrapped || row == base {
+                    let logical = BufferSearch.lineText(in: t, row: row)
+                    if logical.contains(text) || (!trimmedTarget.isEmpty && logical.contains(trimmedTarget)) {
+                        var endRow = row
+                        while let next = t.getScrollInvariantLine(row: endRow + 1), next.isWrapped { endRow += 1 }
+                        candidates.append((row, endRow))
+                    }
+                }
+                row += 1
+            }
+            if let best = candidates.min(by: {
+                abs(Double($0.startRow - base) / Double(total) - revealFraction)
+                    < abs(Double($1.startRow - base) / Double(total) - revealFraction)
+            }) {
+                scrollTo(row: max(best.startRow - base - t.rows / 3, 0))
+                if let q = findQuery ?? revealQuery, !q.term.isEmpty {
+                    setFind(q, anchorRow: best.startRow)
+                    return
+                }
+                selection.setSelection(start: Position(col: 0, row: best.startRow - base),
+                                       end: Position(col: t.cols, row: best.endRow - base))
+                needsDisplay = true
+                return
+            }
         }
-        let total = max(row - base, 1)
-        guard let best = rows.min(by: { abs(Double($0) / Double(total) - revealFraction) < abs(Double($1) / Double(total) - revealFraction) })
-        else { return }
-        scrollTo(row: max(best - t.rows / 3, 0))
-        selection.setSelection(start: Position(col: 0, row: best), end: Position(col: t.cols, row: best))
-        needsDisplay = true
+        if let q = findQuery ?? revealQuery, !q.term.isEmpty {
+            setFind(q)
+        }
+    }
+
+    // MARK: In-transcript Find (⌘F / ⌘G / ⇧⌘G)
+
+    public func setFind(_ query: TerminalFindQuery?, anchorRow: Int? = nil) {
+        guard let query else {
+            findQuery = nil
+            findMatches = []
+            findCurrent = nil
+            findInvalidPattern = false
+            findTimedOut = false
+            findOverlay.remove()
+            reportFind()
+            return
+        }
+        findQuery = query
+        guard !isReplaying else { return }
+        rescanFind(keepCurrentRow: anchorRow)
+    }
+
+    public func findStep(forward: Bool) {
+        guard !findMatches.isEmpty else { NSSound.beep(); return }
+        let n = findMatches.count
+        let next = findCurrent.map { ($0 + (forward ? 1 : -1) + n) % n } ?? (forward ? 0 : n - 1)
+        findCurrent = next
+        revealCurrentFind(announce: true)
+    }
+
+    private func rescanFind(keepCurrentRow: Int?) {
+        guard let q = findQuery, !q.term.isEmpty else {
+            findMatches = []
+            findCurrent = nil
+            findInvalidPattern = false
+            findOverlay.remove()
+            reportFind()
+            return
+        }
+        guard let matcher = try? BufferSearch.matcher(q.term, isRegex: q.isRegex, caseSensitive: q.caseSensitive, wholeWord: q.wholeWord) else {
+            findMatches = []
+            findCurrent = nil
+            findInvalidPattern = true
+            findOverlay.remove()
+            reportFind()
+            return
+        }
+        findInvalidPattern = false
+        findTimedOut = false
+        let t = getTerminal()
+        if q.isRegex {
+            findMatches = BufferSearch.matches(in: t, regex: matcher.regex, limit: 10_000, matcher: matcher, onTimeout: { [weak self] in
+                self?.findTimedOut = true
+            })
+        } else {
+            findMatches = BufferSearch.matches(in: t, regex: matcher.regex, limit: 10_000, matcher: matcher)
+        }
+        if findMatches.isEmpty {
+            findCurrent = nil
+        } else if let anchor = keepCurrentRow {
+            findCurrent = findMatches.firstIndex { $0.rows.contains(anchor) }
+                ?? min(FindOverlay.firstIndex(in: findMatches, atOrAfter: anchor), findMatches.count - 1)
+        } else {
+            let top = t.buffer.totalLinesTrimmed + t.getTopVisibleRow()
+            let i = FindOverlay.firstIndex(in: findMatches, atOrAfter: top)
+            findCurrent = findMatches.indices.contains(i) ? i : 0
+        }
+        revealCurrentFind(announce: false)
+    }
+
+    private func revealCurrentFind(announce: Bool) {
+        if let c = findCurrent, findMatches.indices.contains(c) {
+            let t = getTerminal()
+            let rows = findMatches[c].rows
+            let trimmed = t.buffer.totalLinesTrimmed
+            let top = trimmed + t.getTopVisibleRow()
+            if rows.lowerBound < top || rows.upperBound >= top + t.rows {
+                scrollTo(row: max(rows.lowerBound - trimmed - t.rows / 3, 0))
+            }
+        }
+        drawFind()
+        if announce {
+            findOverlay.announce(SettingsStore.shared.settings.findHighlight.jumpEffect)
+        }
+        reportFind()
+    }
+
+    private func drawFind() {
+        guard window != nil, findQuery != nil, let layer else { return }
+        if findOverlay.root.superlayer !== layer || layer.sublayers?.last !== findOverlay.root {
+            layer.addSublayer(findOverlay.root)
+        }
+        let t = getTerminal()
+        let trimmed = t.buffer.totalLinesTrimmed
+        let scrollerWidth = subviews.compactMap { $0 as? NSScroller }.first(where: { !$0.isHidden })?.frame.width ?? 0
+        let textWidth = max(bounds.width - scrollerWidth, 1)
+        let caret = caretFrame.size
+        let roughWidth = textWidth / CGFloat(max(t.cols, 1))
+        let cellWidth = (caret.width > 0 && caret.width < roughWidth * 1.5) ? caret.width : roughWidth
+        let cellHeight = caret.height > 0 ? caret.height : bounds.height / CGFloat(max(t.rows, 1))
+        let g = FindOverlay.Geometry(
+            bounds: bounds,
+            cell: CGSize(width: cellWidth, height: cellHeight),
+            topRow: trimmed + t.getTopVisibleRow(),
+            rows: t.rows,
+            textWidth: textWidth,
+            scroller: nil,
+            firstRow: trimmed,
+            lineCount: 1
+        )
+        let style = SettingsStore.shared.settings.findHighlight
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        findOverlay.update(matches: findMatches, current: findCurrent, geometry: g, style: style,
+                           font: font, scale: scale, appearance: effectiveAppearance) { [unowned self] row, columns in
+            let term = self.getTerminal()
+            guard let line = term.getScrollInvariantLine(row: row) else { return [] }
+            var out: [(Int, String)] = []
+            for col in columns where col < line.count {
+                let cell = line[col]
+                if cell.width == 0 { continue }
+                let ch = term.getCharacter(for: cell)
+                out.append((col, ch == "\0" ? " " : String(ch)))
+            }
+            return out
+        }
+    }
+
+    private func reportFind() {
+        var status = TerminalFindStatus()
+        status.total = findMatches.count
+        status.limited = findMatches.count >= 10_000
+        status.invalidPattern = findInvalidPattern
+        status.timedOut = findTimedOut
+        if let c = findCurrent, findMatches.indices.contains(c) {
+            status.current = c + 1
+        }
+        onFindStatus?(status)
     }
 
     public func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
     public func setTerminalTitle(source: TerminalView, title: String) {}
     public func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     public func send(source: TerminalView, data: ArraySlice<UInt8>) {}
-    public func scrolled(source: TerminalView, position: Double) {}
+    public func scrolled(source: TerminalView, position: Double) { drawFind() }
     public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
     public func bell(source: TerminalView) {}
     public func clipboardCopy(source: TerminalView, content: Data) {}

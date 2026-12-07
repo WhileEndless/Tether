@@ -46,13 +46,11 @@ struct SessionPane: View {
         if session.serverWaitsInTerminal, p.failure == nil { return false }
         switch session.phase {
         case .connecting: return true
-        // A tab that was working here and lost its connection gets the small banner while it
-        // re-attaches (the terminal stays readable and scrollable); the card is for failures and for
-        // tabs coming back after a relaunch.
-        // A restored tab already has a usable terminal and history behind it. Keep that terminal
-        // visible while it re-attaches; a compact banner says what is happening without dimming
-        // the whole work area or competing with keyboard focus.
-        case .waiting: return p.failure != nil || !session.wasOnline
+        // A tab that was working here and lost its connection stays on the compact banner while it
+        // reconnects (the terminal stays readable and scrollable, and doesn't flash between a big
+        // modal card and the banner on every retry); the full card is used before first online or
+        // when the server's host key changed and needs deliberate review.
+        case .waiting: return !session.wasOnline || p.hostKeyChange != nil
         case .dead: return (!session.wasOnline && p.failure != nil) || p.hostKeyChange != nil
         default: return false
         }
@@ -266,23 +264,38 @@ struct SessionBanner: View {
             case .waiting(let attempt, let next):
                 GlassPill {
                     HStack(spacing: 10) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .foregroundStyle(.orange)
+                        if session.isAttemptingConnection || session.checkingConnection {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "wifi.exclamationmark")
+                                .foregroundStyle(.orange)
+                        }
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(session.retryPausedReason != nil || session.waitsForUser ? "Not connected" : "Waiting for connection").fontWeight(.semibold)
+                            Text(waitingHeadline(session)).fontWeight(.semibold)
                             Group {
-                                if let next {
-                                    Text("Attempt \(attempt) · retrying \(next, style: .relative)")
+                                if session.checkingConnection {
+                                    Text(session.progress?.detail ?? "Checking the connection to \(session.descriptor.target.displayName)…")
+                                } else if session.isAttemptingConnection {
+                                    let detail = session.progress?.detail ?? "Connecting to \(session.descriptor.target.displayName)…"
+                                    Text(attempt > 0 ? "Attempt \(attempt + 1) · \(detail)" : detail)
+                                } else if let next {
+                                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                                        Text(retryingCountdown(attempt: attempt, next: next, now: context.date))
+                                    }
                                 } else if session.retryPausedReason != nil || session.waitsForUser {
-                                    Text("Attempt \(attempt) · waiting for you")
-                                } else if model.settings.autoReconnect {
+                                    Text(attempt > 0 ? "Attempt \(attempt) · waiting for you" : "Waiting for you")
+                                } else if session.waitingForNetwork {
+                                    Text("Waiting for the network to return")
+                                } else if model.settings.autoReconnect && attempt > 0 {
                                     Text("Attempt \(attempt) · stopped trying — Reconnect Now tries again")
+                                } else if !model.settings.autoReconnect {
+                                    Text(attempt > 0 ? "Attempt \(attempt) · automatic retry is off" : "Automatic retry is off")
                                 } else {
-                                    Text("Attempt \(attempt) · automatic retry is off")
+                                    Text("Checking session on \(session.descriptor.target.displayName)…")
                                 }
                             }
                             .font(.caption).foregroundStyle(.secondary)
-                            if let err = session.lastError {
+                            if !session.isAttemptingConnection, !session.checkingConnection, let err = session.lastError {
                                 Text(err).font(.caption2).foregroundStyle(.secondary)
                                     .lineLimit(session.retryPausedReason != nil ? 2 : 1)
                                     .help(err)
@@ -292,8 +305,16 @@ struct SessionBanner: View {
                                     .font(.caption2).foregroundStyle(.orange)
                             }
                         }
-                        Button("Reconnect Now") { model.sessions.retryNow(session) }
+                        if session.checkingConnection {
+                            Button("Checking…") {}
+                                .glassButtonStyle()
+                                .disabled(true)
+                        } else {
+                            Button(session.isAttemptingConnection ? "Retry" : "Reconnect Now") {
+                                model.sessions.retryNow(session)
+                            }
                             .glassButtonStyle()
+                        }
                         Button("Close") { state.closeTab(session) }
                             .glassButtonStyle()
                             .help("Close this tab (a tmux or screen session keeps running on the server)")
@@ -341,6 +362,23 @@ struct SessionBanner: View {
     }
 
     @State private var slowConnect = false
+
+    private func waitingHeadline(_ session: TerminalSession) -> String {
+        if session.checkingConnection { return "Checking connection…" }
+        if session.isAttemptingConnection { return "Reconnecting…" }
+        if session.retryPausedReason != nil || session.waitsForUser { return "Not connected" }
+        return "Waiting for connection"
+    }
+
+    private func retryingCountdown(attempt: Int, next: Date, now: Date) -> String {
+        let remaining = max(Int(ceil(next.timeIntervalSince(now))), 0)
+        let prefix = attempt > 0 ? "Attempt \(attempt) · " : ""
+        guard remaining > 0 else { return "\(prefix)retrying now…" }
+        let span = remaining >= 60
+            ? "\(remaining / 60) min \(remaining % 60) s"
+            : "\(remaining) s"
+        return "\(prefix)retrying in \(span)"
+    }
 }
 
 struct SessionFooter: View {

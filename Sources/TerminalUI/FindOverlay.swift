@@ -87,7 +87,9 @@ final class FindOverlay {
     private var lastMarksKey: MarksKey?
     private struct CurrentBoxKey: Equatable {
         var matchRow: Int
+        var matchColumn: Int
         var segmentCount: Int
+        var segmentCols: [Range<Int>]
         var size: CGSize
         var fontName: String
         var fontSize: CGFloat
@@ -168,7 +170,9 @@ final class FindOverlay {
                 let cellsText = boxes.flatMap { $0.1.map(\.1) }.joined()
                 let boxKey = CurrentBoxKey(
                     matchRow: currentMatch?.row ?? -1,
+                    matchColumn: currentMatch?.column ?? -1,
                     segmentCount: boxes.count,
+                    segmentCols: currentMatch?.segments.map(\.columns) ?? [],
                     size: frame.size,
                     fontName: font.fontName,
                     fontSize: font.pointSize,
@@ -197,18 +201,21 @@ final class FindOverlay {
 
             // Marks on the scroller: cache across pure-scroll updates so wheel events do not
             // rebuild up to 20,000 rectangles on every tick.
+            let markList = matches
+            let markIndex = index
+            let markCurrentMatch = currentMatch
             let marksKey = MarksKey(
                 show: style.showScrollerMarks,
                 track: g.scroller,
                 lineCount: g.lineCount,
                 visibleLines: g.visibleLines,
-                matchesCount: matches.count,
-                firstMatchRow: matches.first?.row ?? -1,
-                lastMatchRow: matches.last?.row ?? -1,
+                matchesCount: markList.count,
+                firstMatchRow: markList.first?.row ?? -1,
+                lastMatchRow: markList.last?.row ?? -1,
                 earlierCount: earlier.count,
                 firstEarlier: earlier.first ?? -1,
                 lastEarlier: earlier.last ?? -1,
-                index: index,
+                index: markIndex,
                 currentEarlier: currentEarlier,
                 firstRow: g.firstRow,
                 lineBefore: g.lineBefore,
@@ -226,13 +233,13 @@ final class FindOverlay {
                     }
                     func y(_ row: Int) -> CGFloat { y(line: g.share(row: row) * Double(max(g.lineCount, 1))) }
                     var last = CGFloat.nan
-                    for (i, m) in matches.enumerated() where i != index {
+                    for (i, m) in markList.enumerated() where i != markIndex {
                         let p = y(m.row)
                         if p == last { continue }
                         last = p
                         marksPath.addRect(CGRect(x: inset.minX + 2, y: p - 1, width: max(inset.width - 4, 2), height: 2))
                     }
-                    if let m = currentMatch {
+                    if let m = markCurrentMatch {
                         currentPath.addRoundedRect(in: CGRect(x: inset.minX, y: y(m.row) - 1.5, width: inset.width, height: 3),
                                                    cornerWidth: 1.5, cornerHeight: 1.5)
                     }

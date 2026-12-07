@@ -15,8 +15,12 @@ struct ConnectionProgressCard: View {
     @State private var removingKey = false
     @State private var removeKeyError: String?
 
-    private var failed: Bool { progress.failure != nil && !isRetrying }
-    private var isRetrying: Bool { if case .waiting(_, let next) = session.phase { next != nil } else { false } }
+    private var failed: Bool { progress.failure != nil && !isRetrying && !session.isAttemptingConnection && !session.checkingConnection }
+    private var isRetrying: Bool {
+        guard !session.isAttemptingConnection, !session.checkingConnection else { return false }
+        if case .waiting(_, let next) = session.phase { return next != nil }
+        return false
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -68,17 +72,19 @@ struct ConnectionProgressCard: View {
     private var title: String {
         let name = session.descriptor.target.displayName
         if failed { return "Could not connect to \(name)" }
-        if case .waiting(let attempt, _) = session.phase { return "Reconnecting to \(name) — attempt \(attempt)" }
+        if case .waiting(let attempt, _) = session.phase {
+            return attempt > 0 ? "Reconnecting to \(name) — attempt \(attempt)" : "Reconnecting to \(name)"
+        }
         if progress.includesRestore { return "Re-attaching to \(name)" }
         return "Connecting to \(name)"
     }
 
     private func subtitle(now: Date) -> String {
-        if case .waiting(_, let next?) = session.phase, failed == false, progress.failure != nil {
-            let s = max(Int(next.timeIntervalSince(now).rounded()), 0)
-            return "Next try in \(s) s"
+        if case .waiting(_, let next?) = session.phase, !session.isAttemptingConnection, !session.checkingConnection, progress.failure != nil {
+            let s = max(Int(ceil(next.timeIntervalSince(now))), 0)
+            return s > 0 ? "Next try in \(s) s" : "Retrying now…"
         }
-        let elapsed = Int(now.timeIntervalSince(progress.startedAt))
+        let elapsed = max(Int(now.timeIntervalSince(progress.startedAt)), 0)
         var text = "\(elapsed) s"
         if elapsed >= 12 && !failed {
             text += progress.step == .authenticate
@@ -246,6 +252,7 @@ struct ConnectionProgressCard: View {
                     Button("Retry") { retry() }
                         .prominentGlassButtonStyle()
                         .keyboardShortcut(.defaultAction)
+                        .disabled(session.checkingConnection)
                 }
             } else {
                 Button("Cancel") { session.cancelConnecting() }

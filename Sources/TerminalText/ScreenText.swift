@@ -50,13 +50,16 @@ public final class ScreenText {
     /// Bytes held back until the next line break, so no escape sequence or marker is cut in two.
     private var carry: [UInt8] = []
 
-    // Repeats after a clear.
+    // Repeats after a clear. `recentIndex` is built lazily on the first clear so normal
+    // scrollbacks without full-screen clears pay zero dictionary hashing or GC rebuild cost.
     private var recent: [String] = []
-    private var recentIndex: [String: [Int]] = [:]
+    private var recentIndex: [String: [Int]]? = nil
     private var dropped = 0          // lines removed from the front of `recent`
     private var afterClear = false
     /// A run that may repeat earlier lines: where it could continue in `recent`, and its lines so far.
     private var candidate: (positions: [Int], held: [String])?
+    /// Reusable UTF-8 scratch buffer for extracting row text without per-cell `String.append`.
+    private var rowUTF8: [UInt8] = []
     /// The terminal was resized while a full-screen program was up: where the normal screen's
     /// output continues is found again when the program ends.
     private var resizedInAlternate = false
@@ -203,16 +206,31 @@ public final class ScreenText {
         while i + 3 < end, let esc = bytes[i..<end].firstIndex(of: 0x1b) {
             i = esc + 1
             guard esc + 2 < bytes.endIndex, bytes[esc + 1] == 0x5b, bytes[esc + 2] == 0x3f else { continue }   // ESC [ ?
-            // Private modes, possibly several at once (`ESC[?1049;1006h`).
+            // Private modes, possibly several at once (`ESC[?1049;1006h`). Parsed on the stack with
+            // zero heap allocations (coding agents emit thousands of `ESC[?2026h` / `ESC[?25l` per MB).
             var j = esc + 3
-            var numbers: [Int] = [0]
-            while j < bytes.endIndex, (0x30...0x39).contains(bytes[j]) || bytes[j] == 0x3b, numbers.count < 16 {
-                if bytes[j] == 0x3b { numbers.append(0) } else if numbers[numbers.count - 1] < 100_000 {
-                    numbers[numbers.count - 1] = numbers[numbers.count - 1] * 10 + Int(bytes[j] - 0x30)
+            var current = 0
+            var hasDigits = false
+            var hasAlt = false
+            var count = 0
+            while j < bytes.endIndex, count < 16 {
+                let c = bytes[j]
+                if c >= 0x30 && c <= 0x39 {
+                    if current < 100_000 { current = current * 10 + Int(c - 0x30) }
+                    hasDigits = true
+                    j += 1
+                } else if c == 0x3b {
+                    if hasDigits && (current == 1049 || current == 1047 || current == 47) { hasAlt = true }
+                    current = 0
+                    hasDigits = false
+                    count += 1
+                    j += 1
+                } else {
+                    break
                 }
-                j += 1
             }
-            if j < bytes.endIndex, numbers.contains(where: { [1049, 1047, 47].contains($0) }) {
+            if hasDigits && (current == 1049 || current == 1047 || current == 47) { hasAlt = true }
+            if j < bytes.endIndex, hasAlt {
                 if bytes[j] == 0x68 { return (esc..<(j + 1), alternateEnter) }
                 if bytes[j] == 0x6c { return (esc..<(j + 1), alternateExit) }
             }
@@ -297,8 +315,22 @@ public final class ScreenText {
         // Untrimmed, so a wrapped line joins with the spaces it had at the edge; `accept` trims the
         // end. Wide characters (CJK, emoji) take two cells but are one character.
         let t = terminal
-        var text = line.translateToString(trimRight: false, skipNullCellsFollowingWide: true) { t.getCharacter(for: $0) }
-        if text.contains("\0") { text = text.replacingOccurrences(of: "\0", with: " ") }
+        let cols = min(line.count, t.cols)
+        rowUTF8.removeAll(keepingCapacity: true)
+        if rowUTF8.capacity < cols { rowUTF8.reserveCapacity(cols) }
+        var col = 0
+        while col < cols {
+            let cell = line[col]
+            if cell.width == 0 { col += 1; continue }
+            let ch = cell.isSimpleRune ? cell.getCharacter() : t.getCharacter(for: cell)
+            if let ascii = ch.asciiValue {
+                rowUTF8.append(ascii == 0 ? 0x20 : ascii)
+            } else {
+                rowUTF8.append(contentsOf: ch.utf8)
+            }
+            col += 1
+        }
+        let text = String(decoding: rowUTF8, as: UTF8.self)
         if line.isWrapped, let o = open {
             open = o + text
             return
@@ -343,10 +375,21 @@ public final class ScreenText {
         start(text, into: &out)
     }
 
+    private func ensureRecentIndex() -> [String: [Int]] {
+        if let idx = recentIndex { return idx }
+        var idx: [String: [Int]] = [:]
+        idx.reserveCapacity(min(recent.count, 4096))
+        for (i, line) in recent.enumerated() where !line.isEmpty {
+            idx[line, default: []].append(dropped + i)
+        }
+        recentIndex = idx
+        return idx
+    }
+
     private func start(_ text: String, into out: inout [String]) {
         // Each place the line was seen (the most recent few) may be where the repeat starts: a
         // frame's common first line (a box border) is in many.
-        if afterClear, !text.isEmpty, let positions = recentIndex[text]?.suffix(16), !positions.isEmpty {
+        if afterClear, !text.isEmpty, let positions = ensureRecentIndex()[text]?.suffix(16), !positions.isEmpty {
             afterClear = false
             candidate = (Array(positions), [text])
             return
@@ -376,15 +419,19 @@ public final class ScreenText {
     }
 
     private func remember(_ text: String, into out: inout [String]) {
-        recentIndex[text, default: []].append(dropped + recent.count)
+        if recentIndex != nil, !text.isEmpty {
+            recentIndex?[text, default: []].append(dropped + recent.count)
+        }
         recent.append(text)
         if recent.count > Self.window * 2 {
             let gone = recent.count - Self.window
             recent.removeFirst(gone)
             dropped += gone
-            recentIndex = recentIndex.compactMapValues { list in
-                let kept = list.filter { $0 >= dropped }
-                return kept.isEmpty ? nil : kept
+            if let existing = recentIndex {
+                recentIndex = existing.compactMapValues { list in
+                    let kept = list.filter { $0 >= dropped }
+                    return kept.isEmpty ? nil : kept
+                }
             }
         }
         out.append(text)
@@ -422,6 +469,53 @@ public enum SizeMarker {
             i = esc + 1
         }
         return nil
+    }
+
+    /// Zero-copy scan for the first size marker in `Data` (avoids copying multi-megabyte segments
+    /// into `[UInt8]` during backward recording search).
+    public static func first(in data: Data) -> (cols: Int, rows: Int)? {
+        data.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            let n = b.count
+            let pLen = prefix.count
+            guard n >= pLen + 4 else { return nil }
+            var i = 0
+            while i + pLen < n {
+                if b[i] == 0x1b {
+                    var match = true
+                    for k in 1..<pLen where b[i + k] != prefix[k] { match = false; break }
+                    if match {
+                        let body = i + pLen
+                        var bell = body
+                        let limit = min(body + 16, n)
+                        while bell < limit && b[bell] != 0x07 { bell += 1 }
+                        if bell < limit {
+                            // Parse "<cols>x<rows>" on the stack without allocating Strings.
+                            var c = 0, r = 0, sawX = false, valid = true
+                            var hasC = false, hasR = false
+                            for k in body..<bell {
+                                let ch = b[k]
+                                if ch == 0x78 && !sawX { // 'x'
+                                    sawX = true
+                                } else if ch >= 0x30 && ch <= 0x39 {
+                                    if !sawX { c = c * 10 + Int(ch - 0x30); hasC = true }
+                                    else { r = r * 10 + Int(ch - 0x30); hasR = true }
+                                } else {
+                                    valid = false; break
+                                }
+                            }
+                            if valid && sawX && hasC && hasR { return (c, r) }
+                            i = bell + 1
+                            continue
+                        }
+                        i = body
+                        continue
+                    }
+                }
+                i += 1
+            }
+            return nil
+        }
     }
 
     /// The last size given in `bytes` (to start a replay or a slice the way the terminal was).

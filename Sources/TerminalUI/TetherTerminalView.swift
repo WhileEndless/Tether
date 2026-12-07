@@ -922,7 +922,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         if window != nil {
             if let target = pendingWindowReveal {
                 pendingWindowReveal = nil
-                reveal(invariantRow: target.row, columns: target.columns)
+                reveal(invariantRow: target.row, columns: target.columns, utf16Range: target.utf16Range)
             }
             // How long showing this tab held the main thread (until it turned again): a slow one is
             // noted in Console, so a tab switch that feels slow says how slow.
@@ -985,6 +985,9 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         // Off screen for a short while while scrolled back: back to the live end (then kept small).
         // Pending output remains ordered in its queue and is applied under the smaller limit; it
         // does not need a potentially expensive synchronous catch-up before this memory release.
+        // Never abort an in-flight history load (e.g. a Search jump opening a background tab) or
+        // an active Find-in-history session unless forced by memory pressure.
+        if !force, history?.loading == true || (isBrowsingHistory && findSession != nil) { return }
         if isBrowsingHistory { returnToLive() }
         if force, selection.active { selection.selectNone() }
         guard window == nil, hasHistoryOnDisk, !selection.active,
@@ -1018,6 +1021,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// font changes (cursor visibility, application keys, scroll region, … of the running program).
     /// With no size, it only measures; the size given back then resizes the terminal as usual.
     private func setFont(_ newFont: NSFont) {
+        lastCellWidth = nil
         let size = frame.size
         let endpoints = selection.active ? (selection.start, selection.end) : nil
         let places = endpoints.map { ReflowPlaces(self, rows: [$0.0.row, $0.1.row]) }
@@ -1860,9 +1864,8 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         guard let h = history else { return }
         // This scroll is navigation, not a wheel gesture. Otherwise an older part can
         // prefetch or leave for the live screen halfway through placing the next command.
-        h.notePlaced()
         let trimmed = h.getTerminal().buffer.totalLinesTrimmed
-        h.scrollTo(row: max(row - trimmed - Self.jumpContext, 0))
+        h.placeView(row: max(row - trimmed - Self.jumpContext, 0))
         h.selectCommand(line: row, column: exactIndex.flatMap { $0.marks.indices.contains(position) ? $0.marks[position].column : nil })
         h.needsDisplay = true
         historyJump = (position, h.topInvariantRow, h.shown, historyFindRow)
@@ -1899,7 +1902,10 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// The history view wrapped its lines again for another width: the selection follows its text.
     func historyReflowed() {
+        findSession?.historyMatchCache = nil
+        findSession?.currentHistoryMatch = nil
         if commandSelection != nil, let index = historyIndex?() { markCommandSelectionShown(index) }
+        drawFind()
     }
 
     /// Selects in the history view what of the selection it shows.
@@ -2070,25 +2076,54 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     private func decodeSnapshot(key: TextKey, base: Int, rows: [BufferLine], cache: Bool) async throws -> TextSnapshot {
         let terminal = getTerminal()
-        var physical: [String] = [], logical: [String] = []
+        var physical: [String] = []
+        var logical: [String] = []
+        physical.reserveCapacity(rows.count)
+        logical.reserveCapacity(rows.count)
+        var utf8: [UInt8] = []
+        utf8.reserveCapacity(max(terminal.cols, 128))
         var began = ContinuousClock.now
+        var sinceCheck = 0
         for line in rows {
             try Task.checkCancellation()
-            let raw = line.translateToString(trimRight: false, skipNullCellsFollowingWide: true) { terminal.getCharacter(for: $0) }
-            let text = raw.replacingOccurrences(of: "\0", with: " ")
-            // SwiftTerm trims null padding as well as spaces for the physical row.
-            physical.append(line.translateToString(trimRight: true, skipNullCellsFollowingWide: true) { terminal.getCharacter(for: $0) }
-                .replacingOccurrences(of: "\0", with: " "))
-            if line.isWrapped && !logical.isEmpty { logical[logical.count - 1] += text }
-            else { logical.append(text) }
-            if began.duration(to: .now) >= .milliseconds(3) {
-                await Task.yield()
-                began = .now
+            // Decode each row ONCE into a reusable UTF-8 buffer (iterating `0..<line.count` so
+            // a post-capture resize never truncates cloned rows), then derive the trimmed physical
+            // row by scanning backward over trailing spaces/nulls.
+            let limit = line.count
+            utf8.removeAll(keepingCapacity: true)
+            for col in 0..<limit {
+                let cell = line[col]
+                if cell.width == 0 { continue }
+                let ch = cell.isSimpleRune ? cell.getCharacter() : terminal.getCharacter(for: cell)
+                if let ascii = ch.asciiValue {
+                    utf8.append(ascii == 0 ? 0x20 : ascii)
+                } else {
+                    utf8.append(contentsOf: ch.utf8)
+                }
+            }
+            var trimmedEnd = utf8.count
+            while trimmedEnd > 0 && utf8[trimmedEnd - 1] == 0x20 { trimmedEnd -= 1 }
+            let physicalRow = trimmedEnd == 0 ? "" : String(decoding: utf8[0..<trimmedEnd], as: UTF8.self)
+            physical.append(physicalRow)
+            if line.isWrapped && !logical.isEmpty {
+                let fullRow = trimmedEnd == utf8.count ? physicalRow : String(decoding: utf8, as: UTF8.self)
+                logical[logical.count - 1] += fullRow
+            } else {
+                let fullRow = trimmedEnd == utf8.count ? physicalRow : String(decoding: utf8, as: UTF8.self)
+                logical.append(fullRow)
+            }
+            sinceCheck += 1
+            if sinceCheck >= 64 {
+                sinceCheck = 0
+                if began.duration(to: .now) >= .milliseconds(3) {
+                    await Task.yield()
+                    began = .now
+                }
             }
         }
         let physicalRows = physical
         let logicalRows = logical
-        let snapshot = await Task.detached {
+        let snapshot = await Task.detached(priority: .utility) {
             var lines = logicalRows.map { line in
                 var trimmed = line[...]
                 while trimmed.last == " " { trimmed = trimmed.dropLast() }
@@ -2231,31 +2266,46 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         return (lastWithText, Array(head.prefix(lastWithText)))
     }
 
-    private var pendingWindowReveal: (row: Int, columns: Range<Int>?)?
+    /// The currently selected text in whichever view is on screen (history or live terminal).
+    public var activeSelectionText: String? {
+        if isBrowsingHistory, let history {
+            return history.getSelection()
+        }
+        return getSelection()
+    }
+
+    private var pendingWindowReveal: (row: Int, utf16Range: NSRange?, columns: Range<Int>?)?
 
     /// A search can open a new window. Apply its latest target when AppKit attaches this view.
-    public func revealWhenShown(invariantRow: Int, columns: Range<Int>?) {
-        if window != nil { reveal(invariantRow: invariantRow, columns: columns) }
-        else { pendingWindowReveal = (invariantRow, columns) }
+    public func revealWhenShown(invariantRow: Int, columns: Range<Int>?, utf16Range: NSRange? = nil) {
+        if window != nil { reveal(invariantRow: invariantRow, columns: columns, utf16Range: utf16Range) }
+        else { pendingWindowReveal = (invariantRow, utf16Range, columns) }
     }
 
     /// Scrolls to a scroll-invariant row and selects the given column range (e.g. a search match).
-    public func reveal(invariantRow: Int, columns: Range<Int>?) {
+    public func reveal(invariantRow: Int, columns: Range<Int>?, utf16Range: NSRange? = nil) {
         revealGeneration &+= 1
         let generation = revealGeneration
         afterPendingOutput { [weak self] active in
             guard active, let self, self.revealGeneration == generation else { return }
-            self.revealDisplayed(invariantRow: invariantRow, columns: columns)
+            self.revealDisplayed(invariantRow: invariantRow, columns: columns, utf16Range: utf16Range)
         }
     }
 
-    private func revealDisplayed(invariantRow: Int, columns: Range<Int>?) {
-        let row = invariantRow - getTerminal().buffer.totalLinesTrimmed
-        guard row >= 0, getTerminal().getScrollInvariantLine(row: invariantRow) != nil else { NSSound.beep(); return }
-        placeView(row: max(row - getTerminal().rows / 3, 0))
-        if let columns, !columns.isEmpty {
-            selection.setSelection(start: Position(col: columns.lowerBound, row: row),
-                                   end: Position(col: columns.upperBound, row: row))
+    private func revealDisplayed(invariantRow: Int, columns: Range<Int>?, utf16Range: NSRange? = nil) {
+        if isBrowsingHistory { leaveHistory(scrollTo: nil, fromFind: true) }
+        let t = getTerminal()
+        let row = invariantRow - t.buffer.totalLinesTrimmed
+        guard row >= 0, t.getScrollInvariantLine(row: invariantRow) != nil else { NSSound.beep(); return }
+        placeView(row: max(row - t.rows / 3, 0))
+        let cellCols: Range<Int>? = if let utf16Range {
+            BufferSearch.cellRange(in: t, invariantRow: invariantRow, utf16Range: utf16Range)
+        } else {
+            columns
+        }
+        if let cellCols, !cellCols.isEmpty {
+            selection.setSelection(start: Position(col: cellCols.lowerBound, row: row),
+                                   end: Position(col: cellCols.upperBound, row: row))
         }
         highlight(rows: row...row)
         needsDisplay = true
@@ -2465,6 +2515,10 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
                 skipNextScrollDuplicate = true
                 DispatchQueue.main.async { [weak self] in self?.skipNextScrollDuplicate = false }
             }
+        }
+        if !placingView, !inCoalescedFeedScroll, !isBrowsingHistory,
+           ProcessInfo.processInfo.systemUptime - lastWheel < 0.6 {
+            findSession?.userScrolledWhileFinding = true
         }
         drawFind()
         scrollerNeedsUpdate(fast: !inCoalescedFeedScroll)
@@ -2801,11 +2855,18 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
 
     /// The history view reached the live terminal (or was left by typing): the live terminal again,
     /// scrolled to `row` (the same line the history showed) or to the bottom.
-    func leaveHistory(scrollTo row: Int?) {
+    func leaveHistory(scrollTo row: Int?, fromFind: Bool = false) {
         guard isBrowsingHistory else { return }
         historyJump = nil
         clearCommandSelection()      // it was shown there
         findSession?.queuedEarlier = nil
+        if !fromFind, let s = findSession {
+            s.currentEarlier = nil
+            s.lastEarlierPick = nil
+            s.currentHistoryMatch = nil
+            s.historyMatchCache = nil
+            s.userScrolledWhileFinding = true
+        }
         // Position the live terminal before hiding the history view so the seam never flashes
         // the live terminal's previous scroll offset for a frame.
         placingView = true
@@ -2813,6 +2874,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         placingView = false
         dirtyWhileBrowsing = true
         setBrowsing(false)
+        if !fromFind, findSession != nil { reportFind() }
     }
 
     /// Back to the live end at once (typing, *Back to Live*).
@@ -2911,6 +2973,8 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     private var pendingCommandJump: (() -> Void)?
 
     func historyWindowChanged() {
+        findSession?.historyMatchCache = nil
+        findSession?.currentHistoryMatch = nil
         if let jump = pendingCommandJump {
             pendingCommandJump = nil
             DispatchQueue.main.async { jump() }
@@ -2920,11 +2984,20 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
             pendingScrollLine = nil
             scrollHistory(toLine: line)
         }
+        drawFind()
         scrollerNeedsUpdate(fast: true)
     }
 
     /// The history view was scrolled.
-    func historyScrolled() { scrollerNeedsUpdate(fast: true) }
+    func historyScrolled() {
+        drawFind()
+        scrollerNeedsUpdate(fast: true)
+    }
+
+    /// The user scrolled inside the history view with the wheel/trackpad.
+    func noteUserScrolledHistory() {
+        findSession?.userScrolledWhileFinding = true
+    }
 
     /// A part of the recording could not be shown: what waited for it is let go of (or tried now).
     func historyLoadFailed() {
@@ -2952,6 +3025,7 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// Lines removed by quota pruning of oldest recording parts (0 while part 1 still exists).
     private var removedSessionLines = 0
     var liveFirstLineForMarks: Int { liveFirstLine }
+    var removedSessionLinesForMarks: Int { removedSessionLines }
     /// Where the scroller was dragged while a part of the recording was being read: shown next.
     private var pendingScrollLine: Int?
     /// Counts scroller moves, so a read that finishes after a later move is not shown.
@@ -3081,17 +3155,23 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
     /// Where history row `row` (scroll-invariant) is on the scroller, 0…1 (the knob's scale).
     func historyShare(ofRow row: Int, in h: HistoryTerminalView) -> CGFloat? {
         guard let index = sessionScaleIndex, let line = h.sessionLine(ofRow: row) else { return nil }
-        return CGFloat(line / Double(index.lines + 1))
+        let effectiveTotal = max(index.lines + 1 - removedSessionLines, 1)
+        return CGFloat(max(line - Double(removedSessionLines), 0) / Double(effectiveTotal))
     }
 
     /// Shows the session from line `target` at the top: from memory when it is there, otherwise read
     /// from the recording (while one part is read, the latest position asked for comes next).
     func scrollHistory(toLine target: Int) {
         noteUserInput()
+        findSession?.userScrolledWhileFinding = true
         guard let index = sessionScaleIndex else {
             // Without a session index, scroll whichever buffer the scroller currently stands for.
             if isBrowsingHistory, let h = history {
-                if !h.feeding { h.placeView(row: target); scrollerNeedsUpdate(fast: true) }
+                if !h.feeding {
+                    h.placeView(row: target)
+                    if target >= max(h.bufferRows - getTerminal().rows, 0), h.leaveIfLiveReached() { return }
+                    scrollerNeedsUpdate(fast: true)
+                }
             } else {
                 scrollTo(row: target)
             }
@@ -3108,16 +3188,30 @@ public final class TetherTerminalView: TerminalView, TerminalViewDelegate, Termi
         let sessionTarget = target + removedSessionLines
         scrollGeneration &+= 1
         let rows = getTerminal().rows
-        // Dragging back into live memory works immediately without waiting for an in-flight read.
-        if sessionTarget >= liveFirstLine {
+        let atScrollerBottom = historyScroller.total > historyScroller.visible
+            && target >= historyScroller.total - historyScroller.visible
+        // Dragging back into live memory (or all the way to the bottom of the scroller) works
+        // immediately without waiting for an in-flight read, and snaps cleanly to live bottom.
+        if atScrollerBottom || sessionTarget >= liveFirstLine {
             pendingScrollLine = nil
             browseGeneration &+= 1
+            if atScrollerBottom {
+                if isBrowsingHistory { leaveHistory(scrollTo: nil) } else { scrollToBottom() }
+                scrollerNeedsUpdate(fast: true)
+                return
+            }
             let maxScrollback = max(unflushedBufferLineCount() - rows, 0)
             let visible = max(Int(Double(rows) / displayedRowsPerLine), 1)
             let span = max(index.lines + 1 - visible - liveFirstLine, 1)
             let frac = min(max(Double(sessionTarget - liveFirstLine) / Double(span), 0), 1)
             let row = Int((Double(maxScrollback) * frac).rounded())
-            if isBrowsingHistory { leaveHistory(scrollTo: max(row, 1)) } else { scrollTo(row: row) }
+            if row >= maxScrollback {
+                if isBrowsingHistory { leaveHistory(scrollTo: nil) } else { scrollToBottom() }
+            } else if isBrowsingHistory {
+                leaveHistory(scrollTo: max(row, 1))
+            } else {
+                scrollTo(row: row)
+            }
             scrollerNeedsUpdate(fast: true)
             return
         }

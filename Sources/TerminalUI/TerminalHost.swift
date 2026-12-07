@@ -137,11 +137,16 @@ public struct TranscriptView: NSViewRepresentable {
     let data: Data
     let revealText: String?
     let revealFraction: Double
+    let revealQuery: TerminalFindQuery?
+    let onViewReady: ((ReadOnlyTerminalView) -> Void)?
 
-    public init(data: Data, revealText: String? = nil, revealFraction: Double = 0) {
+    public init(data: Data, revealText: String? = nil, revealFraction: Double = 0,
+                revealQuery: TerminalFindQuery? = nil, onViewReady: ((ReadOnlyTerminalView) -> Void)? = nil) {
         self.data = data
         self.revealText = revealText
         self.revealFraction = revealFraction
+        self.revealQuery = revealQuery
+        self.onViewReady = onViewReady
     }
 
     public func makeNSView(context: Context) -> ReadOnlyTerminalView {
@@ -149,6 +154,10 @@ public struct TranscriptView: NSViewRepresentable {
         v.pending = data
         v.revealText = revealText
         v.revealFraction = revealFraction
+        v.revealQuery = revealQuery
+        if let onViewReady {
+            DispatchQueue.main.async { onViewReady(v) }
+        }
         return v
     }
 

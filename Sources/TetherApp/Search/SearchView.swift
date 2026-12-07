@@ -11,8 +11,13 @@ struct SearchView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var search = SearchModel()
     @State private var debounce: Task<Void, Never>?
+    /// Groups explicitly expanded past the initial per-section row cap (keeps List layout fast
+    /// even when a broad query matches thousands of lines in one session).
+    @State private var expandedGroups = Set<String>()
     @AppStorage("search.contextHeight") private var contextHeight = 160.0
     @FocusState private var fieldFocused: Bool
+
+    private static let initialRowsPerGroup = 200
 
     var body: some View {
         @Bindable var search = search
@@ -242,8 +247,13 @@ struct SearchView: View {
         @Bindable var search = search
         return List(selection: $search.selection) {
             ForEach(search.groups) { group in
+                let isExpanded = expandedGroups.contains(group.id)
+                let visibleMatches = isExpanded || group.matches.count <= Self.initialRowsPerGroup
+                    ? group.matches
+                    : Array(group.matches.prefix(Self.initialRowsPerGroup))
+                let hiddenCount = group.matches.count - visibleMatches.count
                 Section {
-                    ForEach(group.matches) { m in
+                    ForEach(visibleMatches) { m in
                         MatchRow(match: m)
                             .tag(m.id)
                             .contextMenu {
@@ -254,6 +264,15 @@ struct SearchView: View {
                                 Button("Copy with Context") { search.copy([(group.source, m)], matchesOnly: false, context: true) }
                             }
                     }
+                    if hiddenCount > 0 {
+                        Button("Show \(hiddenCount.formatted()) more match\(hiddenCount == 1 ? "" : "es") in this session…") {
+                            expandedGroups.insert(group.id)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 64)
+                    }
                 } header: {
                     GroupHeader(group: group) { if let m = group.matches.first { open(group.source, m) } }
                 }
@@ -262,6 +281,11 @@ struct SearchView: View {
         .contextMenu(forSelectionType: SearchMatch.ID.self) { _ in
         } primaryAction: { ids in
             if let id = ids.first, let (source, match) = search.match(id) { open(source, match) }
+        }
+        .onKeyPress(.return) {
+            guard !fieldFocused, let id = search.selection.first, let (source, match) = search.match(id) else { return .ignored }
+            open(source, match)
+            return .handled
         }
         .overlay {
             if search.query.pattern.isEmpty {
@@ -294,6 +318,7 @@ struct SearchView: View {
 
     private func scheduleSearch() {
         debounce?.cancel()
+        expandedGroups.removeAll()
         search.willRun()
         debounce = Task {
             try? await Task.sleep(for: .milliseconds(300))
@@ -313,32 +338,34 @@ struct SearchView: View {
                 model.workspaces.add(session.id, to: ws)
                 openWindow(id: "workspace", value: ws)
             }
-            let columns = match.ranges.first.map { $0.location..<($0.location + $0.length) }
             let q = search.query
-            TerminalRegistry.shared.view(for: session).revealWhenShown(invariantRow: base + match.line, columns: columns)
+            TerminalRegistry.shared.view(for: session).revealWhenShown(
+                invariantRow: base + match.line,
+                columns: nil,
+                utf16Range: match.ranges.first
+            )
             model.terminalFind[sessionID] = TerminalFind(term: q.pattern, regex: q.isRegex,
-                                                        caseSensitive: q.caseSensitive, wholeWord: q.wholeWord,
-                                                        anchorRow: base + match.line)
+                                                         caseSensitive: q.caseSensitive, wholeWord: q.wholeWord,
+                                                         anchorRow: base + match.line, anchorText: match.text)
         case .recording(let url, let archiveID):
             // Earlier output of an open terminal: shown in that terminal, which browses its
             // recording from there (and its find bar steps through the matches).
             if source.id.hasPrefix("earlier-"), let id = UUID(uuidString: String(source.id.dropFirst("earlier-".count))),
                let offset = match.offset, let session = model.sessions.session(id),
                TerminalRegistry.shared.existingView(for: id)?.showsAlternateScreen != true {
+                let canBrowseInTab = (TerminalRegistry.shared.existingView(for: id)?.hasHistoryOnDisk ?? (session.recordingURL != nil))
+                guard canBrowseInTab else {
+                    openTranscript(transcriptRequest(url: url, archiveID: archiveID, match: match), match: match, url: url)
+                    return
+                }
                 if !model.workspaces.focus(id) {
                     let ws = UUID()
                     model.workspaces.add(session.id, to: ws)
                     openWindow(id: "workspace", value: ws)
                 }
                 let q = search.query
-                // The terminal shows it in its history view, with its find bar on the match (the find
-                // picks it once it has searched the recording: `earlierOffset`).
-                guard TerminalRegistry.shared.existingView(for: id)?.hasHistoryOnDisk == true else {
-                    openTranscript(transcriptRequest(url: url, archiveID: archiveID, match: match), match: match, url: url)
-                    return
-                }
                 model.terminalFind[id] = TerminalFind(term: q.pattern, regex: q.isRegex, caseSensitive: q.caseSensitive,
-                                                      wholeWord: q.wholeWord, earlierOffset: offset)
+                                                      wholeWord: q.wholeWord, earlierOffset: offset, anchorText: match.text)
                 return
             }
             openTranscript(transcriptRequest(url: url, archiveID: archiveID, match: match), match: match, url: url)
@@ -346,7 +373,17 @@ struct SearchView: View {
     }
 
     private func transcriptRequest(url: URL, archiveID: UUID?, match: SearchMatch) -> TranscriptRequest {
-        TranscriptRequest(archiveID: archiveID, path: archiveID == nil ? url.path : nil, revealText: match.text, revealFraction: 0)
+        let q = search.query
+        return TranscriptRequest(
+            archiveID: archiveID,
+            path: archiveID == nil ? url.path : nil,
+            revealText: match.text,
+            revealFraction: 0,
+            revealTerm: q.pattern.isEmpty ? nil : q.pattern,
+            revealRegex: q.isRegex,
+            revealCaseSensitive: q.caseSensitive,
+            revealWholeWord: q.wholeWord
+        )
     }
 
     /// The transcript window at the match: where it is, as a share of the output, is worked out in
@@ -411,17 +448,51 @@ private struct MatchRow: View {
     let match: SearchMatch
 
     var body: some View {
+        let (snippet, snippetRanges) = displaySnippet(match.text, match.ranges, maxUTF16: 320)
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text("\(match.line + 1)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 54, alignment: .trailing)
-            Text(highlighted(match.text, match.ranges))
+            Text(highlighted(snippet, snippetRanges))
                 .font(.system(size: 12, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
     }
+}
+
+/// Windows huge single-line log/JSON payloads around the first match so CoreText never lays out
+/// tens of thousands of characters on the main thread just to display a truncated row.
+func displaySnippet(_ text: String, _ ranges: [NSRange], maxUTF16: Int = 320) -> (String, [NSRange]) {
+    let ns = text as NSString
+    let total = ns.length
+    guard total > maxUTF16 else { return (text, ranges) }
+    let focus = ranges.first?.location ?? 0
+    let lead = min(80, maxUTF16 / 4)
+    var start = max(0, focus - lead)
+    var end = min(total, start + maxUTF16)
+    if end == total { start = max(0, total - maxUTF16) }
+    // Align to composed character boundaries so surrogate pairs / emoji are never split.
+    if start > 0 { start = ns.rangeOfComposedCharacterSequence(at: start).location }
+    if end < total {
+        let seq = ns.rangeOfComposedCharacterSequence(at: end - 1)
+        end = NSMaxRange(seq)
+    }
+    guard start < end else { return (text, ranges) }
+    let hasPrefix = start > 0
+    let hasSuffix = end < total
+    let slice = ns.substring(with: NSRange(location: start, length: end - start))
+    let prefix = hasPrefix ? "…" : ""
+    let suffix = hasSuffix ? "…" : ""
+    let shift = hasPrefix ? 1 : 0
+    let adjusted: [NSRange] = ranges.compactMap { r in
+        let lo = max(r.location, start)
+        let hi = min(NSMaxRange(r), end)
+        guard lo < hi else { return nil }
+        return NSRange(location: lo - start + shift, length: hi - lo)
+    }
+    return (prefix + slice + suffix, adjusted)
 }
 
 func highlighted(_ text: String, _ ranges: [NSRange]) -> AttributedString {
@@ -442,8 +513,11 @@ private struct ContextPane: View {
     let search: SearchModel
     let open: (SearchSource, SearchMatch) -> Void
 
+    private static let maxPreviewUTF16 = 4_000
+
     var body: some View {
         if let id = search.selection.first, let (source, m) = search.match(id) {
+            let (matchText, matchRanges) = displaySnippet(m.text, m.ranges, maxUTF16: Self.maxPreviewUTF16)
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Text("\(source.title) — line \(m.line + 1)").font(.caption.weight(.semibold))
@@ -454,11 +528,13 @@ private struct ContextPane: View {
                 ScrollView([.vertical, .horizontal]) {
                     VStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(m.before.enumerated()), id: \.offset) { i, l in
-                            line(m.line - m.before.count + i, AttributedString(l), dim: true)
+                            let preview = displaySnippet(l, [], maxUTF16: Self.maxPreviewUTF16).0
+                            line(m.line - m.before.count + i, AttributedString(preview), dim: true)
                         }
-                        line(m.line, highlighted(m.text, m.ranges), dim: false)
+                        line(m.line, highlighted(matchText, matchRanges), dim: false)
                         ForEach(Array(m.after.enumerated()), id: \.offset) { i, l in
-                            line(m.line + 1 + i, AttributedString(l), dim: true)
+                            let preview = displaySnippet(l, [], maxUTF16: Self.maxPreviewUTF16).0
+                            line(m.line + 1 + i, AttributedString(preview), dim: true)
                         }
                     }
                     .textSelection(.enabled)

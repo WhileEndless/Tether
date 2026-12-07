@@ -14,6 +14,12 @@ struct TerminalFind: Hashable {
     /// About where in the recording the match to start at is (a match in earlier output picked in
     /// the search window): shown in the history view.
     var earlierOffset: Int?
+    /// Text of the line picked in Search (disambiguates matches in the same 16 KB recording chunk
+    /// or after a terminal resize/reflow).
+    var anchorText: String?
+    /// Bumped on every jump from the Search window so clicking the same result or another match in
+    /// the same recording offset chunk always triggers navigation.
+    var navigationToken = UUID()
     /// Changed each time ⌘F is pressed, so the field takes the keyboard again.
     var focusToken = UUID()
 
@@ -81,15 +87,26 @@ struct TerminalFindBar: View {
         }
         .onAppear {
             view?.onFindStatus = { status = $0 }
-            view?.setFind(find.query, anchorRow: find.anchorRow, earlierOffset: find.earlierOffset)
+            view?.setFind(find.query, anchorRow: find.anchorRow, earlierOffset: find.earlierOffset,
+                          anchorText: find.anchorText, immediate: true)
             if find.anchorRow == nil, find.earlierOffset == nil { fieldFocused = true }
         }
-        .onChange(of: find.query) { _, query in scheduleSearch(query) }
+        .onChange(of: find.query) { _, query in
+            // If an explicit Search window jump is driving this update, `navigationToken` handles it immediately.
+            guard find.anchorRow == nil, find.earlierOffset == nil else { return }
+            scheduleSearch(query)
+        }
         .onDisappear { pendingSearch?.cancel() }
         .onChange(of: find.focusToken) { _, _ in fieldFocused = true }
-        // Another match picked in the search window while the bar is open.
-        .onChange(of: find.anchorRow) { _, row in if let row { view?.setFind(find.query, anchorRow: row) } }
-        .onChange(of: find.earlierOffset) { _, offset in if let offset { view?.setFind(find.query, earlierOffset: offset) } }
+        // Any match picked in the search window while the bar is open (including repeated clicks
+        // on the same row or another match inside the same 16 KB recording chunk).
+        .onChange(of: find.navigationToken) { _, _ in
+            guard find.anchorRow != nil || find.earlierOffset != nil else { return }
+            pendingSearch?.cancel()
+            pendingSearch = nil
+            view?.setFind(find.query, anchorRow: find.anchorRow, earlierOffset: find.earlierOffset,
+                          anchorText: find.anchorText, immediate: true)
+        }
         .onChange(of: model.terminalFindStep[session.id]) { _, _ in
             // Driven by Edit ▸ Find Next / Previous (⌘G, ⇧⌘G).
             if let forward = model.terminalFindStep[session.id]?.forward { step(forward: forward) }
@@ -163,6 +180,7 @@ struct TerminalFindBar: View {
         change(&f)
         f.anchorRow = nil
         f.earlierOffset = nil
+        f.anchorText = nil
         model.terminalFind[session.id] = f
     }
 
@@ -171,12 +189,12 @@ struct TerminalFindBar: View {
         pendingSearch?.cancel()
         pendingSearch = nil
         let delay = model.settings.findHighlight.searchDelay
-        guard delay > 0, !query.term.isEmpty else { view?.setFind(query); return }
+        guard delay > 0, !query.term.isEmpty else { view?.setFind(query, immediate: true); return }
         pendingSearch = Task {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled else { return }
             pendingSearch = nil
-            view?.setFind(query)
+            view?.setFind(query, immediate: true)
         }
     }
 
@@ -187,7 +205,7 @@ struct TerminalFindBar: View {
         if let pending = pendingSearch {
             pending.cancel()
             pendingSearch = nil
-            if view.setFind(find.query) {
+            if view.setFind(find.query, immediate: true) {
                 steps += 1
                 return
             }

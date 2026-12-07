@@ -125,6 +125,7 @@ struct HostEditorView: View {
 
                 // Saved at once (they are Tether's own, not part of the ssh config).
                 if let existing = request.alias {
+                    HostSyncSection(target: .alias(existing))
                     HostFeaturesSection(target: .alias(existing))
                 }
 
@@ -244,6 +245,7 @@ struct HostEditorView: View {
                 }
                 if old != newAlias {
                     model.updateMetadata(for: newAlias) { $0 = model.metadata(for: old) }
+                    model.renameSyncTarget(from: old, to: newAlias)
                     if PasswordVault.hasPassword(for: old) {
                         // Require Touch ID (when enabled) before moving a saved password to the new alias.
                         Task {

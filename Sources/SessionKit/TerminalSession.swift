@@ -188,6 +188,17 @@ public final class TerminalSession: Identifiable {
     }
     /// Step-by-step progress while connecting or re-attaching (nil once online).
     public private(set) var progress: ConnectionProgress?
+    /// True while a connection attempt (or pre-retry connection check) is actively running.
+    public private(set) var isAttemptingConnection = false
+    /// True while probing the shared ControlMaster socket before starting an attempt.
+    public private(set) var checkingConnection = false
+    /// True specifically while a manual `SessionManager.retryNow` probe owns `checkingConnection`
+    /// so an unrelated `closeDeadMasters` `noteConnectionCheck(false)` cannot clear it early.
+    @ObservationIgnored private var manualRetryChecking = false
+    /// True when disconnected because the network went away or the Mac slept (waiting for it back).
+    public private(set) var waitingForNetwork = false
+    /// Whether the "[Tether] Connection lost" notice has already been printed for the current outage.
+    @ObservationIgnored private var shownLostNotice = false
     /// A password prompt currently waiting in the terminal (sudo, su, ssh, …), if any.
     public private(set) var passwordPrompt: PasswordPrompt?
     @ObservationIgnored private var promptDetector = PasswordPromptDetector()
@@ -1284,6 +1295,9 @@ exit 1
         connectTask = nil
         connectingAttempt = nil
         preparingAttempt = false
+        isAttemptingConnection = false
+        checkingConnection = false
+        waitingForNetwork = false
         releaseGate()
         intentionalStop = true
         let process = self.process
@@ -1298,6 +1312,14 @@ exit 1
     public func suspend() {
         guard canSuspend else { return }
         retryTask?.cancel()
+        retryTask = nil
+        connectTask?.cancel()
+        connectTask = nil
+        connectingAttempt = nil
+        preparingAttempt = false
+        isAttemptingConnection = false
+        checkingConnection = false
+        waitingForNetwork = false
         activityTask?.cancel()
         intentionalStop = true
         tmux?.detach()
@@ -1320,6 +1342,10 @@ exit 1
     /// itself (two terminals would take turns forever).
     private func detachedOnServer(_ how: String) {
         retryTask?.cancel()
+        retryTask = nil
+        isAttemptingConnection = false
+        checkingConnection = false
+        waitingForNetwork = false
         activityTask?.cancel()
         intentionalStop = true
         tmux = nil
@@ -1337,6 +1363,8 @@ exit 1
     private func confirmScreenEnded() {
         let executor = RemoteExecutor(target: descriptor.target, options: sshOptions(configurationProvider()))
         let name = descriptor.remoteSessionName
+        isAttemptingConnection = false
+        checkingConnection = false
         phase = .waiting(attempt: 0, nextRetry: nil)
         Task { [weak self] in
             let r = await executor.run(RemoteScript(Self.screenSessionThere), arguments: [name],
@@ -1366,6 +1394,8 @@ exit 1
         guard phase.isSuspended else { return }
         // Opened again by the user: closing it is no longer wanted.
         closedWhileOffline = false
+        waitingForNetwork = false
+        if !descriptor.target.isLocal { HostRetryClock.shared.reset(descriptor.target.key) }
         phase = .waiting(attempt: 0, nextRetry: nil)
         relaunch(.resume)
     }
@@ -1408,6 +1438,9 @@ exit 1
         guard !phase.isOnline, !phase.isDead else { return }
         retryPausedReason = reason
         lastError = reason
+        isAttemptingConnection = false
+        checkingConnection = false
+        waitingForNetwork = false
         if case .waiting(let attempt, _) = phase {
             retryTask?.cancel()
             retryTask = nil
@@ -1423,6 +1456,8 @@ exit 1
     public func waitForUser() {
         guard !phase.isOnline, !phase.isDead else { return }
         waitsForUser = true
+        isAttemptingConnection = false
+        checkingConnection = false
         if case .waiting(let attempt, let next?) = phase, next > Date() {
             retryTask?.cancel()
             retryTask = nil
@@ -1516,19 +1551,45 @@ exit 1
         }
     }
 
-    /// Starts the attempt again from the beginning: an attempt under way (an ssh waiting on a
-    /// connection that went dead) is stopped first. Used by Retry through `SessionManager.retryNow`.
-    /// `asked`: the user asked (Retry); otherwise it is the tab's own decision (an attempt that
-    /// went silent), which still joins the server's round of retries.
-    public func restartAttempt(asked: Bool = true) {
-        if phase.isDead { retryAfterFailure(); return }
-        guard !phase.isOnline else { return }
+    /// Synchronously prepares the session when the user clicks Reconnect Now / Retry, before an
+    /// optional ControlMaster probe runs: cancels any pending retry timer or hanging attempt,
+    /// resets the backoff schedule (`attempt` and `HostRetryClock`), clears the old countdown
+    /// from `phase`, and marks the session as actively checking/reconnecting so the UI reacts
+    /// immediately with zero flicker or duplicate-click races.
+    public func beginManualRetryCheck() {
+        guard !phase.isOnline, !phase.isDead, !phase.isSuspended else { return }
+        stopCurrentAttemptForRestart(resetBackoff: true)
+        manualRetryChecking = true
+        checkingConnection = true
+        isAttemptingConnection = true
+        if progress != nil {
+            progress?.failure = nil
+            progress?.hint = nil
+            progress?.startedAt = Date()
+            progress?.detail = "Checking the connection to \(descriptor.target.displayName)…"
+        }
+    }
+
+    /// Ends the manual pre-retry ControlMaster probe started by `beginManualRetryCheck()`.
+    public func finishManualRetryCheck() {
+        manualRetryChecking = false
+        checkingConnection = false
+        if !preparingAttempt && process == nil { isAttemptingConnection = false }
+        if progress?.detail.hasPrefix("Checking the connection") == true {
+            progress?.detail = "Connecting to \(descriptor.target.displayName)"
+        }
+    }
+
+    private func stopCurrentAttemptForRestart(resetBackoff: Bool) {
         waitsForUser = false
         retryPausedReason = nil
+        waitingForNetwork = false
         retryTask?.cancel()
         retryTask = nil
         connectTask?.cancel()
+        connectTask = nil
         connectingAttempt = nil
+        preparingAttempt = false
         releaseGate()
         if let p = process {
             intentionalStop = true
@@ -1538,29 +1599,64 @@ exit 1
             AskPassBridge.shared.revoke(environment: askPassEnv)
             intentionalStop = false
         }
+        if resetBackoff {
+            attempt = 0
+            lastError = nil
+            if !descriptor.target.isLocal { HostRetryClock.shared.reset(descriptor.target.key) }
+            if !wasOnline && !restoredFromDisk {
+                phase = .connecting
+            } else {
+                phase = .waiting(attempt: 0, nextRetry: nil)
+            }
+        } else if case .waiting(let n, _) = phase {
+            phase = .waiting(attempt: n, nextRetry: nil)
+        }
+    }
+
+    /// Starts the attempt again from the beginning: an attempt under way (an ssh waiting on a
+    /// connection that went dead) is stopped first. Used by Retry through `SessionManager.retryNow`.
+    /// `asked`: the user asked (Retry / Reconnect Now), which resets the backoff timer and attempt
+    /// count; otherwise it is the tab's own decision (an attempt that went silent), which still
+    /// joins the server's round of retries.
+    public func restartAttempt(asked: Bool = true) {
+        if phase.isDead { retryAfterFailure(); return }
+        if phase.isSuspended { resume(); return }
+        guard !phase.isOnline else { return }
+        manualRetryChecking = false
+        checkingConnection = false
+        stopCurrentAttemptForRestart(resetBackoff: asked)
         if asked { ConnectionLog.shared.info("Tab tries again now (asked)", .tab, host: descriptor.target.key, tab: logTab) }
         relaunch(asked ? .asked : .byItself)
     }
 
-    /// A check of this tab's connection is under way: the card says so.
+    /// A check of this tab's connection is under way: the card and banner say so.
     public func noteConnectionCheck(_ checking: Bool) {
         if checking {
+            checkingConnection = true
             progress?.detail = "Checking the connection to \(descriptor.target.displayName)…"
-        } else if progress?.detail.hasPrefix("Checking the connection") == true {
-            progress?.detail = "Connecting to \(descriptor.target.displayName)"
+        } else {
+            // Do not clear an active manual retry probe when an unrelated background `closeDeadMasters`
+            // finishes checking the same socket.
+            guard !manualRetryChecking else { return }
+            checkingConnection = false
+            if !preparingAttempt && process == nil { isAttemptingConnection = false }
+            if progress?.detail.hasPrefix("Checking the connection") == true {
+                progress?.detail = "Connecting to \(descriptor.target.displayName)"
+            }
         }
     }
 
     /// `why`: what made it try now, for the Connection Log.
     public func reconnectNow(_ why: String? = nil) {
         guard case .waiting = phase else { return }
+        let wasWaitingForNetwork = waitingForNetwork
+        waitingForNetwork = false
         if let why, !descriptor.target.isLocal {
             ConnectionLog.shared.info("Tab tries again now", .tab, host: descriptor.target.key, tab: logTab, detail: why)
         }
-        // An attempt is already running (its login or its terminal): a second one would leave two
-        // ssh processes feeding this terminal. One that has made no progress for a while (begun over
-        // a network that is gone now) is replaced instead of waited for.
-        guard process == nil, !connecting else {
+        // An attempt (or manual pre-retry ControlMaster probe) is already running: a second one
+        // would leave two ssh processes feeding this terminal or race with the manual probe.
+        guard process == nil, !connecting, !checkingConnection else {
             waitsForUser = false
             retryPausedReason = nil
             // Only a terminal's ssh that went silent: one still getting its connection waits for
@@ -1576,6 +1672,7 @@ exit 1
         }
         retryTask?.cancel()
         retryTask = nil
+        if wasWaitingForNetwork { attempt = 0 }
         // A connection that only looks alive is the probe's business (SessionManager): closing it
         // here because a quick check was slow dropped every other tab on it, and they all signed in
         // again.
@@ -1707,10 +1804,17 @@ exit 1
         tmux = nil
         tmuxExitReason = nil
         stderrTail = ""
-        if !wasOnline && !attachOnly { phase = .connecting }
+        if !wasOnline && !attachOnly {
+            phase = .connecting
+        } else if case .waiting(let n, _) = phase {
+            phase = .waiting(attempt: n, nextRetry: nil)
+        }
         pendingAttachOnly = attachOnly
         attemptBegan = Date()
         preparingAttempt = true
+        isAttemptingConnection = true
+        checkingConnection = false
+        waitingForNetwork = false
         watchAttempt()
         if !descriptor.target.isLocal {
             let how = [attachOnly ? "re-attaching" : "new session", Self.keptBy(descriptor.persistence),
@@ -1841,6 +1945,8 @@ exit 1
         recorder = nil      // the old one was closed; a new recording starts
         attempt = 0
         lastError = nil
+        waitingForNetwork = false
+        if !descriptor.target.isLocal { HostRetryClock.shared.reset(descriptor.target.key) }
         phase = wasOnline || restoredFromDisk ? .waiting(attempt: 0, nextRetry: nil) : .connecting
         relaunch(.asked)
     }
@@ -2291,8 +2397,12 @@ exit 1
                                       .tab, host: descriptor.target.key, tab: logTab)
         }
         wasOnline = true
+        shownLostNotice = false
         attempt = 0
         lastError = nil
+        isAttemptingConnection = false
+        checkingConnection = false
+        waitingForNetwork = false
         phase = .online
         if let size = realSize { terminalDidResize(cols: size.cols, rows: size.rows) }
         deliverHeldInput()
@@ -2476,6 +2586,8 @@ exit 1
         activityTask?.cancel()
         tmux = nil
         tmuxExitReason = nil
+        isAttemptingConnection = false
+        checkingConnection = false
         // Not online while the server is asked (no process runs): Retry works meanwhile, and the tab
         // does not look connected if the answer is slow to come.
         phase = .waiting(attempt: attempt, nextRetry: nil)
@@ -2519,9 +2631,13 @@ exit 1
     /// the server's other tabs go on with their own sign-ins.
     private func scheduleReconnect(unreachable: Bool = false) {
         preparingAttempt = false
+        isAttemptingConnection = false
+        checkingConnection = false
+        waitingForNetwork = false
         let config = configurationProvider()
+        let firstDrop = !shownLostNotice
         attempt += 1
-        if attempt == 1 { showLostNotice() }
+        if firstDrop { showLostNotice() }
         let host = descriptor.target.key
         let clock = descriptor.target.isLocal ? nil : HostRetryClock.shared
         let pending = clock?.failedSince(.distantPast, host: host)
@@ -2550,9 +2666,10 @@ exit 1
         }
         // A tab that was working and just lost its connection tries again at once (through the shared
         // connection, if that survived) — unless the server already failed another tab just now.
-        // Later attempts back off, together with the server's other tabs (`HostRetryClock`).
+        // Later attempts (including a failed manual Reconnect Now) back off cleanly from the base
+        // delay, together with the server's other tabs (`HostRetryClock`).
         let at: Date, planned: Bool
-        if attempt == 1, wasOnline, pending == nil {
+        if firstDrop, attempt == 1, wasOnline, pending == nil {
             (at, planned) = (Date().addingTimeInterval(0.3), true)
         } else if let round {
             (at, planned) = round
@@ -2588,6 +2705,11 @@ exit 1
         discardHeldInput()
         guard !phase.isDead else { return }
         retryTask?.cancel()
+        retryTask = nil
+        preparingAttempt = false
+        isAttemptingConnection = false
+        checkingConnection = false
+        waitingForNetwork = false
         ConnectionLog.shared.info("Tab ended", .tab, host: descriptor.target.key, tab: logTab, detail: reason)
         phase = .dead(reason: reason)
         endedAt = Date()
@@ -2754,8 +2876,12 @@ exit 1
         latencyStore.markLost()
         latency = latencyStore
         if waitForNetwork {
+            isAttemptingConnection = false
+            checkingConnection = false
+            waitingForNetwork = true
+            let sleeping = reason == "Paused while the Mac sleeps"
+            if !shownLostNotice { showLostNotice(sleeping: sleeping) }
             attempt += 1
-            if attempt == 1 { showLostNotice(sleeping: reason == "Paused while the Mac sleeps") }
             phase = .waiting(attempt: attempt, nextRetry: nil)
         } else {
             scheduleReconnect()
@@ -2779,6 +2905,8 @@ exit 1
         recorder?.mark((sleeping ? "Paused while the Mac slept " : "Connection lost ") + Date().formatted(date: .omitted, time: .standard))
         recorder?.flush()       // what is only in memory goes to disk now (Tether may not last)
         if sleeping { return }
+        guard !shownLostNotice else { return }
+        shownLostNotice = true
         // tmux: the banner above the terminal says it; the screen stays exactly as tmux left it, so
         // what the server prints meanwhile can be added seamlessly on reconnect (HistoryCatchUp).
         guard persistence != .tmux else { return }

@@ -58,6 +58,15 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         return index.marks.firstIndex { $0.offset == offset }
     }
 
+    /// Dedicated Find highlight overlay for this history view so live memory matches on
+    /// `TetherTerminalView.findSession.overlay` can never leak over the recording, while history
+    /// matches still render cleanly across chunk scrolling.
+    let findOverlay = FindOverlay()
+
+    /// True when the active selection was placed by Terminal Find (so wheel prefetching is not
+    /// blocked, and closing Find can clear it cleanly without disturbing manual selections).
+    var selectionIsFindHighlight = false
+
     /// Set while the recording is read and replayed.
     private(set) var loading = false {
         didSet { if loading != oldValue { live.historyLoadingChanged() } }
@@ -422,9 +431,15 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
                 let ahead = snap.lines(startingAt: at, count: effectiveSkip)
                 at = ahead.end
             }
-            // From the start of the line at (or after) the position.
-            if at > 0, skipLines == 0, !indexed, let nl = snap.bytes(from: at - 1, to: min(total, at + (1 << 20))).firstIndex(of: 0x0a) {
-                at += nl
+            // Snap BACKWARD to the start of the line containing `at` (never forward past a match).
+            if at > 0, skipLines == 0, !indexed {
+                let lookback = max(at - 8192, 0)
+                let prefix = snap.bytes(from: lookback, to: at)
+                if let nl = prefix.lastIndex(of: 0x0a) {
+                    at = lookback + (nl - prefix.startIndex) + 1
+                } else if lookback == 0 {
+                    at = 0
+                }
             }
             let before = snap.lines(endingAt: at, count: atTop ? lines / 4 : lines / 3)
             var after = snap.lines(startingAt: at, count: max(lines - lines / 3, rows))
@@ -858,10 +873,16 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             let held = self.heldWheel
             self.heldWheel = []
             if placed, case .keep = resolved, !held.isEmpty {
-                for event in held { self.scrollWheel(with: event) }
-                if let lastEvent = held.last {
+                self.placedAt = 0
+                for event in held {
+                    guard self.live.isBrowsingHistory, !self.loading else { break }
+                    self.scrollWheel(with: event)
+                }
+                if self.live.isBrowsingHistory, !self.loading, let lastEvent = held.last {
                     if lastEvent.scrollingDeltaY > 0 { self.request(up: true) }
-                    else if lastEvent.scrollingDeltaY < 0 { self.request(up: false) }
+                    else if lastEvent.scrollingDeltaY < 0 {
+                        if !self.leaveIfLiveReached() { self.request(up: false) }
+                    }
                 }
             }
             done(placed)
@@ -907,7 +928,6 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     private func place(_ r: Replay, _ c: ReplayCompactor.Result, placement: Placement, partlyShownRows: Int?) -> Bool {
         let t = getTerminal()
         loading = false
-        notePlaced()
         // Worked out off the main thread (`prepare`): the rows of interest (the line kept in view,
         // the live terminal's first line, commands) are where it found them.
         var rows: [Int: Int] = [:]
@@ -961,7 +981,6 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         case .top: scrollTo(row: max(anchorRow - trimmed, 0))
         }
         lastScrolledRow = t.buffer.yDisp
-        isPlacing = false
         if prefetching, case .keep = placement {
             let up = topInvariantRow - trimmed < prefetchMargin
             let down = bufferRows - t.rows - t.buffer.yDisp < prefetchMargin
@@ -970,12 +989,15 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         }
         prefetching = false
         // The scroll held while feeding is reported once the new window is in place (with the old
-        // one's seam it could take the view straight back to the live terminal).
+        // one's seam it could take the view straight back to the live terminal). Keep `isPlacing`
+        // active across this flush so programmatic placement never triggers `slide()` or `leaveHistory`.
         if scrolledWhileFeeding {
             scrolledWhileFeeding = false
             super.scrolled(source: t, yDisp: t.buffer.yDisp)
         }
+        isPlacing = false
         selection.selectNone()
+        selectionIsFindHighlight = false
         holdingDisplay = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -998,6 +1020,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
 
     private func giveUp() {
         cancelFeedSlices()
+        heldWheel.removeAll(keepingCapacity: false)
         guard owner != nil else { return }
         loading = false
         feeding = false
@@ -1127,9 +1150,11 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// Scrolled to within a few screens of the window's top or bottom: the next part is read now,
     /// while there is still something to scroll through, rather than once the edge is reached.
     private func prefetchIfNear() {
-        // Not while text is selected or being selected: putting the part in would take the
-        // selection away (it is read at the edge then, as the user goes there).
-        guard let shown, !selection.active, NSEvent.pressedMouseButtons == 0 else { return }
+        // Not while the user holds a manual text selection: putting the part in would take it
+        // away. A Find highlight allows prefetching only while the user is actively wheel-scrolling,
+        // never right after a programmatic Find jump.
+        let userWheeling = ProcessInfo.processInfo.systemUptime - live.lastWheel < 0.6
+        guard let shown, (!selection.active || (selectionIsFindHighlight && userWheeling)), NSEvent.pressedMouseButtons == 0 else { return }
         let t = getTerminal()
         if shown.start > 0, t.buffer.yDisp < prefetchMargin, !prefetchGainsLittle.contains(true) {
             prefetching = true
@@ -1151,11 +1176,11 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
     /// view reaches what it shows. Asked again for every step past an edge (the wheel watcher), so
     /// a load that could not start then starts as soon as it can.
     func request(up: Bool) {
+        if !up, !loading, leaveIfLiveReached() { return }
         guard !queued, !loading, shown != nil else { return }
         let t = getTerminal()
         if up { guard t.buffer.yDisp == 0, (shown?.start ?? 0) > 0 else { return } }
         else {
-            if leaveIfLiveReached() { return }
             guard atBottom else { return }
         }
         // The wheel monitor also asks inside the current part. Only reaching the edge
@@ -1187,10 +1212,15 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
             // Past the seam by a row: scrolling down there goes on in the live terminal.
             let liveRow = topInvariantRow - liveTop.row - (live.linesDropped - liveTop.liveDropped)
             if liveRow > 0 {
-                live.leaveHistory(scrollTo: liveRow)
+                // If already at the very bottom of the recording, snap cleanly to the live end
+                // so newly arrived live output does not leave the viewport stuck above the bottom.
+                live.leaveHistory(scrollTo: (shown.end >= total && atBottom) ? nil : liveRow)
                 return true
             }
-        } else if shown.end >= total, atBottom {
+        }
+        // Reaching the very bottom of the entire recording always returns to live bottom — even
+        // when `liveTop` was set and new live output pushed `liveRow <= 0` while browsing history.
+        if shown.end >= total, atBottom {
             live.leaveHistory(scrollTo: nil)
             return true
         }
@@ -1205,13 +1235,16 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         let movedDown = yDisp > lastScrolledRow
         lastScrolledRow = yDisp
         guard !loading, !isPlacing else { return }
-        // External callers (`TerminalFind`, `TetherTerminalView` command jumps) call `notePlaced()`
-        // right before `scrollTo(row:)`; ignore the immediate synchronous callback they produce.
-        if ProcessInfo.processInfo.systemUptime - placedAt < 0.05 { return }
+        // External callers that use `scrollTo(row:)` directly call `notePlaced()` beforehand.
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - placedAt < 0.05 { return }
+        if now - live.lastWheel < 0.6 {
+            live.noteUserScrolledHistory()
+        }
         if position <= 0.0001 {
             request(up: true)
         } else if position >= 0.9999 {
-            request(up: false)
+            if !leaveIfLiveReached() { request(up: false) }
         } else if movedDown, leaveIfLiveReached() {
             return
         } else {
@@ -1357,6 +1390,7 @@ final class HistoryTerminalView: TerminalView, TerminalViewDelegate {
         // While a part is drawn the last frame is shown, not the rows being drawn: a click there
         // would select other text.
         guard !feeding else { return }
+        selectionIsFindHighlight = false
         live.clearCommandSelection()
         super.mouseDown(with: event)
         if window?.firstResponder === self { window?.makeFirstResponder(live) }

@@ -47,6 +47,23 @@ final class FileBrowserModel {
     private(set) var forwardHistory: [String] = []
     /// Kept here (not in the view) so it survives tab switches and refreshes.
     var selection = Set<RemoteFile.ID>()
+    /// Pending files to select and scroll into view once the listing (and async filter) settles.
+    struct RevealRequest: Equatable {
+        var folder: String
+        var names: Set<String>
+        var focusTable: Bool
+        var awaitingListing: Bool
+    }
+    struct ScrollRequest: Equatable {
+        var rowID: RemoteFile.ID
+        var firstIndex: Int
+        var indexRange: ClosedRange<Int>
+        var expectedCount: Int
+        var focusTable: Bool
+        var nonce: UUID
+    }
+    @ObservationIgnored private var pendingReveal: RevealRequest?
+    private(set) var scrollRequest: ScrollRequest?
 
     /// Directory listings per host and path, shared by every browser (tabs and the host panel).
     private static var cacheSerial = 0
@@ -116,6 +133,7 @@ final class FileBrowserModel {
 
     private func recomputeVisible() {
         filterTask?.cancel()
+        filterTask = nil
         if let search {
             // Grouped by folder, as found below the one searched.
             visibleFiles = search.results
@@ -125,14 +143,43 @@ final class FileBrowserModel {
         let list = files, hidden = showHidden, mode = searchMode
         if list.count < 1000 {
             visibleFiles = Self.filtered(list, text: text, hidden: hidden, mode: mode)
+            applyPendingReveal()
         } else {
             let work = Task.detached(priority: .userInitiated) {
                 Self.filtered(list, text: text, hidden: hidden, mode: mode)
             }
             filterTask = Task {
                 let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
-                if !Task.isCancelled { visibleFiles = result }
+                if !Task.isCancelled {
+                    filterTask = nil
+                    visibleFiles = result
+                    applyPendingReveal()
+                }
             }
+        }
+    }
+
+    /// Selects and requests scrolling to `names` once `folder` is shown and filtered.
+    func reveal(_ names: [String], in folder: String, focusTable: Bool = true, awaitingListing: Bool = false) {
+        let wanted = Set(names.filter { !$0.isEmpty })
+        guard !wanted.isEmpty else { return }
+        pendingReveal = RevealRequest(folder: folder, names: wanted, focusTable: focusTable, awaitingListing: awaitingListing)
+        if !awaitingListing { applyPendingReveal() }
+    }
+
+    private func applyPendingReveal() {
+        guard let pending = pendingReveal else { return }
+        guard !pending.awaitingListing else { return }
+        guard search == nil else { pendingReveal = nil; return }
+        guard directory == pending.folder else { return }
+        if let matched = FileBrowserReveal.match(names: pending.names, in: visibleFiles) {
+            selection = matched.selectedIDs
+            scrollRequest = ScrollRequest(rowID: matched.firstID, firstIndex: matched.firstIndex,
+                                          indexRange: matched.indexRange, expectedCount: visibleFiles.count,
+                                          focusTable: pending.focusTable, nonce: UUID())
+            pendingReveal = nil
+        } else if !loading && !refreshing && filterTask == nil {
+            pendingReveal = nil
         }
     }
 
@@ -210,8 +257,10 @@ final class FileBrowserModel {
 
     /// Shows a directory: instantly from the cache when it was visited before, then refreshed in the
     /// background. A refresh keeps the selection and scroll position (rows keep their identity).
-    func load(_ path: String?, pushHistory: Bool = true) async {
-        if (loading || refreshing), pendingPath == path { return }
+    /// `force`: always start a fresh listing from the server even if one for the same path is
+    /// already in flight (used after drops, pastes, uploads, renames, syncs).
+    func load(_ path: String?, pushHistory: Bool = true, force: Bool = false) async {
+        if !force, (loading || refreshing), pendingPath == path { return }
         pendingPath = path
         loading = false
         refreshing = false
@@ -221,11 +270,12 @@ final class FileBrowserModel {
         Self.cacheSerial += 1
         let serial = Self.cacheSerial
         let previous = directory
-        if let cached = Self.cache[cacheKey(path)] {
+        if !force, let cached = Self.cache[cacheKey(path)] {
             show(cached.directory, cached.files, from: previous, pushHistory: pushHistory)
             refreshing = true
         } else {
-            loading = true
+            loading = directory.isEmpty || path != directory
+            refreshing = !loading
         }
         defer {
             if token == loadToken { loading = false; refreshing = false; pendingPath = nil }
@@ -281,6 +331,7 @@ final class FileBrowserModel {
         } catch {
             guard token == loadToken else { return }
             if Task.isCancelled { return }
+            pendingReveal = nil
             if let missing = error as? RemoteFileSystem.MissingDirectory { missingFolder = missing.path }
             self.error = error.localizedDescription
         }
@@ -323,6 +374,11 @@ final class FileBrowserModel {
             // listing arrived stays: it filters that listing).
             if !first { endSearch() }
         }
+        if pendingReveal?.folder == dir {
+            pendingReveal?.awaitingListing = false
+        } else if changedDirectory {
+            pendingReveal = nil
+        }
         // Only replace the list when it changed, so the table keeps its scroll position.
         if changedDirectory || list != files {
             files = list
@@ -330,11 +386,18 @@ final class FileBrowserModel {
                 let ids = Set(list.map(\.id))
                 selection = selection.filter { ids.contains($0) }
             }
+        } else {
+            applyPendingReveal()
         }
     }
 
     /// Re-reads the current directory (after uploads, deletes, …).
-    func reload() async { await load(directory, pushHistory: false) }
+    func reload(force: Bool = true) async {
+        if force, !directory.isEmpty {
+            Self.cache[cacheKey(directory)] = nil
+        }
+        await load(directory, pushHistory: false, force: force)
+    }
 
     /// Forgets cached listings of a host (after changes made elsewhere).
     static func invalidate(_ target: ConnectionTarget) {
@@ -381,6 +444,8 @@ final class FileBrowserModel {
 
 struct FileBrowserView: View {
     @Environment(AppModel.self) private var model
+    @Environment(WindowState.self) private var state: WindowState?
+    @Environment(\.openWindow) private var openWindow
     let target: ConnectionTarget
     let standalone: Bool
     var initialPath: String? = nil
@@ -404,6 +469,9 @@ struct FileBrowserView: View {
     @State private var notice: Notice?
     @State private var width: CGFloat = 1000
     @State private var findHost = FileBrowserFindHost()
+    @State private var tableController = FileTableController()
+    @State private var syncEditor: SyncEditorSheetRequest?
+    @State private var syncReview: SyncReviewSheetRequest?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -445,6 +513,27 @@ struct FileBrowserView: View {
         VStack(spacing: 0) {
             toolbar(b)
             Divider()
+            let matchingSyncs = b.directory.isEmpty ? [] : model.syncProfiles(matching: b.directory, on: target)
+            if !matchingSyncs.isEmpty {
+                FileBrowserSyncBar(
+                    target: target,
+                    profiles: matchingSyncs,
+                    onPreview: { profile in
+                        let run = model.syncManager.run(for: profile.id).flatMap { $0.isActive ? $0 : nil }
+                            ?? model.syncManager.start(profile: profile, previewOnly: true, autoApplyIfClean: false)
+                        syncReview = SyncReviewSheetRequest(profile: profile, run: run)
+                    },
+                    onSyncNow: { profile in
+                        let run = model.syncManager.start(profile: profile, previewOnly: profile.alwaysPreview,
+                                                          autoApplyIfClean: !profile.alwaysPreview)
+                        syncReview = SyncReviewSheetRequest(profile: profile, run: run)
+                    },
+                    onEdit: { profile in
+                        syncEditor = SyncEditorSheetRequest(profile: profile, isNew: false)
+                    }
+                )
+                Divider()
+            }
             TransferStatusBar(target: target)
             // The details column only stays beside the list while the list keeps room for all its
             // columns; on a small screen the details move below the list and show up only for a selection.
@@ -479,6 +568,20 @@ struct FileBrowserView: View {
         }
         .sheet(item: $bulk) { action in
             BulkActionSheet(action: action) { perform($0, b) }.appLockCover()
+        }
+        .sheet(item: $syncEditor) { req in
+            SyncProfileEditorView(profile: req.profile, isNew: req.isNew, openTerminal: { t in
+                openTerminalForTarget(t)
+            }) { saved in
+                model.saveSyncProfile(saved)
+            }
+            .appLockCover()
+        }
+        .sheet(item: $syncReview) { req in
+            SyncReviewSheet(profile: req.profile, run: req.run, openTerminal: { t in
+                openTerminalForTarget(t)
+            })
+            .appLockCover()
         }
         .alert("New Folder", isPresented: $showNewFolder) {
             TextField("Name", text: $newFolderName)
@@ -545,6 +648,9 @@ struct FileBrowserView: View {
                 Menu {
                     Button("Upload Files…") { pickUpload(b) }
                     Button("New Folder…") { showNewFolder = true }
+                    Divider()
+                    Button("Configure Directory Sync…") { configureSync(for: b.directory) }
+                        .disabled(b.directory.isEmpty)
                     Divider()
                     Toggle("Show Hidden Files", isOn: Binding(get: { b.showHidden }, set: { v in b.showHidden = v }))
                     if !standalone {
@@ -659,9 +765,11 @@ struct FileBrowserView: View {
             }
             if b.search != nil, items.count == 1, let f = items.first {
                 Button("Show in Enclosing Folder") {
+                    let parent = (f.path as NSString).deletingLastPathComponent
+                    b.endSearch()
                     Task {
-                        await b.load((f.path as NSString).deletingLastPathComponent)
-                        b.selection = [f.id]
+                        b.reveal([f.name], in: parent, awaitingListing: true)
+                        await b.load(parent)
                     }
                 }
             }
@@ -693,6 +801,9 @@ struct FileBrowserView: View {
             }
             .disabled(PlatformCache.shared.cached(target.key)?.isWindows == true)
             Button("Compress to .tar.gz") { compress(items, b) }
+            if items.count == 1, let f = items.first, f.isDirectory {
+                Button("Configure Directory Sync…") { configureSync(for: f.path) }
+            }
             if items.count == 1, let f = items.first {
                 Button("Rename…") { renameText = f.name; renaming = f }
             }
@@ -746,7 +857,12 @@ struct FileBrowserView: View {
         .background(FileListKeys(copy: {
             let items = b.items(b.selection)
             if items.isEmpty { NSSound.beep() } else { copyItems(items) }
-        }, paste: { paste(into: b) }, find: { findHost.focusSearch() }, standalone: standalone))
+        }, paste: { paste(into: b) }, find: { findHost.focusSearch() }, standalone: standalone, controller: tableController))
+        .onChange(of: b.scrollRequest) { _, req in
+            guard let req else { return }
+            tableController.scroll(to: req.firstIndex, range: req.indexRange,
+                                   expectedCount: req.expectedCount, focus: req.focusTable)
+        }
         .onKeyPress(.delete) {
             let items = b.items(b.selection)
             if !items.isEmpty { deleting = items }
@@ -1018,16 +1134,25 @@ struct FileBrowserView: View {
                     if !reported { reported = true; after?() }
                     let folder = (dir as NSString).lastPathComponent
                     let notAll = missing > 0 ? " — \(missing) of \(urls.count + missing) could not be downloaded from \(from ?? "the server")" : ""
+                    let arrived = FileBrowserReveal.arrivedNames(from: items, fallback: names)
+                    FileBrowserModel.invalidate(target)
                     if items.allSatisfy({ $0.state == .completed }) {
                         let n = "\(urls.count) item\(urls.count == 1 ? "" : "s")"
                         show((from.map { "Pasted \(n) from \($0) into \(folder)" } ?? "Uploaded \(n) to \(folder)")
                              + (renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : "") + notAll, isError: missing > 0, ended: true)
                         Task {
-                            await b.reload()
-                            select(names, in: b, folder: dir)
+                            if b.directory == dir {
+                                b.reveal(arrived, in: dir, awaitingListing: true)
+                                await b.reload(force: true)
+                            }
                         }
                     } else {
-                        Task { await b.reload() }
+                        Task {
+                            if b.directory == dir {
+                                if !arrived.isEmpty { b.reveal(arrived, in: dir, awaitingListing: true) }
+                                await b.reload(force: true)
+                            }
+                        }
                         if items.contains(where: { if case .failed = $0.state { return true } else { return false } }) {
                             show("Not everything arrived in \(folder) — see Transfers\(notAll)", isError: true, ended: true)
                         } else {
@@ -1132,8 +1257,8 @@ struct FileBrowserView: View {
                     show("\(move ? "Moved" : "Pasted") \(names.count) item\(names.count == 1 ? "" : "s") into \((dir as NSString).lastPathComponent)"
                          + (renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : ""), ended: true)
                     FileBrowserModel.invalidate(target)
-                    await b.reload()
-                    select(names, in: b, folder: dir)
+                    b.reveal(names, in: dir, awaitingListing: true)
+                    await b.reload(force: true)
                 } catch {
                     show(error.localizedDescription, isError: true)
                 }
@@ -1208,12 +1333,39 @@ struct FileBrowserView: View {
         }
     }
 
-    /// Selects the items just pasted into `b`'s folder (once it was reloaded), as Finder does.
+    /// Selects and scrolls to the items just pasted/dropped into `b`'s folder, as Finder does.
     private func select(_ names: [String], in b: FileBrowserModel, folder: String) {
-        guard b.directory == folder, b.search == nil else { return }
-        let wanted = Set(names)
-        let ids = Set(b.files.filter { wanted.contains($0.name) }.map(\.id))
-        if !ids.isEmpty { b.selection = ids }
+        b.reveal(names, in: folder)
+    }
+
+    private func configureSync(for directory: String) {
+        guard !directory.isEmpty else { return }
+        if let existing = model.syncProfiles(for: target).first(where: { $0.path(for: target) == DirectorySyncProfile.normalizePath(directory) }) {
+            syncEditor = SyncEditorSheetRequest(profile: existing, isNew: false)
+            return
+        }
+        let defaultPeer: ConnectionTarget = model.hosts
+            .compactMap(\.alias)
+            .first(where: { $0 != target.key })
+            .map { .alias($0) } ?? .local
+        let draft = DirectorySyncProfile(
+            sourceTarget: target,
+            sourcePath: directory,
+            destinationTarget: defaultPeer,
+            destinationPath: directory
+        )
+        syncEditor = SyncEditorSheetRequest(profile: draft, isNew: true)
+    }
+
+    private func openTerminalForTarget(_ target: ConnectionTarget) {
+        if target.key == self.target.key, let openTerminal {
+            openTerminal(browser?.directory ?? "")
+        } else if let state {
+            state.connect(target)
+        } else {
+            let session = model.sessions.open(target)
+            openWindow(id: "workspace", value: session.id)
+        }
     }
 }
 
@@ -1518,6 +1670,77 @@ private struct MouseNavigationButtons: NSViewRepresentable {
     }
 }
 
+/// Scrolls the SwiftUI `Table`'s backing `NSTableView` smoothly to newly dropped/pasted items
+/// and focuses the table (when appropriate) so selection highlights like Finder.
+@MainActor
+final class FileTableController {
+    weak var keyView: FileListKeys.KeyView?
+    private var pendingScroll: Task<Void, Never>?
+
+    func scroll(to index: Int, range: ClosedRange<Int>, expectedCount: Int, focus: Bool) {
+        pendingScroll?.cancel()
+        pendingScroll = Task { @MainActor [weak self] in
+            // SwiftUI Table flushes row updates to its backing NSTableView asynchronously.
+            // Wait at least one layout pass so newly inserted rows are reflected in `numberOfRows`.
+            try? await Task.sleep(for: .milliseconds(16))
+            for attempt in 0..<12 {
+                guard !Task.isCancelled, let self, let keyView = self.keyView,
+                      let window = keyView.window,
+                      let table = keyView.table(in: window) else { return }
+                let ready = table.numberOfRows >= expectedCount || (attempt >= 8 && index < table.numberOfRows)
+                if ready && index < table.numberOfRows {
+                    Self.reveal(row: index, range: range, in: table, window: window, focus: focus)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(attempt < 4 ? 16 : 35))
+            }
+        }
+    }
+
+    private static func reveal(row: Int, range: ClosedRange<Int>, in table: NSTableView, window: NSWindow, focus: Bool) {
+        guard row >= 0, row < table.numberOfRows else { return }
+        if let scrollView = table.enclosingScrollView {
+            let clipView = scrollView.contentView
+            let visible = clipView.documentVisibleRect
+            let insets = clipView.contentInsets
+            let visibleContent = NSRect(
+                x: visible.origin.x,
+                y: visible.origin.y + insets.top,
+                width: visible.width,
+                height: max(0, visible.height - insets.top - insets.bottom)
+            )
+            let firstRect = table.rect(ofRow: row)
+            let lastRow = min(range.upperBound, table.numberOfRows - 1)
+            let lastRect = table.rect(ofRow: max(row, lastRow))
+            let combined = firstRect.union(lastRect)
+
+            let targetRect = combined.height <= visibleContent.height ? combined : firstRect
+            if !visibleContent.contains(targetRect) {
+                let effectiveVisibleHeight = max(1, clipView.bounds.height - insets.top - insets.bottom)
+                let minOriginY = -insets.top
+                let maxOriginY = max(minOriginY, table.bounds.height - clipView.bounds.height + insets.bottom)
+                let desiredOriginY = targetRect.midY - (insets.top + effectiveVisibleHeight / 2)
+                let clampedY = max(minOriginY, min(maxOriginY, desiredOriginY))
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.22
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    clipView.animator().setBoundsOrigin(NSPoint(x: visible.origin.x, y: clampedY))
+                }, completionHandler: {
+                    Task { @MainActor in
+                        scrollView.reflectScrolledClipView(clipView)
+                    }
+                })
+            }
+        } else {
+            table.scrollRowToVisible(row)
+        }
+
+        if focus, window.isKeyWindow, !(window.firstResponder is NSTextView) {
+            window.makeFirstResponder(table)
+        }
+    }
+}
+
 /// ⌘C and ⌘V for the file list straight from the keyboard (SwiftUI's copy and paste commands do
 /// not reliably reach a table). They act only while this list's table has the keyboard focus, so
 /// the path field, a rename and other text fields keep their own copy and paste. A click in the
@@ -1530,6 +1753,7 @@ struct FileListKeys: NSViewRepresentable {
     var find: () -> Void
     /// A Files tab or window (not the host panel beside a terminal).
     var standalone: Bool
+    var controller: FileTableController?
 
     func makeNSView(context: Context) -> KeyView {
         let view = KeyView()
@@ -1542,6 +1766,7 @@ struct FileListKeys: NSViewRepresentable {
         view.paste = paste
         view.find = find
         view.standalone = standalone
+        controller?.keyView = view
     }
 
     static func dismantleNSView(_ view: KeyView, coordinator: ()) {
@@ -1630,7 +1855,7 @@ struct FileListKeys: NSViewRepresentable {
         }
 
         /// This list's table: the one this view lies under.
-        private func table(in window: NSWindow) -> NSTableView? {
+        func table(in window: NSWindow) -> NSTableView? {
             func find(_ v: NSView) -> NSTableView? {
                 if let t = v as? NSTableView, isOver(t) { return t }
                 for sub in v.subviews { if let t = find(sub) { return t } }

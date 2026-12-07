@@ -31,6 +31,8 @@ public final class SessionManager {
     @ObservationIgnored private let connectivity = ConnectivityMonitor()
     /// Tabs closed here whose sessions went on running on their servers (see `LeftSession`).
     @ObservationIgnored let leftOnServer = LeftOnServer()
+    /// In-flight ControlMaster probes triggered by manual Reconnect Now / Retry clicks (one per tab).
+    @ObservationIgnored private var retryProbes: [UUID: Task<Void, Never>] = [:]
     private struct SavedSession: Codable {
         var descriptor: SessionDescriptor
         var persistence: ActivePersistence
@@ -361,6 +363,7 @@ public final class SessionManager {
         if !session.phase.isDead { session.close(killRemote: killRemote || session.descriptor.isPrivate) }
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         onSessionClosed?(session, killRemote)
+        retryProbes.removeValue(forKey: id)?.cancel()
         offlineChecks[id] = nil
         pendingRestores.removeValue(forKey: sessions[index].id)
         restoringPaused.remove(sessions[index].id)
@@ -628,15 +631,26 @@ public final class SessionManager {
         }
     }
 
-    /// Retry (or Reconnect Now) while an attempt hangs: the tab starts again at once. Its shared
-    /// connection is checked the usual way (a live one answers at once): only one found dead is
-    /// closed — never one that is merely slow, which other tabs may be using.
+    /// Retry (or Reconnect Now) while waiting or while an attempt hangs: immediately resets the
+    /// backoff schedule and countdown, cancels any pending retry timer, and starts again at once.
+    /// Its shared connection is checked the usual way (a live one answers at once): only one found
+    /// dead is closed — never one that is merely slow, which other tabs may be using.
     public func retryNow(_ session: TerminalSession) {
         if session.phase.isDead { session.retryAfterFailure(); return }
+        if session.phase.isSuspended { session.resume(); return }
+        guard !session.phase.isOnline else { return }
+        // Ignore duplicate clicks while a manual pre-retry ControlMaster probe is already running.
+        if retryProbes[session.id] != nil { return }
         let options = { var o = SSHOptions(settings: settings.settings); o.controlSlot = session.controlSlot; return o }()
-        guard options.useControlMaster, !session.descriptor.target.isLocal else { session.restartAttempt(); return }
-        session.noteConnectionCheck(true)
-        Task { [weak self] in
+        guard options.useControlMaster, !session.descriptor.target.isLocal else {
+            session.restartAttempt(asked: true)
+            return
+        }
+        session.beginManualRetryCheck()
+        let id = session.id
+        retryProbes[id] = Task { [weak self, weak session] in
+            defer { self?.retryProbes[id] = nil }
+            guard let session else { return }
             if let socket = await SharedConnections.shared.socket(for: session.descriptor.target, options: options), Self.isSocket(socket),
                await Self.probeMaster(socket, ssh: options.sshBinary, timeout: 4) != true {
                 // Mark the socket suspect before restarting so `prepare()` joins `verifyLink`
@@ -644,8 +658,12 @@ public final class SessionManager {
                 await SharedConnections.shared.suspect(socket)
                 Task { await self?.closeDeadMasters(only: [socket], why: "you pressed Retry") }
             }
-            session.noteConnectionCheck(false)
-            session.restartAttempt()
+            guard !Task.isCancelled, !session.phase.isOnline, !session.phase.isDead, !session.phase.isSuspended else {
+                session.finishManualRetryCheck()
+                return
+            }
+            session.finishManualRetryCheck()
+            session.restartAttempt(asked: true)
         }
     }
 

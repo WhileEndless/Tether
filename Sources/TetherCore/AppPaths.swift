@@ -24,6 +24,16 @@ public enum AppPaths {
         ensure(supportDirectory.appendingPathComponent("Command History", isDirectory: true))
     }
 
+    /// Per-profile 3-way directory sync baseline snapshots.
+    public static var syncStateDirectory: URL {
+        ensure(supportDirectory.appendingPathComponent("SyncState", isDirectory: true))
+    }
+
+    /// Temporary delta staging folders used while relaying server-to-server syncs through this Mac.
+    public static var syncStagingDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("TetherSyncStaging", isDirectory: true)
+    }
+
     /// Remote files downloaded by "Copy" in the file manager, for pasting in Finder (removed after a day).
     public static var clipboardDirectory: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("TetherClipboard", isDirectory: true)
@@ -87,6 +97,12 @@ public enum AppPaths {
         let clipboard = clipboardDirectory.path
         for name in (try? fm.contentsOfDirectory(atPath: clipboard)) ?? [] {
             let path = clipboard + "/" + name
+            if old(path) { try? fm.removeItem(atPath: path) }
+        }
+        // Temporary staging folders left behind by an interrupted directory sync relay.
+        let syncStaging = syncStagingDirectory.path
+        for name in (try? fm.contentsOfDirectory(atPath: syncStaging)) ?? [] {
+            let path = syncStaging + "/" + name
             if old(path) { try? fm.removeItem(atPath: path) }
         }
         // Socket folders of test and demo runs, and the private tmux servers of self-tests.

@@ -267,10 +267,15 @@ struct TetherCommands: Commands {
             if FileBrowserFindHost.find(in: key, terminalShown: terminalShown)
                 || FileListKeys.KeyView.find(in: key, terminalShown: terminalShown) { return }
         }
+        // Archived / read-only transcript windows take priority when they are the key window so a
+        // background workspace's focused value cannot hijack ⌘F / ⌘G / ⇧⌘G / ⌘E.
+        if let key = NSApp.keyWindow, TranscriptWindowFindBridge.handle(action, in: key) {
+            return
+        }
         // Terminals use Tether's find bar (match count, highlighted matches); other views
-        // (transcripts) keep their own.
+        // keep their own.
         if let id = active?.id, let view = TerminalRegistry.shared.existingView(for: id) {
-            let selected = view.getSelection().flatMap { $0.isEmpty || $0.contains("\n") ? nil : $0 }
+            let selected = view.activeSelectionText.flatMap { $0.isEmpty || $0.contains("\n") ? nil : $0 }
             var find = model.terminalFind[id] ?? TerminalFind(term: "")
             switch action {
             case .nextMatch, .previousMatch:
@@ -289,6 +294,7 @@ struct TetherCommands: Commands {
             }
             find.anchorRow = nil
             find.earlierOffset = nil
+            find.anchorText = nil
             find.focusToken = UUID()
             model.terminalFind[id] = find
             return
