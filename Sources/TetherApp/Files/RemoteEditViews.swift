@@ -13,32 +13,50 @@ struct EditWithMenu: View {
     var body: some View {
         let edits = model.remoteEdits
         let apps = edits.editors(for: file.name)
-        let defaultName = edits.defaultEditor(for: file.name).map { " (\(RemoteEdits.appName($0)))" } ?? ""
+        let defaultApp = edits.defaultEditor(for: file.name)
+        let defaultName = defaultApp.map { " (\(RemoteEdits.appName($0)))" } ?? ""
         Menu("Edit with") {
-            Button("Default Application\(defaultName)") { edits.start(file, on: target) }
+            Button { edits.start(file, on: target) } label: {
+                AppMenuLabel(title: "Default Application\(defaultName)", app: defaultApp)
+            }
             if !apps.isEmpty {
                 Divider()
                 ForEach(apps, id: \.self) { app in
                     Button {
                         edits.start(file, on: target, application: app)
                     } label: {
-                        Label {
-                            Text(RemoteEdits.appName(app))
-                        } icon: {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
-                        }
+                        AppMenuLabel(title: RemoteEdits.appName(app), app: app)
                     }
                 }
             }
             Divider()
-            Button("Other Application…") {
+            Button {
                 if let app = edits.chooseApplication(for: file.name) {
                     edits.start(file, on: target, application: app)
                 }
+            } label: {
+                AppMenuLabel(title: "Other Application…", app: nil)
             }
         }
         .help("Open a copy of this file in an editor here; saving there updates the file on the server")
         .disabled(file.isDirectory || file.kind == .other)
+    }
+}
+
+/// A menu item with the application's icon in front, as Finder's "Open With" shows it.
+/// `.labelStyle(.titleAndIcon)` keeps the icon visible in menus that would otherwise hide it
+/// (macOS 26 and later). `nil` (beside "Other Application…") gets the generic application icon.
+private struct AppMenuLabel: View {
+    let title: String
+    let app: URL?
+
+    var body: some View {
+        Label {
+            Text(title)
+        } icon: {
+            Image(nsImage: RemoteEdits.menuIcon(for: app))
+        }
+        .labelStyle(.titleAndIcon)
     }
 }
 

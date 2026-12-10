@@ -110,6 +110,18 @@ final class RemoteEdits {
             ?? FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
     }
 
+    /// The icon a menu shows in front of an application's name, at menu size (16 points) and in its
+    /// own colors rather than as a template. `nil` is the generic application icon, for "Other
+    /// Application…".
+    static func menuIcon(for app: URL?) -> NSImage {
+        let source = app.map { NSWorkspace.shared.icon(forFile: $0.path) }
+            ?? NSWorkspace.shared.icon(for: .application)
+        let icon = (source.copy() as? NSImage) ?? source
+        icon.size = NSSize(width: 16, height: 16)
+        icon.isTemplate = false
+        return icon
+    }
+
     private static func identity(of app: URL) -> String {
         Bundle(url: app)?.bundleIdentifier ?? app.standardizedFileURL.path
     }
