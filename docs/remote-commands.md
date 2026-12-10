@@ -48,6 +48,8 @@ could run in, and their command line could take a script's lines as its own comm
   terminal.
 - **Nothing is written on the host.** No script creates files. The only exception is the GNU screen
   settings file described under *Terminals* below, which is private and removed after 10 seconds.
+  Files you transfer, and the file a save from *Edit with* replaces, are written because you asked
+  for them (see *Files, transfers, keys and forwards*).
 - **Nothing is left running.**
   - One-off scripts end by themselves.
   - Streams (the host status, the command watcher, traffic by process) end when Tether stops
@@ -64,7 +66,8 @@ could run in, and their command line could take a script's lines as its own comm
   - service and container actions,
   - deleting a Kubernetes pod,
   - installing a key,
-  - transferring files.
+  - transferring files,
+  - editing a file (*Edit with*): each save writes that one file back.
   Actions that need root use `sudo -n`, which never asks for a password and fails instead.
 - **Everything is optional.** Turn features off in Settings ▸ Monitoring:
   - the bar below the terminal,

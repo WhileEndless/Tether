@@ -212,4 +212,8 @@ terminal emulator, so the text is what the terminal showed:
 - **Transfers:** they write only the files you transfer, under free names. A cancelled or failed
   copy removes the partial file it made, and nothing else: on a server only when that name was
   still free right before the copy started (checked then).
+- **A save from "Edit with":** it replaces the one file you chose to edit. The edited copy travels
+  as any upload, under a hidden `.tether-edit-…` name beside the file, and one `mv` puts it in the
+  file's place — so a save that fails leaves the file as it was, never half written (see
+  [remote-commands.md](remote-commands.md)).
 - **Nothing else is written.** See [remote-commands.md](remote-commands.md).
