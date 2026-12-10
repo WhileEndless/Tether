@@ -36,6 +36,7 @@ hosts to look at them are listed in [remote-commands.md](remote-commands.md).
 | Session recordings (terminal output) | `Recordings/<host>/` | Storage limit (1 GB by default). Old recordings are compressed while the Mac is idle (after 7 days by default; see below). When the limit is reached, in this order: whatever waits to be compressed is compressed; recordings past the optional number of days to keep are removed; the largest session loses its oldest parts while it holds more than half of the space (only a session kept in parts, see below); then the oldest recordings go. Recordings never fill the disk (Settings ▸ Recordings ▸ *Keep free space on the disk*, on by default, 5 GB): with less free than that on the disk, the same steps run below the limit until that much is free again — recordings still being written are never removed, only the largest one's oldest parts. |
 | Command history | `Command History/` | 90 days and 50 MB by default, at most 500 commands per host. The oldest finished commands go first. |
 | Hosts, groups, tags | `hosts.json` | — |
+| Remote files being edited ("Edit with") | `Remote Edits/<id>/` | One folder per file being edited, readable by you only. Removed when editing is stopped, and after a week otherwise (looked at when Tether starts and once a day). |
 | Archive of ended sessions | `archive.json` | 500 entries |
 | Open sessions, windows (frames and side panels), file tabs | `open-sessions.json`, `workspaces.json`, `window-layout.json`, `file-tabs.json` | Only what is open |
 | Settings | the app's preferences | — |
@@ -211,4 +212,8 @@ terminal emulator, so the text is what the terminal showed:
 - **Transfers:** they write only the files you transfer, under free names. A cancelled or failed
   copy removes the partial file it made, and nothing else: on a server only when that name was
   still free right before the copy started (checked then).
+- **A save from "Edit with":** it replaces the one file you chose to edit. The edited copy travels
+  as any upload, under a hidden `.tether-edit-…` name beside the file, and one `mv` puts it in the
+  file's place — so a save that fails leaves the file as it was, never half written (see
+  [remote-commands.md](remote-commands.md)).
 - **Nothing else is written.** See [remote-commands.md](remote-commands.md).

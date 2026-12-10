@@ -44,6 +44,13 @@ public enum AppPaths {
         ensure(FileManager.default.temporaryDirectory.appendingPathComponent("TetherPreview", isDirectory: true))
     }
 
+    /// Local copies of remote files being edited in another application ("Edit with"), one folder
+    /// each. Kept out of the temporary folder so an editor's own recovery can still find them, and
+    /// readable by this user only: an edited file may hold secrets.
+    public static var remoteEditDirectory: URL {
+        ensure(supportDirectory.appendingPathComponent("Remote Edits", isDirectory: true), permissions: 0o700)
+    }
+
     /// Short directory for ControlMaster sockets and the askpass socket. Unix socket paths are
     /// limited to ~104 bytes, so this lives under /tmp rather than Application Support.
     ///
@@ -104,6 +111,16 @@ public enum AppPaths {
         for name in (try? fm.contentsOfDirectory(atPath: syncStaging)) ?? [] {
             let path = syncStaging + "/" + name
             if old(path) { try? fm.removeItem(atPath: path) }
+        }
+        // Copies of remote files made for "Edit with", until they are a week old: an editor may
+        // still have one open, and unsaved work must not vanish with the app being restarted.
+        let edits = remoteEditDirectory.path
+        let weekAgo = now.addingTimeInterval(-7 * 86_400)
+        for name in (try? fm.contentsOfDirectory(atPath: edits)) ?? [] {
+            let path = edits + "/" + name
+            guard let modified = (try? fm.attributesOfItem(atPath: path)[.modificationDate]) as? Date,
+                  modified < weekAgo else { continue }
+            try? fm.removeItem(atPath: path)
         }
         // Socket folders of test and demo runs, and the private tmux servers of self-tests.
         let prefixes = ["tether-\(getuid())-dbg-", "tether-\(getuid())-tmux-"]
