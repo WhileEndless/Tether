@@ -33,6 +33,8 @@ final class AppModel {
     let transfers: TransferManager
     let forwards: ForwardManager
     let syncManager: SyncManager
+    /// Remote files opened with "Edit with": downloaded here, followed for saves, updated on the server.
+    let remoteEdits: RemoteEdits
 
     private(set) var config: SSHConfigLibrary
     private(set) var library: HostLibrary
@@ -188,7 +190,10 @@ final class AppModel {
 
     var settings: AppSettings {
         get { settingsStore.settings }
-        set { settingsStore.settings = newValue }
+        // Writing the value already there changes nothing and must not wake every view: SwiftUI
+        // writes a binding back while it is updating (the menu bar extra's `isInserted`), and an
+        // observed write during an update would ask for another update, forever.
+        set { if newValue != settingsStore.settings { settingsStore.settings = newValue } }
     }
 
     private init() {
@@ -205,6 +210,9 @@ final class AppModel {
         })
         forwards = ForwardManager { SSHOptions(settings: store.settings) }
         syncManager = SyncManager(options: { SSHOptions(settings: store.settings) })
+        remoteEdits = RemoteEdits(transfers: transfers) { target in
+            RemoteFileSystem(executor: RemoteExecutor(target: target, options: SSHOptions(settings: store.settings)))
+        }
         config = SSHConfigLibrary(mainURL: store.settings.resolvedSSHConfigURL)
         library = libraryStore.load() ?? HostLibrary()
         syncManager.isAsleep = { [weak self] in self?.isAsleep ?? false }

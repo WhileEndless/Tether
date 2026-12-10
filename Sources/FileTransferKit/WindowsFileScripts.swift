@@ -205,4 +205,23 @@ $fs = [IO.File]::OpenRead((WinPath $A[0]))
 try { $buf = New-Object byte[] ([int]$A[1]); $n = $fs.Read($buf, 0, $buf.Length) } finally { $fs.Close() }
 [Console]::Out.Write([Text.Encoding]::UTF8.GetString($buf, 0, $n))
 """#
+
+    /// The last step of "Edit with": `$A[0]` = the edited file, `$A[1]` = the copy Tether uploaded
+    /// beside it. Links are followed (the file a link points to is what was edited), the swap is one
+    /// rename, and a folder that took the name is refused (`RemoteFileSystem.installReplacementScript`).
+    static let installReplacement = pathHelper + #"""
+$t = WinPath $A[0]
+$tmp = WinPath $A[1]
+if (-not (Test-Path -LiteralPath $tmp -PathType Leaf)) { [Console]::Error.WriteLine('The edited copy did not arrive on the server.'); exit 1 }
+for ($i = 0; $i -lt 40; $i++) {
+  $item = Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue
+  if (-not $item -or -not $item.LinkType) { break }
+  $next = $item.Target | Select-Object -First 1
+  if (-not $next) { break }
+  if (-not [IO.Path]::IsPathRooted($next)) { $next = Join-Path (Split-Path -Parent $t) $next }
+  $t = $next
+}
+if (Test-Path -LiteralPath $t -PathType Container) { [Console]::Error.WriteLine('Something that is a folder now has that name.'); exit 1 }
+Move-Item -LiteralPath $tmp -Destination $t -Force -ErrorAction Stop
+"""#
 }

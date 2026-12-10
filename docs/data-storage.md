@@ -36,6 +36,7 @@ hosts to look at them are listed in [remote-commands.md](remote-commands.md).
 | Session recordings (terminal output) | `Recordings/<host>/` | Storage limit (1 GB by default). Old recordings are compressed while the Mac is idle (after 7 days by default; see below). When the limit is reached, in this order: whatever waits to be compressed is compressed; recordings past the optional number of days to keep are removed; the largest session loses its oldest parts while it holds more than half of the space (only a session kept in parts, see below); then the oldest recordings go. Recordings never fill the disk (Settings ▸ Recordings ▸ *Keep free space on the disk*, on by default, 5 GB): with less free than that on the disk, the same steps run below the limit until that much is free again — recordings still being written are never removed, only the largest one's oldest parts. |
 | Command history | `Command History/` | 90 days and 50 MB by default, at most 500 commands per host. The oldest finished commands go first. |
 | Hosts, groups, tags | `hosts.json` | — |
+| Remote files being edited ("Edit with") | `Remote Edits/<id>/` | One folder per file being edited, readable by you only. Removed when editing is stopped, and after a week otherwise (looked at when Tether starts and once a day). |
 | Archive of ended sessions | `archive.json` | 500 entries |
 | Open sessions, windows (frames and side panels), file tabs | `open-sessions.json`, `workspaces.json`, `window-layout.json`, `file-tabs.json` | Only what is open |
 | Settings | the app's preferences | — |

@@ -551,6 +551,12 @@ struct FileBrowserView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
         .background(FileBrowserFindAnchor(host: findHost, role: .container, standalone: standalone, onFocus: { searchFocused = true }))
         .quickLookPreview($previewURL)
+        // A save of a file being edited (or a failure) is shown where the file lives.
+        .onChange(of: model.remoteEdits.notice) { _, notice in
+            guard let notice else { return }
+            show(notice.text, isError: notice.isError, ended: notice.isError)
+            model.remoteEdits.clearNotice(notice.id)
+        }
         .overlay(alignment: .bottom) {
             if let notice {
                 GlassPill {
@@ -642,6 +648,7 @@ struct FileBrowserView: View {
                     .controlSize(.large)
                     .onSubmit { Task { await b.load(pathText) } }
                 NavButton(symbol: "arrow.clockwise", help: "Refresh", enabled: true) { Task { await b.reload() } }
+                if !model.remoteEdits.sessions.isEmpty { RemoteEditsMenu() }
                 if let openTerminal {
                     NavButton(symbol: "apple.terminal", help: "Open Terminal Here", enabled: true) { openTerminal(b.directory) }
                 }
@@ -762,6 +769,7 @@ struct FileBrowserView: View {
             }
             if items.count == 1, let f = items.first, !f.isDirectory {
                 Button("Quick Look") { quickLook(f) }
+                EditWithMenu(file: f, target: target)
             }
             if b.search != nil, items.count == 1, let f = items.first {
                 Button("Show in Enclosing Folder") {

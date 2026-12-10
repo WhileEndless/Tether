@@ -405,4 +405,37 @@ if [ -d "$1" ]; then du -sk -- "$1" 2>/dev/null | cut -f1; fi
     public func readHead(_ path: String, maxBytes: Int = 256 * 1024) async throws -> String {
         try await executor.output(RemoteScript(#"head -c "$2" -- "$1""#, windows: WindowsFileScripts.readHead), arguments: [path, String(maxBytes)], purpose: "files")
     }
+
+    // MARK: Editing a file in place ("Edit with")
+
+    /// The last step of "Edit with": puts the uploaded copy (`temp`, a hidden file Tether made
+    /// beside the target) in place of the file the user edited. The file keeps its permissions, a
+    /// link is followed (what it points to is what was edited), and the swap is one rename, so the
+    /// target is never seen half written. A folder that took the name is refused, and so is a copy
+    /// that did not arrive.
+    static let installReplacementScript = #"""
+    t="$1"; tmp="$2"
+    [ -f "$tmp" ] || { echo "The edited copy did not arrive on the server." >&2; exit 1; }
+    p="$t"; i=0
+    while [ -L "$p" ] && [ "$i" -lt 40 ]; do
+      l=$(readlink "$p") || exit 1
+      case "$l" in
+        /*) p="$l" ;;
+        *) p="$(dirname "$p")/$l" ;;
+      esac
+      i=$((i+1))
+    done
+    if [ -d "$p" ]; then echo "Something that is a folder now has that name: $p" >&2; exit 1; fi
+    if [ -f "$p" ]; then
+      if stat -c %a / >/dev/null 2>&1; then m=$(stat -c %a "$p"); else m=$(stat -f %Lp "$p"); fi
+      [ -n "$m" ] && chmod "$m" "$tmp" 2>/dev/null
+    fi
+    mv -f "$tmp" "$p" || exit 1
+    """#
+
+    /// Replaces the remote file `target` with the fully uploaded copy `temp` (`installReplacementScript`).
+    public func installReplacement(_ temp: String, at target: String) async throws {
+        _ = try await executor.output(RemoteScript(Self.installReplacementScript, windows: WindowsFileScripts.installReplacement),
+                                      arguments: [target, temp], timeout: 120, purpose: "files")
+    }
 }

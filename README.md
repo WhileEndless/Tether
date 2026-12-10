@@ -113,6 +113,7 @@ Search across every terminal, the archive and recordings.
 
 **Files**
 - Remote file browser as a tab, a panel or a full window, with drag and drop in both directions, Quick Look and details.
+- **Edit with:** right-click a file and choose *Edit with* to open a local copy in any application; every save there updates the file on the server (the copy is uploaded beside it and swapped in with one rename, so a failed save never leaves it half written). The toolbar's pencil lists the files being edited, with *Save Now* and *Stop Editing*.
 - Directories you have visited open instantly from a cache and refresh in the background, keeping scroll position and selection.
 - *Browse Files Here* (the terminal's current directory) and *Open Terminal Here*. In a terminal of this Mac, Browse opens the folder in Finder (or Tether's file manager, Settings ▸ General).
 - Transfers show what went where, speed, amount transferred and ETA. Many files (5 or more by default) travel as one packed stream (tar on both ends, nothing written to disk in between), compressed as it flows with zstd, lz4 or gzip — the fastest both ends have — or xz or bzip2; others are copied several at a time. All of it is configurable, compression can be turned off, and every transfer of a server shares its one sign-in.
