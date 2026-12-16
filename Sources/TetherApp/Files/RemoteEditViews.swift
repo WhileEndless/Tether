@@ -9,21 +9,27 @@ struct EditWithMenu: View {
     @Environment(AppModel.self) private var model
     let file: RemoteFile
     let target: ConnectionTarget
+    var requestEdit: (RemoteFile, URL?) -> Void
 
     var body: some View {
         let edits = model.remoteEdits
         let apps = edits.editors(for: file.name)
         let defaultApp = edits.defaultEditor(for: file.name)
+        let unsafeDefault = edits.isUnsafeDefaultOpen(fileName: file.name, defaultApp: defaultApp)
         let defaultName = defaultApp.map { " (\(RemoteEdits.appName($0)))" } ?? ""
         Menu("Edit with") {
-            Button { edits.start(file, on: target) } label: {
-                AppMenuLabel(title: "Default Application\(defaultName)", app: defaultApp)
+            if !unsafeDefault {
+                Button { requestEdit(file, nil) } label: {
+                    AppMenuLabel(title: "Default Application\(defaultName)", app: defaultApp)
+                }
+            } else {
+                Text("Choose an editor below (default handler runs this file type)")
             }
             if !apps.isEmpty {
                 Divider()
                 ForEach(apps, id: \.self) { app in
                     Button {
-                        edits.start(file, on: target, application: app)
+                        requestEdit(file, app)
                     } label: {
                         AppMenuLabel(title: RemoteEdits.appName(app), app: app)
                     }
@@ -32,7 +38,7 @@ struct EditWithMenu: View {
             Divider()
             Button {
                 if let app = edits.chooseApplication(for: file.name) {
-                    edits.start(file, on: target, application: app)
+                    requestEdit(file, app)
                 }
             } label: {
                 AppMenuLabel(title: "Other Application…", app: nil)
@@ -68,7 +74,7 @@ struct RemoteEditsMenu: View {
         let edits = model.remoteEdits
         Menu {
             ForEach(edits.sessions) { session in
-                Section(session.fileName) {
+                Section("\(session.fileName) — \(session.target.displayName)") {
                     Text(Self.status(of: session))
                     Text(session.remotePath)
                     Button("Show in Finder") { edits.reveal(session.id) }
@@ -78,6 +84,10 @@ struct RemoteEditsMenu: View {
                     Button("Stop Editing") { edits.stop(session.id) }
                         .help("Stops following this file and removes the copy on this Mac. The server's file is left as it is.")
                 }
+            }
+            if edits.sessions.count > 1 {
+                Divider()
+                Button("Stop All Editing") { edits.stopAll() }
             }
         } label: {
             Image(systemName: "square.and.pencil")

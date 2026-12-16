@@ -18,6 +18,10 @@ import FileTransferKit
 @MainActor
 @Observable
 final class RemoteEdits {
+    /// Files at or above this size ask for confirmation before starting "Edit with", since every
+    /// save uploads the entire file back to the server.
+    static let largeFileThreshold: Int64 = 50 * 1024 * 1024
+
     /// One file being edited: where it is on the server, where its copy is on this Mac.
     struct Session: Identifiable {
         enum State: Equatable {
@@ -32,10 +36,15 @@ final class RemoteEdits {
         let id: UUID
         let target: ConnectionTarget
         let remotePath: String
+        /// The private `<UUID>` folder created specifically for this session (never derived back from `localURL`).
+        let folder: URL
         let localURL: URL
         let fileName: String
+        /// Whether the remote item was a symbolic link when editing began (an unexpected swap from
+        /// regular file to symlink on the server is refused on save).
+        let wasSymlink: Bool
         /// The application the user picked (nil: the default one for the file).
-        let appURL: URL?
+        var appURL: URL?
         var state: State = .downloading
         var lastSavedAt: Date?
     }
@@ -66,28 +75,53 @@ final class RemoteEdits {
     @ObservationIgnored private var repeatSave: Set<UUID> = []
     @ObservationIgnored private var watchers: [UUID: FolderWatch] = [:]
     @ObservationIgnored private var saveTasks: [UUID: Task<Void, Never>] = [:]
+    /// Pre-download check for symbolic links so a link to a folder is rejected before `scp -r`.
+    @ObservationIgnored private var verifyTasks: [UUID: Task<Void, Never>] = [:]
     /// The download of a copy, or the upload of a save, so stopping the edit can stop it.
     @ObservationIgnored private var transferItems: [UUID: TransferItem] = [:]
     @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private static var iconCache: [String: NSImage] = [:]
 
     init(transfers: TransferManager, fs: @escaping (ConnectionTarget) -> RemoteFileSystem) {
         self.transfers = transfers
         self.fs = fs
     }
 
+    /// Folder names currently owned by live editing sessions (excluded from leftover cleanup).
+    var activeFolderNames: Set<String> {
+        Set(sessions.map { $0.folder.lastPathComponent })
+    }
+
+    /// Active sessions whose latest local changes have not finished syncing to the server.
+    var unsyncedCount: Int {
+        sessions.filter { !isSynced($0) }.count
+    }
+
+    private func isSynced(_ session: Session) -> Bool {
+        switch session.state {
+        case .saving, .failed:
+            return false
+        case .downloading:
+            return true
+        case .editing:
+            guard let current = Self.fingerprint(session.localURL) else { return true }
+            return current == uploaded[session.id]
+        }
+    }
+
     // MARK: Editors
 
     /// The applications that can open this file (a recent one first), for the "Edit with" menu.
     func editors(for fileName: String) -> [URL] {
-        let probe = Self.probeURL(for: fileName)
-        var apps = NSWorkspace.shared.urlsForApplications(toOpen: probe)
+        let type = Self.contentType(for: fileName)
+        var apps = NSWorkspace.shared.urlsForApplications(toOpen: type)
         // Tether itself is not an editor here.
         apps.removeAll { $0.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL }
         var ordered: [URL] = []
         var known = Set<String>()
         for path in recentEditors() {
             let url = URL(fileURLWithPath: path, isDirectory: true)
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            guard Self.isValidEditorApp(url) else { continue }
             let key = Self.identity(of: url)
             guard known.insert(key).inserted else { continue }
             ordered.append(url)
@@ -102,8 +136,46 @@ final class RemoteEdits {
 
     /// The application macOS would open this file with.
     func defaultEditor(for fileName: String) -> URL? {
-        NSWorkspace.shared.urlForApplication(toOpen: Self.probeURL(for: fileName))
+        NSWorkspace.shared.urlForApplication(toOpen: Self.contentType(for: fileName))
     }
+
+    /// True when opening `fileName` with macOS's default handler would execute or install it
+    /// (e.g. `.terminal`, `.jar`, `.pkg`, `.webloc`) rather than opening an editor.
+    func isUnsafeDefaultOpen(fileName: String, defaultApp: URL?) -> Bool {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if Self.unsafeDefaultExtensions.contains(ext) { return true }
+        if !ext.isEmpty, let type = UTType(filenameExtension: ext) {
+            if Self.unsafeDefaultTypes.contains(where: { type.conforms(to: $0) }) { return true }
+        }
+        if let defaultApp, let bundleID = Bundle(url: defaultApp)?.bundleIdentifier,
+           Self.unsafeDefaultBundleIDs.contains(bundleID) {
+            return true
+        }
+        return false
+    }
+
+    private static let unsafeDefaultExtensions: Set<String> = [
+        "app", "action", "applescript", "command", "dmg", "inetloc", "iso", "jar",
+        "jnlp", "mobileconfig", "mpkg", "pkg", "scpt", "scptd", "terminal",
+        "tool", "webloc", "workflow", "xip",
+    ]
+
+    private static let unsafeDefaultTypes: [UTType] = [
+        .application, .applicationBundle, .executable, .unixExecutable,
+        .diskImage, .internetLocation, .appleScript,
+    ]
+
+    private static let unsafeDefaultBundleIDs: Set<String> = [
+        "com.apple.Terminal",
+        "com.apple.installer",
+        "com.apple.JarLauncher",
+        "com.apple.DiskImageMounter",
+        "com.apple.Automator",
+        "com.apple.shortcuts",
+        "com.apple.ScriptEditor2",
+        "org.python.PythonLauncher",
+        "com.apple.systempreferences",
+    ]
 
     static func appName(_ url: URL) -> String {
         (Bundle(url: url)?.infoDictionary?["CFBundleName"] as? String)
@@ -114,16 +186,45 @@ final class RemoteEdits {
     /// own colors rather than as a template. `nil` is the generic application icon, for "Other
     /// Application…".
     static func menuIcon(for app: URL?) -> NSImage {
+        let key = app?.standardizedFileURL.path ?? "<generic>"
+        if let cached = iconCache[key] { return cached }
         let source = app.map { NSWorkspace.shared.icon(forFile: $0.path) }
             ?? NSWorkspace.shared.icon(for: .application)
         let icon = (source.copy() as? NSImage) ?? source
         icon.size = NSSize(width: 16, height: 16)
         icon.isTemplate = false
+        if iconCache.count > 128 { iconCache.removeAll() }
+        iconCache[key] = icon
         return icon
     }
 
     private static func identity(of app: URL) -> String {
         Bundle(url: app)?.bundleIdentifier ?? app.standardizedFileURL.path
+    }
+
+    private static func contentType(for fileName: String) -> UTType {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if !ext.isEmpty, let type = UTType(filenameExtension: ext) { return type }
+        return .plainText
+    }
+
+    /// Ensures a path remembered in preferences still points to a real `.app` bundle outside
+    /// shared temporary directories.
+    static func isValidEditorApp(_ url: URL) -> Bool {
+        let std = url.standardizedFileURL
+        guard std.pathExtension.lowercased() == "app" else { return false }
+        let path = std.path
+        let tempDirs = ["/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/",
+                        FileManager.default.temporaryDirectory.standardizedFileURL.path + "/"]
+        guard !tempDirs.contains(where: { path.hasPrefix($0) }) else { return false }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return false }
+        return Bundle(url: std)?.executableURL != nil
+    }
+
+    /// Rejects untrusted remote names that could escape the session folder (`.`, `..`, `/`, `\0`).
+    static func isSafeFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
     }
 
     /// Asks for an application (after "Other Application…"). nil when cancelled.
@@ -144,26 +245,12 @@ final class RemoteEdits {
     }
 
     private func remember(_ app: URL?) {
-        guard let app else { return }
+        guard let app, Self.isValidEditorApp(app) else { return }
         var paths = recentEditors().filter { $0 != app.path }
         paths.insert(app.path, at: 0)
         AppPaths.defaults.set(Array(paths.prefix(5)), forKey: Self.recentEditorsKey)
     }
     private static let recentEditorsKey = "files.editAppRecents"
-
-    /// A small empty file with the same extension, so LaunchServices can say which applications
-    /// open this kind of file. Lives with the previews, removed with them after a day.
-    private static func probeURL(for fileName: String) -> URL {
-        let ext = (fileName as NSString).pathExtension.lowercased()
-        let folder = AppPaths.previewDirectory.appendingPathComponent("EditProbe", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let name = ext.isEmpty ? "probe" : "probe.\(ext)"
-        let url = folder.appendingPathComponent(name)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: Data())
-        }
-        return url
-    }
 
     // MARK: Starting and stopping
 
@@ -171,11 +258,27 @@ final class RemoteEdits {
     /// the file) and starts following its saves. Editing the same server file again brings the
     /// copy already here back instead of downloading it again.
     func start(_ file: RemoteFile, on target: ConnectionTarget, application: URL? = nil) {
-        if let existing = sessions.first(where: { $0.target.key == target.key && $0.remotePath == file.path }) {
-            open(existing, in: application)
+        if let index = sessions.firstIndex(where: { $0.target.key == target.key && $0.remotePath == file.path }) {
+            if let application { sessions[index].appURL = application }
+            // Still downloading: it opens automatically once the download finishes.
+            if sessions[index].state == .downloading { return }
+            open(sessions[index], in: application)
+            return
+        }
+        guard Self.isSafeFileName(file.name) else {
+            notice = Notice(text: "Refused to edit a file with an unsafe name.", isError: true)
+            return
+        }
+        if application == nil, isUnsafeDefaultOpen(fileName: file.name, defaultApp: defaultEditor(for: file.name)) {
+            notice = Notice(text: "Choose a specific editor for \(file.name) instead of Default Application.", isError: true)
             return
         }
         let folder = AppPaths.remoteEditDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let local = folder.appendingPathComponent(file.name)
+        guard local.standardizedFileURL.deletingLastPathComponent() == folder.standardizedFileURL else {
+            notice = Notice(text: "Refused to edit a file with an unsafe name.", isError: true)
+            return
+        }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -183,12 +286,35 @@ final class RemoteEdits {
             notice = Notice(text: "Could not make a folder for the edit: \(error.localizedDescription)", isError: true)
             return
         }
-        let local = folder.appendingPathComponent(file.name)
-        let session = Session(id: UUID(), target: target, remotePath: file.path, localURL: local,
-                              fileName: file.name, appURL: application)
+        let session = Session(id: UUID(), target: target, remotePath: file.path, folder: folder,
+                              localURL: local, fileName: file.name, wasSymlink: file.kind == .symlink,
+                              appURL: application)
         sessions.append(session)
-        transferItems[session.id] = transfers.download(file.path, to: local, target: target) { [weak self] item in
-            Task { @MainActor in self?.downloaded(session.id, item: item) }
+        if file.kind == .symlink {
+            // Confirm the symlink resolves to a regular file before `scp -r` could pull a folder.
+            let fileSystem = fs(target)
+            verifyTasks[session.id] = Task { @MainActor [weak self] in
+                do {
+                    try await fileSystem.verifyEditableFile(file.path)
+                } catch {
+                    guard let self, let idx = self.index(session.id) else { return }
+                    let dir = self.sessions[idx].folder
+                    self.finishSession(session.id, notice: "Could not edit \(file.name): \(error.localizedDescription)", isError: true)
+                    LocalFiles.discard(dir)
+                    return
+                }
+                guard let self, self.index(session.id) != nil else { return }
+                self.verifyTasks[session.id] = nil
+                self.beginDownload(session.id, remotePath: file.path, to: local, target: target)
+            }
+        } else {
+            beginDownload(session.id, remotePath: file.path, to: local, target: target)
+        }
+    }
+
+    private func beginDownload(_ id: UUID, remotePath: String, to local: URL, target: ConnectionTarget) {
+        transferItems[id] = transfers.download(remotePath, to: local, target: target) { [weak self] item in
+            Task { @MainActor in self?.downloaded(id, item: item) }
         }
     }
 
@@ -202,7 +328,7 @@ final class RemoteEdits {
             case .failed(let why): reason = why
             default: reason = "The file did not arrive."
             }
-            let folder = sessions[index].localURL.deletingLastPathComponent()
+            let folder = sessions[index].folder
             finishSession(id, notice: "Could not open \(sessions[index].fileName): \(reason)", isError: true)
             LocalFiles.discard(folder)
             return
@@ -225,6 +351,10 @@ final class RemoteEdits {
             return
         }
         guard let app else {
+            if isUnsafeDefaultOpen(fileName: session.fileName, defaultApp: defaultEditor(for: session.fileName)) {
+                notice = Notice(text: "Choose a specific editor for \(session.fileName) instead of Default Application.", isError: true)
+                return
+            }
             if !NSWorkspace.shared.open(local) {
                 notice = Notice(text: "No application on this Mac opens \(session.fileName). Choose one with Edit with ▸ Other Application…",
                                 isError: true)
@@ -245,7 +375,7 @@ final class RemoteEdits {
     /// Stops following a file and removes its local copy (the server's file is left as it is).
     func stop(_ id: UUID) {
         guard let index = index(id) else { return }
-        let folder = sessions[index].localURL.deletingLastPathComponent()
+        let folder = sessions[index].folder
         if let item = transferItems[id] { transfers.cancel(item) }
         finishSession(id, notice: nil, isError: false)
         LocalFiles.discard(folder)
@@ -253,6 +383,20 @@ final class RemoteEdits {
 
     func stopAll() {
         for session in sessions { stop(session.id) }
+    }
+
+    /// Called as Tether quits: stops watching every file and removes local copies that are already
+    /// cleanly synced with the server. Copies with failed or unsaved changes stay on disk (cleaned
+    /// after a week by `AppPaths.removeLeftovers`) so unsaved work is never lost.
+    func cleanUpForQuit() {
+        let current = sessions
+        for session in current {
+            let synced = isSynced(session)
+            let folder = session.folder
+            if let item = transferItems[session.id] { transfers.cancel(item) }
+            finishSession(session.id, notice: nil, isError: false)
+            if synced { LocalFiles.discard(folder) }
+        }
     }
 
     func reveal(_ id: UUID) {
@@ -268,6 +412,7 @@ final class RemoteEdits {
     /// Uploads what is on disk now, without waiting for the save to settle ("Save Again" after a
     /// failure).
     func saveNow(_ id: UUID) {
+        guard !AppLock.shared.isLocked else { return }
         guard let index = index(id), let print = Self.fingerprint(sessions[index].localURL) else { return }
         seen[id] = print
         save(id)
@@ -278,6 +423,7 @@ final class RemoteEdits {
     }
 
     private func finishSession(_ id: UUID, notice text: String?, isError: Bool) {
+        verifyTasks.removeValue(forKey: id)?.cancel()
         saveTasks.removeValue(forKey: id)?.cancel()
         watchers.removeValue(forKey: id)?.stop()
         transferItems[id] = nil
@@ -299,7 +445,7 @@ final class RemoteEdits {
         guard let session = session(id) else { return }
         // Editors that replace the file (a new file renamed over the old one) change the folder,
         // not the old file: the folder is what is watched. A light poll covers missed events.
-        watchers[id] = FolderWatch(folder: session.localURL.deletingLastPathComponent()) { [weak self] in
+        watchers[id] = FolderWatch(folder: session.folder) { [weak self] in
             self?.check(id)
         }
     }
@@ -318,32 +464,39 @@ final class RemoteEdits {
 
     /// A change was noticed (an event or a poll): a save that has settled is uploaded.
     private func check(_ id: UUID) {
+        guard !AppLock.shared.isLocked else { return }
         guard let index = index(id), !sessions[index].state.isSaving,
               let print = Self.fingerprint(sessions[index].localURL) else { return }
-        guard print != seen[id] else { return }
+        // Also catch edits made while Tether was locked (seen != uploaded once unlocked).
+        let changed = print != seen[id] || (print != uploaded[id] && saveTasks[id] == nil && sessions[index].state == .editing)
+        guard changed else { return }
         seen[id] = print
         guard sessions[index].state != .downloading else { return }
         scheduleSave(id)
     }
 
-    /// Waits for the editor to stop writing (an editor may write in several steps), then uploads.
+    /// Waits for the editor to stop writing (an editor may write in several steps, or take a few
+    /// seconds for a large file), then uploads only once the file has settled.
     private func scheduleSave(_ id: UUID) {
         saveTasks.removeValue(forKey: id)?.cancel()
         guard let index = index(id) else { return }
         let local = sessions[index].localURL
         saveTasks[id] = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.saveTasks[id] = nil }
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
             var last: Fingerprint?
-            for _ in 0..<40 {
+            var settled = false
+            for _ in 0..<120 {
                 guard let print = Self.fingerprint(local) else { return }
-                if print == last { break }
+                if print == last { settled = true; break }
                 last = print
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { return }
             }
-            guard !Task.isCancelled, let print = Self.fingerprint(local), self.index(id) != nil else { return }
+            guard settled, !Task.isCancelled, !AppLock.shared.isLocked,
+                  let print = Self.fingerprint(local), self.index(id) != nil else { return }
             self.seen[id] = print
             self.save(id)
         }
@@ -352,6 +505,7 @@ final class RemoteEdits {
     // MARK: Saving
 
     private func save(_ id: UUID) {
+        guard !AppLock.shared.isLocked else { return }
         guard let index = index(id), let print = Self.fingerprint(sessions[index].localURL) else { return }
         guard print != uploaded[id] else { return }
         if saving.contains(id) {
@@ -361,9 +515,12 @@ final class RemoteEdits {
         saving.insert(id)
         sessions[index].state = .saving
         let session = sessions[index]
+        // Editors that save atomically replace the file with the user's umask (typically 0644):
+        // tighten permissions before `scp -p` so a temporary copy on a multi-user server is never
+        // created world-readable while uploading.
+        chmod(session.localURL.path, 0o600)
         let directory = (session.remotePath as NSString).deletingLastPathComponent
-        let ext = (session.fileName as NSString).pathExtension
-        let tempName = ".tether-edit-\(UUID().uuidString)" + (ext.isEmpty ? "" : ".\(ext)")
+        let tempName = ".tether-edit-\(UUID().uuidString)"
         let fileSystem = fs(session.target)
         transferItems[id] = transfers.upload(session.localURL, to: directory, as: tempName, target: session.target) { [weak self] item in
             Task { @MainActor in
@@ -374,29 +531,28 @@ final class RemoteEdits {
 
     private func finishUpload(_ id: UUID, item: TransferItem, print: Fingerprint, fs: RemoteFileSystem) async {
         guard let session = session(id) else {
-            // Editing was stopped while the copy was on its way: the copy is not the file, and it is
-            // not left behind on the server.
+            // Editing was stopped while the copy was on its way: if the upload finished, remove the
+            // orphaned temporary copy on the server (failed/cancelled uploads are cleaned by
+            // `TransferManager` when they wrote anything).
             saving.remove(id)
             transferItems[id] = nil
-            try? await fs.delete(item.uploadedPath)
+            if item.state == .completed { try? await fs.delete(item.uploadedPath) }
             return
         }
         guard item.state == .completed else {
             saving.remove(id)
             transferItems[id] = nil
-            // A copy that stopped on the way is removed too: it is not the file.
-            try? await fs.delete(item.uploadedPath)
             let reason = if case .failed(let why) = item.state { why } else { "the copy did not arrive" }
             if let index = index(id) { sessions[index].state = .failed("The server was not updated: \(reason)") }
             notice = Notice(text: "Could not save \(session.fileName) on \(session.target.displayName): \(reason)",
                             isError: true)
-            Notifier.shared.fileWorkEnded("Could not save \(session.fileName) on \(session.target.displayName)",
+            Notifier.shared.fileWorkEnded("Could not save an edited file on \(session.target.displayName)",
                                           on: session.target.displayName, failed: true)
             return
         }
         let temp = item.uploadedPath
         do {
-            try await fs.installReplacement(temp, at: session.remotePath)
+            try await fs.installReplacement(temp, at: session.remotePath, followSymlink: session.wasSymlink)
         } catch {
             // The uploaded copy is not the file itself; it is removed, and the server's file stays as
             // it was (never half replaced).
@@ -406,7 +562,7 @@ final class RemoteEdits {
             if let index = index(id) { sessions[index].state = .failed("The server was not updated: \(error.localizedDescription)") }
             notice = Notice(text: "Could not update \(session.fileName) on \(session.target.displayName): \(error.localizedDescription)",
                             isError: true)
-            Notifier.shared.fileWorkEnded("Could not save \(session.fileName) on \(session.target.displayName)",
+            Notifier.shared.fileWorkEnded("Could not save an edited file on \(session.target.displayName)",
                                           on: session.target.displayName, failed: true)
             return
         }
@@ -425,9 +581,9 @@ final class RemoteEdits {
         where browser.shownCount > 0 && browser.target.key == session.target.key && browser.directory == folder {
             Task { await browser.reload(force: true) }
         }
-        // Saved again while this upload ran (an editor that writes twice): one more.
+        // Saved again while this upload ran (an editor that writes twice): schedule a settled save.
         if repeatSave.remove(id) != nil || (Self.fingerprint(sessions[index].localURL) != uploaded[id]) {
-            save(id)
+            scheduleSave(id)
         }
     }
 
@@ -453,9 +609,10 @@ final class RemoteEdits {
 /// over the old one replace the file's inode, which a file-only watch would lose.
 private final class FolderWatch {
     private let source: DispatchSourceFileSystemObject
+    private var stopped = false
 
     init?(folder: URL, onChange: @escaping @MainActor () -> Void) {
-        let descriptor = open(folder.path, O_EVTONLY)
+        let descriptor = open(folder.path, O_EVTONLY | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
         source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
                                                            eventMask: [.write, .rename, .delete, .extend, .attrib],
@@ -467,7 +624,13 @@ private final class FolderWatch {
         source.resume()
     }
 
+    deinit {
+        stop()
+    }
+
     func stop() {
+        guard !stopped else { return }
+        stopped = true
         source.cancel()
     }
 }

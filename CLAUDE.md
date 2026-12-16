@@ -35,11 +35,14 @@ This file is public: it is committed to GitHub like everything else.
 
 ## Versions and release notes
 
-- The version lives in `VERSION` and `Sources/TetherCore/AppInfo.swift` (`AppInfo.version`);
-  keep both and the README's version line in sync. Patch releases bump the last number.
+- **Pull requests from contributors must not bump the version or edit `release-notes/`.**
+  Only the maintainer updates `VERSION`, `Sources/TetherCore/AppInfo.swift`, `README.md`'s version
+  line, and `release-notes/` when preparing a release.
+- For maintainer releases: the version lives in `VERSION` and `Sources/TetherCore/AppInfo.swift`
+  (`AppInfo.version`); keep both and the README's version line in sync. Patch releases bump the
+  last number.
 - **Every version has its own notes file: `release-notes/vX.Y.Z.md`** (start from
-  `release-notes/TEMPLATE.md`, list it in `release-notes/README.md`). When a change lands,
-  add a line to the current version's file in the same commit — user-facing wording,
+  `release-notes/TEMPLATE.md`, list it in `release-notes/README.md`). User-facing wording,
   grouped under New / Improved / Fixed / Notes. Earlier versions are not backfilled.
 - Releasing: `make check` (privacy, notes, tests) → `make zip` → commit → tag `vX.Y.Z` →
   push → GitHub release with the notes file as its description and the zip attached.

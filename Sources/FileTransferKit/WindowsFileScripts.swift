@@ -206,13 +206,23 @@ try { $buf = New-Object byte[] ([int]$A[1]); $n = $fs.Read($buf, 0, $buf.Length)
 [Console]::Out.Write([Text.Encoding]::UTF8.GetString($buf, 0, $n))
 """#
 
+    /// Checks that `$A[0]` resolves to a regular file (not a folder) before downloading for "Edit with".
+    static let verifyEditableFile = pathHelper + #"""
+$p = WinPath $A[0]
+if (Test-Path -LiteralPath $p -PathType Container) { [Console]::Error.WriteLine('Cannot edit a folder.'); exit 1 }
+if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { [Console]::Error.WriteLine('This item is not a regular file.'); exit 1 }
+"""#
+
     /// The last step of "Edit with": `$A[0]` = the edited file, `$A[1]` = the copy Tether uploaded
-    /// beside it. Links are followed (the file a link points to is what was edited), the swap is one
-    /// rename, and a folder that took the name is refused (`RemoteFileSystem.installReplacementScript`).
+    /// beside it, `$A[2]` = `1` to follow a link (`0` refuses an unexpected link). Symlink loops
+    /// and folders are refused, and the swap is one rename (`RemoteFileSystem.installReplacementScript`).
     static let installReplacement = pathHelper + #"""
 $t = WinPath $A[0]
 $tmp = WinPath $A[1]
+$follow = ($A.Count -lt 3) -or ($A[2] -eq '1')
 if (-not (Test-Path -LiteralPath $tmp -PathType Leaf)) { [Console]::Error.WriteLine('The edited copy did not arrive on the server.'); exit 1 }
+$first = Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue
+if (-not $follow -and $first -and $first.LinkType) { [Console]::Error.WriteLine('The file became a symbolic link on the server; refusing to replace its target.'); exit 1 }
 for ($i = 0; $i -lt 40; $i++) {
   $item = Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue
   if (-not $item -or -not $item.LinkType) { break }
@@ -221,6 +231,8 @@ for ($i = 0; $i -lt 40; $i++) {
   if (-not [IO.Path]::IsPathRooted($next)) { $next = Join-Path (Split-Path -Parent $t) $next }
   $t = $next
 }
+$final = Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue
+if ($final -and $final.LinkType) { [Console]::Error.WriteLine('Too many symbolic links.'); exit 1 }
 if (Test-Path -LiteralPath $t -PathType Container) { [Console]::Error.WriteLine('Something that is a folder now has that name.'); exit 1 }
 Move-Item -LiteralPath $tmp -Destination $t -Force -ErrorAction Stop
 """#

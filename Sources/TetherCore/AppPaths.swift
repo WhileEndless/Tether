@@ -83,7 +83,7 @@ public enum AppPaths {
     /// while connecting leaves them), copies of remote files made for Quick Look and dragging, and
     /// the socket folders of test and demo runs and of their tmux servers. Only this user's own
     /// folders are touched.
-    public static func removeLeftovers(now: Date = Date()) {
+    public static func removeLeftovers(now: Date = Date(), keepRemoteEditFolders: Set<String> = []) {
         let fm = FileManager.default
         let dayAgo = now.addingTimeInterval(-86_400)
         func old(_ path: String) -> Bool {
@@ -112,14 +112,22 @@ public enum AppPaths {
             let path = syncStaging + "/" + name
             if old(path) { try? fm.removeItem(atPath: path) }
         }
-        // Copies of remote files made for "Edit with", until they are a week old: an editor may
-        // still have one open, and unsaved work must not vanish with the app being restarted.
+        // Copies of remote files made for "Edit with" that were kept after a failure or crash:
+        // removed once untouched for a week (checked by the newest file inside each folder, never
+        // touching folders belonging to active editing sessions).
         let edits = remoteEditDirectory.path
         let weekAgo = now.addingTimeInterval(-7 * 86_400)
         for name in (try? fm.contentsOfDirectory(atPath: edits)) ?? [] {
+            guard !keepRemoteEditFolders.contains(name) else { continue }
             let path = edits + "/" + name
-            guard let modified = (try? fm.attributesOfItem(atPath: path)[.modificationDate]) as? Date,
-                  modified < weekAgo else { continue }
+            var latest = (try? fm.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+            for child in (try? fm.contentsOfDirectory(atPath: path)) ?? [] {
+                if let childDate = (try? fm.attributesOfItem(atPath: path + "/" + child)[.modificationDate]) as? Date,
+                   latest == nil || childDate > latest! {
+                    latest = childDate
+                }
+            }
+            guard let modified = latest, modified < weekAgo else { continue }
             try? fm.removeItem(atPath: path)
         }
         // Socket folders of test and demo runs, and the private tmux servers of self-tests.

@@ -135,9 +135,15 @@ public enum PowerShell {
         return "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + utf16.base64EncodedString()
     }
 
-    /// A single-quoted PowerShell string literal.
+    /// A single-quoted PowerShell string literal. Doubles ASCII `'` as well as the Unicode
+    /// typographic single quotes PowerShell treats as string delimiters (`‘`, `’`, `‚`, `‛`).
     public static func quote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "''") + "'"
+        var out = "'"
+        for c in s {
+            out.append(c)
+            if "'\u{2018}\u{2019}\u{201A}\u{201B}".contains(c) { out.append(c) }
+        }
+        return out + "'"
     }
 
     /// The full script with UTF-8 output and the arguments as `$A`.
