@@ -385,17 +385,14 @@ final class RemoteEdits {
         for session in sessions { stop(session.id) }
     }
 
-    /// Called as Tether quits: stops watching every file and removes local copies that are already
-    /// cleanly synced with the server. Copies with failed or unsaved changes stay on disk (cleaned
-    /// after a week by `AppPaths.removeLeftovers`) so unsaved work is never lost.
+    /// Called as Tether quits: stops watching every file and cancels in-flight edit transfers,
+    /// leaving local copies on disk (cleaned up after a week by `AppPaths.removeLeftovers`) so an
+    /// editor that still has a file open never loses unsaved work or recovery state.
     func cleanUpForQuit() {
         let current = sessions
         for session in current {
-            let synced = isSynced(session)
-            let folder = session.folder
             if let item = transferItems[session.id] { transfers.cancel(item) }
             finishSession(session.id, notice: nil, isError: false)
-            if synced { LocalFiles.discard(folder) }
         }
     }
 

@@ -112,9 +112,9 @@ public enum AppPaths {
             let path = syncStaging + "/" + name
             if old(path) { try? fm.removeItem(atPath: path) }
         }
-        // Copies of remote files made for "Edit with" that were kept after a failure or crash:
-        // removed once untouched for a week (checked by the newest file inside each folder, never
-        // touching folders belonging to active editing sessions).
+        // Copies of remote files made for "Edit with", until untouched for a week (checked by the
+        // newest file inside each folder, never touching folders belonging to active sessions): an
+        // editor may still have one open, and unsaved work must not vanish on restart.
         let edits = remoteEditDirectory.path
         let weekAgo = now.addingTimeInterval(-7 * 86_400)
         for name in (try? fm.contentsOfDirectory(atPath: edits)) ?? [] {
