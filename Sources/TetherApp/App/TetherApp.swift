@@ -278,6 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await Task.detached { DeferredWrites.shared.flush() }.value
                 Updater.shared.stop()
                 AppModel.shared.fileTabs.saveDirectories()
+                AppModel.shared.remoteEdits.cleanUpForQuit()
                 AppModel.shared.transfers.stopAllForQuit()
                 await AppModel.shared.sessions.prepareForTermination()
                 AppModel.shared.stopCommandHubs()

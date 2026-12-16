@@ -48,6 +48,8 @@ could run in, and their command line could take a script's lines as its own comm
   terminal.
 - **Nothing is written on the host.** No script creates files. The only exception is the GNU screen
   settings file described under *Terminals* below, which is private and removed after 10 seconds.
+  Files you transfer, and the file a save from *Edit with* replaces, are written because you asked
+  for them (see *Files, transfers, keys and forwards*).
 - **Nothing is left running.**
   - One-off scripts end by themselves.
   - Streams (the host status, the command watcher, traffic by process) end when Tether stops
@@ -64,7 +66,8 @@ could run in, and their command line could take a script's lines as its own comm
   - service and container actions,
   - deleting a Kubernetes pod,
   - installing a key,
-  - transferring files.
+  - transferring files,
+  - editing a file (*Edit with*): each save writes that one file back.
   Actions that need root use `sudo -n`, which never asks for a password and fails instead.
 - **Everything is optional.** Turn features off in Settings ▸ Monitoring:
   - the bar below the terminal,
@@ -276,7 +279,11 @@ could run in, and their command line could take a script's lines as its own comm
     with `mv`, *Move Here*) under free names, never into themselves (PowerShell's `Copy-Item` /
     `Move-Item` on Windows). Items copied on another server are downloaded to this Mac, uploaded as
     any upload, and the temporary copy on the Mac is removed.
-  - Never overwrites: new names are free ones (`name-1.ext`).
+  - Never overwrites: new names are free ones (`name-1.ext`). The one exception is **Edit with**:
+    the file you chose to edit is replaced — but only by the fully uploaded copy, swapped in with
+    one `mv` (`Move-Item` on Windows) under a hidden `.tether-edit-…` name beside it, so a failed
+    or interrupted save leaves the server's file as it was. On POSIX the file keeps its
+    permissions, and a symbolic link is followed (what it points to is replaced, not the link).
   - Search (the search field, ↩): only reads. `find` from the folder shown downwards with `-iname`
     (a name containing the text, or a pattern such as `*.log`), or `find … -print | xargs grep -l -i -F`
     for files up to 20 MB containing the text; details come from GNU `find -printf`, else `stat`.

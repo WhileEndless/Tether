@@ -141,6 +141,7 @@ if [ -n "$p" ] && cd -- "$p" 2>/dev/null; then pwd; else cd && pwd; fi
         while relative.hasPrefix("./") { relative.removeFirst(2) }
         guard !relative.isEmpty, relative != "." else { return nil }
         let name = (relative as NSString).lastPathComponent
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
         let path = dir.hasSuffix("/") ? dir + relative : dir + "/" + relative
         return RemoteFile(name: name, path: path, kind: kind, permissions: Int(f[1], radix: 8) ?? 0,
                           owner: f[2], group: f[3], size: Int64(f[4]) ?? 0,
@@ -404,5 +405,58 @@ if [ -d "$1" ]; then du -sk -- "$1" 2>/dev/null | cut -f1; fi
     /// Reads a small text file (for previews). Limited to `maxBytes`.
     public func readHead(_ path: String, maxBytes: Int = 256 * 1024) async throws -> String {
         try await executor.output(RemoteScript(#"head -c "$2" -- "$1""#, windows: WindowsFileScripts.readHead), arguments: [path, String(maxBytes)], purpose: "files")
+    }
+
+    // MARK: Editing a file in place ("Edit with")
+
+    /// Verifies that `path` resolves to a regular file (and not a folder or broken link) before
+    /// downloading it for "Edit with", so a symbolic link to a directory is refused up front
+    /// instead of downloading the whole directory tree.
+    public func verifyEditableFile(_ path: String) async throws {
+        let script = #"""
+        if [ -d "$1" ]; then echo "Cannot edit a folder." >&2; exit 1; fi
+        [ -f "$1" ] || { echo "This item is not a regular file." >&2; exit 1; }
+        """#
+        _ = try await executor.output(RemoteScript(script, windows: WindowsFileScripts.verifyEditableFile),
+                                      arguments: [path], timeout: 30, purpose: "files")
+    }
+
+    /// The last step of "Edit with": puts the uploaded copy (`temp`, a hidden file Tether made
+    /// beside the target) in place of the file the user edited. The file keeps its permissions, a
+    /// link is followed only when the edited item was a link (`$3` = 1), symlink loops are refused,
+    /// and the swap is one rename, so the target is never seen half written. A folder that took the
+    /// name is refused, and so is a copy that did not arrive.
+    static let installReplacementScript = #"""
+    t="$1"; tmp="$2"; follow="${3:-1}"
+    case "$t" in -*) t="./$t" ;; esac
+    case "$tmp" in -*) tmp="./$tmp" ;; esac
+    [ -f "$tmp" ] || { echo "The edited copy did not arrive on the server." >&2; exit 1; }
+    if [ "$follow" != 1 ] && [ -L "$t" ]; then
+      echo "The file became a symbolic link on the server; refusing to replace its target." >&2
+      exit 1
+    fi
+    p="$t"; i=0
+    while [ -L "$p" ] && [ "$i" -lt 40 ]; do
+      l=$(readlink -- "$p") || exit 1
+      case "$l" in
+        /*) p="$l" ;;
+        *) p="$(dirname -- "$p")/$l" ;;
+      esac
+      i=$((i+1))
+    done
+    if [ -L "$p" ]; then echo "Too many symbolic links: $t" >&2; exit 1; fi
+    if [ -d "$p" ]; then echo "Something that is a folder now has that name: $p" >&2; exit 1; fi
+    if [ -f "$p" ]; then
+      if stat -c %a / >/dev/null 2>&1; then m=$(stat -c %a -- "$p"); else m=$(stat -f %Lp -- "$p"); fi
+      if [ -z "$m" ]; then echo "Could not read the file's permissions on the server." >&2; exit 1; fi
+      chmod "$m" "$tmp" || { echo "Could not preserve the file's permissions on the server." >&2; exit 1; }
+    fi
+    mv -f -- "$tmp" "$p" || exit 1
+    """#
+
+    /// Replaces the remote file `target` with the fully uploaded copy `temp` (`installReplacementScript`).
+    public func installReplacement(_ temp: String, at target: String, followSymlink: Bool = true) async throws {
+        _ = try await executor.output(RemoteScript(Self.installReplacementScript, windows: WindowsFileScripts.installReplacement),
+                                      arguments: [target, temp, followSymlink ? "1" : "0"], timeout: 120, purpose: "files")
     }
 }

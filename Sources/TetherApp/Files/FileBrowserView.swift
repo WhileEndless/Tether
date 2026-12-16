@@ -464,6 +464,7 @@ struct FileBrowserView: View {
     @State private var renaming: RemoteFile?
     @State private var renameText = ""
     @State private var deleting: [RemoteFile] = []
+    @State private var pendingLargeEdit: (file: RemoteFile, app: URL?)?
     @State private var previewURL: URL?
     @State private var bulk: BulkAction?
     @State private var notice: Notice?
@@ -551,6 +552,12 @@ struct FileBrowserView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
         .background(FileBrowserFindAnchor(host: findHost, role: .container, standalone: standalone, onFocus: { searchFocused = true }))
         .quickLookPreview($previewURL)
+        // A save of a file being edited (or a failure) is shown where the file lives.
+        .onChange(of: model.remoteEdits.notice) { _, notice in
+            guard let notice else { return }
+            show(notice.text, isError: notice.isError, ended: notice.isError)
+            model.remoteEdits.clearNotice(notice.id)
+        }
         .overlay(alignment: .bottom) {
             if let notice {
                 GlassPill {
@@ -621,6 +628,18 @@ struct FileBrowserView: View {
         } message: {
             Text("This permanently deletes the item on the server. It cannot be undone.")
         }
+        .alert("Edit \"\(pendingLargeEdit?.file.name ?? "")\" (\(pendingLargeEdit?.file.size.byteString ?? ""))?",
+               isPresented: Binding(get: { pendingLargeEdit != nil }, set: { if !$0 { pendingLargeEdit = nil } })) {
+            Button("Edit Anyway") {
+                if let req = pendingLargeEdit {
+                    pendingLargeEdit = nil
+                    model.remoteEdits.start(req.file, on: target, application: req.app)
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingLargeEdit = nil }
+        } message: {
+            Text("This is a large file. Every save in the editor uploads the entire file back to the server, which also needs free space for a temporary copy beside it.")
+        }
     }
 
     private func toolbar(_ b: FileBrowserModel) -> some View {
@@ -642,6 +661,7 @@ struct FileBrowserView: View {
                     .controlSize(.large)
                     .onSubmit { Task { await b.load(pathText) } }
                 NavButton(symbol: "arrow.clockwise", help: "Refresh", enabled: true) { Task { await b.reload() } }
+                if !model.remoteEdits.sessions.isEmpty { RemoteEditsMenu() }
                 if let openTerminal {
                     NavButton(symbol: "apple.terminal", help: "Open Terminal Here", enabled: true) { openTerminal(b.directory) }
                 }
@@ -762,6 +782,14 @@ struct FileBrowserView: View {
             }
             if items.count == 1, let f = items.first, !f.isDirectory {
                 Button("Quick Look") { quickLook(f) }
+                EditWithMenu(file: f, target: target) { file, app in
+                    let alreadyOpen = model.remoteEdits.sessions.contains { $0.target.key == target.key && $0.remotePath == file.path }
+                    if !alreadyOpen && file.size >= RemoteEdits.largeFileThreshold {
+                        pendingLargeEdit = (file, app)
+                    } else {
+                        model.remoteEdits.start(file, on: target, application: app)
+                    }
+                }
             }
             if b.search != nil, items.count == 1, let f = items.first {
                 Button("Show in Enclosing Folder") {

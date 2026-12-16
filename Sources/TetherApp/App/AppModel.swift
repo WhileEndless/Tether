@@ -33,6 +33,8 @@ final class AppModel {
     let transfers: TransferManager
     let forwards: ForwardManager
     let syncManager: SyncManager
+    /// Remote files opened with "Edit with": downloaded here, followed for saves, updated on the server.
+    let remoteEdits: RemoteEdits
 
     private(set) var config: SSHConfigLibrary
     private(set) var library: HostLibrary
@@ -188,7 +190,10 @@ final class AppModel {
 
     var settings: AppSettings {
         get { settingsStore.settings }
-        set { settingsStore.settings = newValue }
+        // Writing the value already there changes nothing and must not wake every view: SwiftUI
+        // writes a binding back while it is updating (the menu bar extra's `isInserted`), and an
+        // observed write during an update would ask for another update, forever.
+        set { if newValue != settingsStore.settings { settingsStore.settings = newValue } }
     }
 
     private init() {
@@ -205,6 +210,9 @@ final class AppModel {
         })
         forwards = ForwardManager { SSHOptions(settings: store.settings) }
         syncManager = SyncManager(options: { SSHOptions(settings: store.settings) })
+        remoteEdits = RemoteEdits(transfers: transfers) { target in
+            RemoteFileSystem(executor: RemoteExecutor(target: target, options: SSHOptions(settings: store.settings)))
+        }
         config = SSHConfigLibrary(mainURL: store.settings.resolvedSSHConfigURL)
         library = libraryStore.load() ?? HostLibrary()
         syncManager.isAsleep = { [weak self] in self?.isAsleep ?? false }
@@ -317,11 +325,13 @@ final class AppModel {
                                  minFreeGB: store.settings.recordingProtectFreeSpace ? store.settings.recordingMinFreeGB : 0)
         // Compress old recordings now and then once a day.
         // Once a day too: copies made for previews, drags and the clipboard older than a day go.
-        Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { _ in
+        Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { [weak self] _ in
             RecordingStore.requestQuotaEnforcement()
-            DispatchQueue.global(qos: .utility).async { AppPaths.removeLeftovers(); PasteboardFiles.removeOldFiles() }
+            let keep = MainActor.assumeIsolated { self?.remoteEdits.activeFolderNames ?? [] }
+            DispatchQueue.global(qos: .utility).async { AppPaths.removeLeftovers(keepRemoteEditFolders: keep); PasteboardFiles.removeOldFiles() }
         }
-        DispatchQueue.global(qos: .utility).async { AppPaths.removeLeftovers(); PasteboardFiles.removeOldFiles() }
+        let keep = remoteEdits.activeFolderNames
+        DispatchQueue.global(qos: .utility).async { AppPaths.removeLeftovers(keepRemoteEditFolders: keep); PasteboardFiles.removeOldFiles() }
         watchConfigFile()
         // Platforms detected earlier (Windows or Unix-like) are known before the first connection;
         // newly detected ones are remembered per host.
@@ -686,13 +696,14 @@ final class AppModel {
     }
 
     /// What quitting now would end for good (nil: nothing): plain shells online (on servers and on
-    /// this Mac), transfers, port forwards.
+    /// this Mac), transfers, unsaved remote edits, port forwards.
     struct WorkEnding {
-        var shells = 0, transfers = 0, forwards = 0
+        var shells = 0, transfers = 0, edits = 0, forwards = 0
         var description: String {
             var parts: [String] = []
             if shells > 0 { parts.append("\(shells) tab\(shells == 1 ? "" : "s") without tmux or screen will end") }
             if transfers > 0 { parts.append("\(transfers) transfer\(transfers == 1 ? "" : "s") will stop") }
+            if edits > 0 { parts.append("\(edits) edited file\(edits == 1 ? "" : "s") with unsaved changes will stop syncing") }
             if forwards > 0 { parts.append("\(forwards) port forward\(forwards == 1 ? "" : "s") will close") }
             return parts.joined(separator: ", ").prefix(1).uppercased() + parts.joined(separator: ", ").dropFirst()
         }
@@ -702,11 +713,12 @@ final class AppModel {
         var w = WorkEnding()
         w.shells = sessions.sessions.filter { $0.phase.isOnline && ($0.persistence == .plain || $0.persistence == .unknown) }.count
         w.transfers = transfers.activeCount
+        w.edits = remoteEdits.unsyncedCount
         // Only those that do not come back: kept open with the connections, started by themselves,
         // or reopened at the next launch (listening only on this Mac) they are not lost.
         w.forwards = settings.keepConnectionsAfterQuit ? 0
             : forwards.activeForwards.filter { !$0.autoStart && !$0.listensOnlyOnThisMac }.count
-        return w.shells + w.transfers + w.forwards > 0 ? w : nil
+        return w.shells + w.transfers + w.edits + w.forwards > 0 ? w : nil
     }
 
     /// The user saved, replaced or removed a saved password: a copy remembered from the old one is

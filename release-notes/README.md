@@ -2,6 +2,7 @@
 
 One file per version, named `vX.Y.Z.md`, starting with 0.2.0. Earlier versions (0.1.0, 0.1.1) have no notes file; see their git tags.
 
+- [0.11.3](v0.11.3.md)
 - [0.11.2](v0.11.2.md)
 - [0.11.1](v0.11.1.md)
 - [0.11.0](v0.11.0.md)
