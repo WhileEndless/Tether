@@ -42,14 +42,23 @@ public enum FileBrowserReveal {
     }
 
     /// Finds matching rows in `visibleFiles`, returning the set of IDs to select and the row index
-    /// range to scroll into view.
-    public static func match(names: Set<String>, in visibleFiles: [RemoteFile]) -> Match? {
+    /// range to scroll into view. When `parentFolder` is given, only direct children of that folder
+    /// match (so a same-named file inside an expanded subfolder never steals the reveal).
+    public static func match(names: Set<String>, in visibleFiles: [RemoteFile], parentFolder: String? = nil) -> Match? {
         guard !names.isEmpty else { return nil }
+        let normalizedParent: String? = parentFolder.map { p in
+            p.count > 1 && p.hasSuffix("/") ? String(p.dropLast()) : p
+        }
         var selectedIDs = Set<RemoteFile.ID>()
         var firstID: RemoteFile.ID?
         var firstIndex: Int?
         var lastIndex: Int?
         for (index, file) in visibleFiles.enumerated() where names.contains(file.name) {
+            if let normalizedParent {
+                let rawParent = (file.path as NSString).deletingLastPathComponent
+                let fileParent = rawParent.count > 1 && rawParent.hasSuffix("/") ? String(rawParent.dropLast()) : rawParent
+                guard fileParent == normalizedParent else { continue }
+            }
             selectedIDs.insert(file.id)
             if firstID == nil {
                 firstID = file.id

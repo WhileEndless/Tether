@@ -71,5 +71,27 @@ import TetherCore
         // A symlink is listed as a link, not opened as a folder (its target may even loop).
         let link = RemoteFile(name: "current", path: "/srv/current", kind: .symlink, linkTarget: "/srv/docs")
         #expect(FileTreeOutline.disclosure(of: link, children: children, expanded: [], loading: []) == .none)
+
+        // A folder holding only hidden items shows no chevron while hidden files are off.
+        let hiddenOnly = folder("hidden", in: "/srv")
+        let hiddenChildren = ["/srv/hidden": [file(".env", in: "/srv/hidden")]]
+        #expect(FileTreeOutline.disclosure(of: hiddenOnly, children: hiddenChildren, expanded: [], loading: [], showHidden: false) == .none)
+        #expect(FileTreeOutline.disclosure(of: hiddenOnly, children: hiddenChildren, expanded: ["/srv/hidden"], loading: [], showHidden: false) == .none)
+        #expect(FileTreeOutline.disclosure(of: hiddenOnly, children: hiddenChildren, expanded: [], loading: [], showHidden: true) == .closed)
+        #expect(FileTreeOutline.disclosure(of: hiddenOnly, children: hiddenChildren, expanded: ["/srv/hidden"], loading: [], showHidden: true) == .open)
+    }
+
+    @Test func dropDestinationTargetsHoveredFolderOrExpandedSubfolder() {
+        let docs = folder("docs", in: "/srv")
+        let nestedFile = file("notes.txt", in: "/srv/docs")
+        let rootFile = file("readme.txt", in: "/srv")
+
+        // Hovering a folder row (collapsed or expanded) targets that folder.
+        #expect(FileTreeOutline.dropDestination(for: docs, rootDirectory: "/srv", depth: 0) == "/srv/docs")
+        // Hovering a nested file inside an expanded subfolder targets that enclosing subfolder.
+        #expect(FileTreeOutline.dropDestination(for: nestedFile, rootDirectory: "/srv", depth: 1) == "/srv/docs")
+        // Hovering a top-level file or empty space targets the root directory.
+        #expect(FileTreeOutline.dropDestination(for: rootFile, rootDirectory: "/srv", depth: 0) == "/srv")
+        #expect(FileTreeOutline.dropDestination(for: nil, rootDirectory: "/srv", depth: 0) == "/srv")
     }
 }

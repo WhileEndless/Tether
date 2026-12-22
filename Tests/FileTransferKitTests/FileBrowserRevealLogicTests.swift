@@ -26,6 +26,17 @@ import TetherCore
 
         #expect(FileBrowserReveal.match(names: ["missing.txt"], in: files) == nil)
         #expect(FileBrowserReveal.match(names: [], in: files) == nil)
+
+        // With parentFolder set, a same-named file inside an expanded subfolder does not steal reveal.
+        let treeRows = [
+            RemoteFile(name: "sub", path: "/srv/sub", kind: .directory),
+            RemoteFile(name: "report.txt", path: "/srv/sub/report.txt", kind: .file),
+            RemoteFile(name: "report.txt", path: "/srv/report.txt", kind: .file),
+        ]
+        let direct = FileBrowserReveal.match(names: ["report.txt"], in: treeRows, parentFolder: "/srv")
+        #expect(direct?.firstID == "/srv/report.txt")
+        #expect(direct?.firstIndex == 2)
+        #expect(direct?.selectedIDs == ["/srv/report.txt"])
     }
 
     @Test @MainActor func extractsArrivedNamesIncludingRenamedAndPartialSuccess() {

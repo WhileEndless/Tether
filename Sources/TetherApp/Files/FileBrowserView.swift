@@ -201,14 +201,16 @@ final class FileBrowserModel {
         guard let pending = pendingReveal else { return }
         guard !pending.awaitingListing else { return }
         guard search == nil else { pendingReveal = nil; return }
-        guard directory == pending.folder else { return }
-        if let matched = FileBrowserReveal.match(names: pending.names, in: rows) {
+        let inRoot = directory == pending.folder
+        let inOpenSubfolder = treeAvailable && expandedFolders.contains(pending.folder)
+        guard inRoot || inOpenSubfolder else { return }
+        if let matched = FileBrowserReveal.match(names: pending.names, in: rows, parentFolder: pending.folder) {
             selection = matched.selectedIDs
             scrollRequest = ScrollRequest(rowID: matched.firstID, firstIndex: matched.firstIndex,
                                           indexRange: matched.indexRange, expectedCount: rows.count,
                                           focusTable: pending.focusTable, nonce: UUID())
             pendingReveal = nil
-        } else if !loading && !refreshing && filterTask == nil {
+        } else if !loading && !refreshing && filterTask == nil && folderTasks[pending.folder] == nil {
             pendingReveal = nil
         }
     }
@@ -244,10 +246,29 @@ final class FileBrowserModel {
 
     // MARK: The tree inside the list
 
-    /// Whether rows can be opened in the list now. While the search field filters or a search runs,
-    /// the list is flat, as it has always been, and folders carry no question mark or chevron.
+    /// Controlled by Settings ▸ General ("Expand folders inline in the file browser").
+    var treeEnabled = false {
+        didSet {
+            guard treeEnabled != oldValue else { return }
+            if !treeEnabled {
+                for task in folderTasks.values { task.cancel() }
+                folderTasks.removeAll()
+                folderLoading.removeAll()
+                expandedFolders.removeAll()
+                openWhenLoaded.removeAll()
+            }
+            rebuildRows()
+        }
+    }
+
+    /// Whether rows can be opened in the list now. Off unless enabled in Settings, and always flat
+    /// while the search field filters or a search runs.
     var treeAvailable: Bool {
-        search == nil && filterText.trimmingCharacters(in: .whitespaces).isEmpty
+        treeEnabled && search == nil && filterText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private func hasVisibleItems(_ list: [RemoteFile]) -> Bool {
+        showHidden ? !list.isEmpty : list.contains { !$0.isHidden }
     }
 
     /// The rows in display order: what is in the folder shown, with the contents of open folders
@@ -271,37 +292,76 @@ final class FileBrowserModel {
         }
     }
 
-    /// What a folder's row shows: a question mark until it has been listed once (its contents are
-    /// unknown), then a chevron (down while open, right when closed); nothing for files or empty
-    /// folders.
+    /// What a folder's row shows: a subtle question mark until it has been listed once (its contents
+    /// are unknown), then a chevron (down while open, right when closed); nothing for files or
+    /// folders with no visible items.
     func disclosure(of f: RemoteFile) -> FileTreeOutline.Disclosure {
-        FileTreeOutline.disclosure(of: f, children: folderChildren, expanded: expandedFolders, loading: folderLoading)
+        FileTreeOutline.disclosure(of: f, children: folderChildren, expanded: expandedFolders,
+                                   loading: folderLoading, showHidden: showHidden)
     }
 
     /// How far a row's name is indented (0: in the folder shown).
     func depth(of f: RemoteFile) -> Int { rowDepths[f.id] ?? 0 }
 
     /// A single click on a folder row: list its contents the first time and show them below it;
-    /// another click folds them away. Files, and folders known to be empty, do nothing.
+    /// another click folds them away. Files, and folders known to have no visible items, do nothing.
     func toggleFolder(_ f: RemoteFile) {
         guard f.isDirectory, treeAvailable else { return }
         if expandedFolders.contains(f.path) {
-            expandedFolders.remove(f.path)
-            // What was selected inside it is no longer shown.
-            selection = selection.filter { $0 != f.path && !$0.hasPrefix(f.path + "/") }
-            rebuildRows()
-            return
+            collapseFolder(f)
+        } else {
+            expandFolder(f)
         }
+    }
+
+    /// Expands `f` inline in the tree (used by single-click and →).
+    func expandFolder(_ f: RemoteFile) {
+        guard f.isDirectory, treeAvailable, !expandedFolders.contains(f.path) else { return }
         guard let listed = folderChildren[f.path] else {
             loadFolderContents(f.path, open: true)
             return
         }
-        guard !listed.isEmpty else { return }
+        guard hasVisibleItems(listed) else { return }
         expandedFolders.insert(f.path)
         rebuildRows()
         // What was listed when the folder was last seen may be out of date: read it again without
         // closing the row (the contents shown stay until the new listing lands).
         loadFolderContents(f.path, quiet: true)
+    }
+
+    /// Collapses `f` in the tree, keeping `f` itself selected (used by single-click and ←).
+    func collapseFolder(_ f: RemoteFile) {
+        guard f.isDirectory, expandedFolders.contains(f.path) else { return }
+        expandedFolders.remove(f.path)
+        let prefix = f.path.hasSuffix("/") ? f.path : f.path + "/"
+        selection = selection.filter { !$0.hasPrefix(prefix) }
+        rebuildRows()
+    }
+
+    /// Moves selection to the enclosing folder row of a nested item (used by ←).
+    @discardableResult
+    func selectParent(of f: RemoteFile) -> Bool {
+        guard depth(of: f) > 0 else { return false }
+        let parentPath = (f.path as NSString).deletingLastPathComponent
+        guard let parentRow = rows.first(where: { $0.path == parentPath }) else { return false }
+        selection = [parentRow.id]
+        return true
+    }
+
+    /// Stops an in-flight inline listing for `path` (e.g. when a double-click navigates straight
+    /// into that folder instead).
+    func cancelFolderLoad(_ path: String) {
+        folderTasks.removeValue(forKey: path)?.cancel()
+        folderLoading.remove(path)
+        openWhenLoaded.remove(path)
+    }
+
+    /// Drops remembered child listings for collapsed folders after files on this host changed
+    /// elsewhere (keeping currently expanded folders visible until they refresh quietly).
+    private func invalidateTreeCache() {
+        let kept = expandedFolders
+        folderChildren = folderChildren.filter { kept.contains($0.key) }
+        folderOrder.removeAll { !kept.contains($0) }
     }
 
     /// Remembers what a folder holds: as soon as a folder is listed — shown as the folder itself,
@@ -340,19 +400,21 @@ final class FileBrowserModel {
         let fs = self.fs
         let task = Task { [weak self] in
             do {
-                let found = try await fs.list(path)
+                let found = try await fs.list(path, stopOnCancel: true)
                 let sorted = await Task.detached { Self.sorted(found.files) }.value
                 guard let self, !Task.isCancelled else { return }
                 self.folderTasks[path] = nil
                 self.folderLoading.remove(path)
                 self.rememberListing(path, sorted)
-                if open || self.openWhenLoaded.remove(path) != nil, !sorted.isEmpty {
+                if open || self.openWhenLoaded.remove(path) != nil, self.hasVisibleItems(sorted) {
                     self.expandedFolders.insert(path)
-                } else if sorted.isEmpty {
-                    // Its contents are gone (or it was always empty): there is nothing to open.
+                } else if !self.hasVisibleItems(sorted) {
+                    // Its contents are gone (or only hidden): there is nothing visible to open.
                     self.expandedFolders.remove(path)
                 }
+                if self.pendingReveal?.folder == path { self.pendingReveal?.awaitingListing = false }
                 self.rebuildRows()
+                self.applyPendingReveal()
             } catch is CancellationError {
                 guard let self else { return }
                 self.folderTasks[path] = nil
@@ -364,6 +426,7 @@ final class FileBrowserModel {
                 self.folderTasks[path] = nil
                 self.folderLoading.remove(path)
                 self.openWhenLoaded.remove(path)
+                if self.pendingReveal?.folder == path { self.pendingReveal = nil }
                 if quiet {
                     // Gone (deleted, renamed or moved meanwhile): no longer part of the tree,
                     // and no error for a folder nobody asked to open right now.
@@ -389,6 +452,32 @@ final class FileBrowserModel {
     private func refreshOpenFolders() {
         guard shownCount > 0, !expandedFolders.isEmpty else { return }
         for path in expandedFolders { loadFolderContents(path, quiet: true) }
+    }
+
+    /// Refreshes either the current directory or a subfolder (expanded or collapsed) after an
+    /// upload, drop, paste, move, or new-folder creation, revealing newly arrived items when shown.
+    func refreshAfterMutation(in dir: String, reveal names: [String] = [], forceRootReload: Bool = false) async {
+        let norm: (String) -> String = { $0.count > 1 && $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+        let targetDir = norm(dir)
+        let rootDir = norm(directory)
+        if targetDir == rootDir {
+            if !names.isEmpty { reveal(names, in: directory, awaitingListing: true) }
+            await reload(force: true)
+            return
+        }
+        if forceRootReload {
+            await reload(force: true)
+        }
+        // Subfolder inside the current view: refresh its tree listing so expanded rows update
+        // immediately and collapsed folders refresh their disclosure state.
+        cancelFolderLoad(targetDir)
+        let isExpanded = treeAvailable && expandedFolders.contains(targetDir)
+        if isExpanded, !names.isEmpty {
+            reveal(names, in: targetDir, awaitingListing: true)
+        }
+        if treeAvailable {
+            loadFolderContents(targetDir, open: isExpanded, quiet: true)
+        }
     }
 
     /// Nothing is open any more (another folder is shown). What each folder holds stays known, so
@@ -603,7 +692,10 @@ final class FileBrowserModel {
 
     /// Forgets cached listings of a host (after changes made elsewhere).
     static func invalidate(_ target: ConnectionTarget) {
-        for browser in live.allObjects where browser.target.key == target.key { browser.invalidatedBefore = cacheSerial }
+        for browser in live.allObjects where browser.target.key == target.key {
+            browser.invalidatedBefore = cacheSerial
+            browser.invalidateTreeCache()
+        }
         cache = cache.filter { !$0.key.hasPrefix(target.key + "|") }
     }
 
@@ -659,9 +751,10 @@ struct FileBrowserView: View {
     private var browser: FileBrowserModel? { external ?? own }
     @AppStorage("files.detailWidth") private var detailWidth = 300.0
     @AppStorage("files.detailHeight") private var detailHeight = 200.0
-    @State private var dropTargeted = false
+    @State private var dropTargetPath: String?
     @State private var pathText = ""
     @State private var newFolderName = ""
+    @State private var newFolderDirectory: String?
     @State private var showNewFolder = false
     @State private var renaming: RemoteFile?
     @State private var renameText = ""
@@ -687,14 +780,23 @@ struct FileBrowserView: View {
         }
         .onAppear {
             if let external {
+                external.treeEnabled = model.settings.inlineFolderTree
                 external.shown(initialPath: initialPath)
                 return
             }
-            guard own == nil else { own?.shown(); return }
+            guard own == nil else {
+                own?.treeEnabled = model.settings.inlineFolderTree
+                own?.shown()
+                return
+            }
             let b = FileBrowserModel(target: target, fs: RemoteFileSystem(executor: model.executor(for: target)))
+            b.treeEnabled = model.settings.inlineFolderTree
             own = b
             let requested = model.fileBrowserRequests.removeValue(forKey: target.key)
             b.shown(initialPath: initialPath ?? requested)
+        }
+        .onChange(of: model.settings.inlineFolderTree) { _, enabled in
+            browser?.treeEnabled = enabled
         }
         .onDisappear {
             browser?.hidden()
@@ -799,14 +901,27 @@ struct FileBrowserView: View {
             })
             .appLockCover()
         }
-        .alert("New Folder", isPresented: $showNewFolder) {
+        .alert(newFolderDirectory.flatMap { $0 != b.directory ? "New Folder in \((($0) as NSString).lastPathComponent)" : nil } ?? "New Folder",
+               isPresented: $showNewFolder) {
             TextField("Name", text: $newFolderName)
             Button("Create") {
-                let path = b.directory + "/" + newFolderName
+                let dir = newFolderDirectory ?? b.directory
+                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
                 newFolderName = ""
-                Task { try? await b.fs.makeDirectory(path); await b.load(b.directory, pushHistory: false) }
+                newFolderDirectory = nil
+                guard !name.isEmpty, !dir.isEmpty else { return }
+                let path = dir.hasSuffix("/") ? dir + name : dir + "/" + name
+                Task {
+                    do {
+                        try await b.fs.makeDirectory(path)
+                        FileBrowserModel.invalidate(target)
+                        await b.refreshAfterMutation(in: dir, reveal: [name])
+                    } catch {
+                        show("Could not create folder: \(error.localizedDescription)", isError: true)
+                    }
+                }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { newFolderDirectory = nil }
         }
         .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameText)
@@ -876,12 +991,16 @@ struct FileBrowserView: View {
                 }
                 Menu {
                     Button("Upload Files…") { pickUpload(b) }
-                    Button("New Folder…") { showNewFolder = true }
+                    Button("New Folder…") { newFolderDirectory = b.directory; showNewFolder = true }
                     Divider()
                     Button("Configure Directory Sync…") { configureSync(for: b.directory) }
                         .disabled(b.directory.isEmpty)
                     Divider()
                     Toggle("Show Hidden Files", isOn: Binding(get: { b.showHidden }, set: { v in b.showHidden = v }))
+                    Toggle("Expand Folders Inline", isOn: Binding(
+                        get: { model.settings.inlineFolderTree },
+                        set: { model.settingsStore.settings.inlineFolderTree = $0 }
+                    ))
                     if !standalone {
                         Divider()
                         OpenFilesWindowButton(target: target, path: b.directory)
@@ -941,48 +1060,44 @@ struct FileBrowserView: View {
         .onChange(of: b.directory) { _, d in pathText = d }
     }
 
-    /// The Name column: how deep the row is (an open folder's contents, indented), whether a folder
-    /// can be opened (a question mark until it has been listed once, then a chevron), its icon, its
-    /// name. A single click on the row opens the folder (`FileListKeys`).
+    /// The Name column: when inline folder tree is enabled, shows indentation and a quiet disclosure
+    /// mark (`?` until listed once, then a chevron); otherwise stays a clean flat row.
     @ViewBuilder
     private func nameCell(_ f: RemoteFile, in b: FileBrowserModel) -> some View {
-        let level = b.depth(of: f)
-        let disclosure = b.treeAvailable ? b.disclosure(of: f) : FileTreeOutline.Disclosure.none
+        let showTree = b.treeAvailable
+        let level = showTree ? b.depth(of: f) : 0
+        let disclosure = showTree ? b.disclosure(of: f) : FileTreeOutline.Disclosure.none
+        let isDropFolder = f.isDirectory && dropTargetPath == f.path && dropTargetPath != b.directory
         HStack(spacing: 6) {
-            if level > 0 { Color.clear.frame(width: CGFloat(level) * 16, height: 1) }
-            Group {
-                if f.isDirectory {
-                    switch disclosure {
-                    case .loading:
-                        ProgressView().controlSize(.mini)
-                    case .open:
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    case .closed:
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    case .unknown, .none:
+            if showTree {
+                if level > 0 { Color.clear.frame(width: CGFloat(level) * 16, height: 1) }
+                Group {
+                    if f.isDirectory {
+                        switch disclosure {
+                        case .loading:
+                            ProgressView().controlSize(.mini)
+                        case .open:
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        case .closed:
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        case .unknown:
+                            Text("?")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                        case .none:
+                            Color.clear
+                        }
+                    } else {
                         Color.clear
                     }
-                } else {
-                    Color.clear
                 }
+                .frame(width: 14, height: 16)
             }
-            .frame(width: 14, height: 16)
-            ZStack(alignment: .bottomTrailing) {
-                Image(nsImage: icon(for: f)).resizable().frame(width: 22, height: 22)
-                if f.isDirectory, disclosure == .unknown {
-                    Text("?")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 12, height: 12)
-                        .background(Circle().fill(Color.orange))
-                        .offset(x: 3, y: 3)
-                }
-            }
-            .frame(width: 22, height: 22)
+            Image(nsImage: icon(for: f)).resizable().frame(width: 22, height: 22)
             Text(f.name).lineLimit(1).foregroundStyle(f.isHidden ? .secondary : .primary)
             if f.kind == .symlink { Image(systemName: "arrow.turn.up.right").font(.caption2).foregroundStyle(.secondary) }
             if let s = b.search, let place = Self.place(of: f, below: s.folder) {
@@ -990,6 +1105,27 @@ struct FileBrowserView: View {
                     .help(f.path)
             }
         }
+        .padding(.horizontal, isDropFolder ? 4 : 0)
+        .padding(.vertical, isDropFolder ? 2 : 0)
+        .background(
+            RoundedRectangle(cornerRadius: 5)
+                .fill(isDropFolder ? Color.accentColor.opacity(0.18) : .clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .strokeBorder(isDropFolder ? Color.accentColor : .clear, lineWidth: 1.5)
+        )
+    }
+
+    /// Destination folder for context-menu actions (Paste, Move, New Folder, Upload): a single
+    /// right-clicked folder row, the enclosing expanded subfolder of nested items, or the root folder.
+    private func contextDirectory(for items: [RemoteFile], in b: FileBrowserModel) -> String {
+        if items.count == 1, let f = items.first, f.isDirectory { return f.path }
+        if !items.isEmpty, items.allSatisfy({ b.depth(of: $0) > 0 }) {
+            let parents = Set(items.map { ($0.path as NSString).deletingLastPathComponent })
+            if parents.count == 1, let parent = parents.first, !parent.isEmpty { return parent }
+        }
+        return b.directory
     }
 
     private func table(_ b: FileBrowserModel) -> some View {
@@ -1053,16 +1189,23 @@ struct FileBrowserView: View {
                     }
                 }
             }
+            let ctxDir = contextDirectory(for: items, in: b)
+            let intoSubfolder = !ctxDir.isEmpty && ctxDir != b.directory
+            let ctxName = (ctxDir as NSString).lastPathComponent
             if !items.isEmpty {
                 Button(items.count > 1 ? "Copy \(items.count) Items" : "Copy") { copyItems(items) }
                     .help("Paste them in another folder here or on another server, in a terminal, or in Finder")
             }
-            Button("Paste Here") { paste(into: b) }
+            Button(intoSubfolder ? "Paste into \(ctxName)" : "Paste Here") { paste(into: b, directory: ctxDir) }
                 .help("Files copied here or on another server, or in Finder (or an image) — nothing is replaced")
                 .disabled(!clipboardHasFiles)
             if clipboardFromThisServer {
-                Button("Move Here") { paste(into: b, move: true) }
+                Button(intoSubfolder ? "Move into \(ctxName)" : "Move Here") { paste(into: b, directory: ctxDir, move: true) }
                     .help("Moves the items copied on this server into this folder (free names, nothing replaced)")
+            }
+            if intoSubfolder {
+                Button("Upload Files to \(ctxName)…") { pickUpload(b, directory: ctxDir) }
+                Button("New Folder in \(ctxName)…") { newFolderDirectory = ctxDir; showNewFolder = true }
             }
             Button("Copy Path\(items.count > 1 ? "s" : "")") {
                 NSPasteboard.general.clearContents()
@@ -1093,23 +1236,44 @@ struct FileBrowserView: View {
         .overlay {
             if b.loading && b.files.isEmpty {
                 ProgressView()
-            } else if dropTargeted {
+            } else if let dropDir = dropTargetPath, dropDir == b.directory {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
                     .background(Color.accentColor.opacity(0.08))
                     .overlay {
-                        Label("Upload to \((b.directory as NSString).lastPathComponent)", systemImage: "arrow.up.doc")
+                        Label("Drop into \((dropDir as NSString).lastPathComponent)", systemImage: "arrow.up.doc")
                             .font(.headline).padding().glassBackground()
                     }
                     .padding(6)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let dropDir = dropTargetPath, dropDir != b.directory {
+                GlassPill {
+                    Label("Drop into \((dropDir as NSString).lastPathComponent)", systemImage: "folder.badge.plus")
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.bottom, 12)
+                .allowsHitTesting(false)
             }
         }
         // Files from Finder are uploaded; rows dragged from a file manager (this one, another tab or
         // window, another server's) are pasted like a copy — nothing is downloaded for a drag that
         // ends in the folder it began in, and on the same server they are copied there.
-        .onDrop(of: [.tetherRemoteFiles, .fileURL], isTargeted: $dropTargeted) { providers in
-            drop(providers, into: b)
-        }
+        // Dropping onto any folder row (expanded or collapsed) or onto an item inside an expanded
+        // subfolder targets that subfolder directly.
+        .onDrop(of: [.tetherRemoteFiles, .fileURL], delegate: FileBrowserDropDelegate(
+            resolveDestination: {
+                guard !b.directory.isEmpty else { return nil }
+                let row = tableController.rowIndexAtMouse()
+                let hovered = row.flatMap { b.rows.indices.contains($0) ? b.rows[$0] : nil }
+                let depth = hovered.map { b.depth(of: $0) } ?? 0
+                return FileTreeOutline.dropDestination(for: hovered, rootDirectory: b.directory, depth: depth)
+            },
+            onTargetChange: { dropTargetPath = $0 },
+            onDrop: { providers, dir in drop(providers, into: b, directory: dir) }
+        ))
         // ⌘C / ⌘V (and Edit ▸ Copy / Paste) while the file list has focus; text fields (the path,
         // a rename) keep their own copy and paste.
         .onCopyCommand {
@@ -1135,14 +1299,19 @@ struct FileBrowserView: View {
             let items = b.items(b.selection)
             if items.isEmpty { NSSound.beep() } else { copyItems(items) }
         }, paste: { paste(into: b) },
-           rowClicked: { row in
+           rowClicked: b.treeAvailable ? { row in
                guard b.rows.indices.contains(row) else { return }
                b.toggleFolder(b.rows[row])
-           },
+           } : nil,
            rowOpened: { row in
                guard b.rows.indices.contains(row) else { return }
                let f = b.rows[row]
-               if f.isDirectory || f.kind == .symlink { Task { await b.load(f.path) } } else { quickLook(f) }
+               if f.isDirectory || f.kind == .symlink {
+                   b.cancelFolderLoad(f.path)
+                   Task { await b.load(f.path) }
+               } else {
+                   quickLook(f)
+               }
            },
            find: { findHost.focusSearch() }, standalone: standalone, controller: tableController))
         .onChange(of: b.scrollRequest) { _, req in
@@ -1161,12 +1330,30 @@ struct FileBrowserView: View {
             if !items.isEmpty { deleting = items }
             return .handled
         }
-        // Finder keys: ↩ or ⌘↓ opens, ⌘↑ goes to the parent, ⌘[ / ⌘] go back and forward.
-        .onKeyPress(keys: [.return, .downArrow, .upArrow, "[", "]"]) { press in
+        // Finder keys: ↩ or ⌘↓ opens, ⌘↑ goes to the parent, ⌘[ / ⌘] go back and forward,
+        // → / ← expand or collapse inline folders when tree mode is enabled.
+        .onKeyPress(keys: [.return, .downArrow, .upArrow, .rightArrow, .leftArrow, "[", "]"]) { press in
             switch (press.key, press.modifiers) {
             case (.return, []), (.downArrow, .command):
                 guard let f = b.items(b.selection).first else { return .ignored }
-                if f.isDirectory || f.kind == .symlink { Task { await b.load(f.path) } } else { quickLook(f) }
+                if f.isDirectory || f.kind == .symlink {
+                    b.cancelFolderLoad(f.path)
+                    Task { await b.load(f.path) }
+                } else {
+                    quickLook(f)
+                }
+            case (.rightArrow, []):
+                guard b.treeAvailable, b.selection.count == 1, let f = b.items(b.selection).first, f.isDirectory else { return .ignored }
+                b.expandFolder(f)
+            case (.leftArrow, []):
+                guard b.treeAvailable, b.selection.count == 1, let f = b.items(b.selection).first else { return .ignored }
+                if f.isDirectory, b.expandedFolders.contains(f.path) {
+                    b.collapseFolder(f)
+                } else if b.selectParent(of: f) {
+                    return .handled
+                } else {
+                    return .ignored
+                }
             case (.upArrow, .command): Task { await b.load(b.parent) }
             case ("[", .command): Task { await b.back() }
             case ("]", .command): Task { await b.forward() }
@@ -1374,12 +1561,12 @@ struct FileBrowserView: View {
         }
     }
 
-    private func pickUpload(_ b: FileBrowserModel) {
+    private func pickUpload(_ b: FileBrowserModel, directory: String? = nil) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         guard panel.runModal() == .OK else { return }
-        uploadSafely(panel.urls, into: b)
+        uploadSafely(panel.urls, into: b, directory: directory)
     }
 
     // MARK: Uploads, clipboard and bulk actions
@@ -1434,17 +1621,11 @@ struct FileBrowserView: View {
                         show((from.map { "Pasted \(n) from \($0) into \(folder)" } ?? "Uploaded \(n) to \(folder)")
                              + (renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : "") + notAll, isError: missing > 0, ended: true)
                         Task {
-                            if b.directory == dir {
-                                b.reveal(arrived, in: dir, awaitingListing: true)
-                                await b.reload(force: true)
-                            }
+                            await b.refreshAfterMutation(in: dir, reveal: arrived)
                         }
                     } else {
                         Task {
-                            if b.directory == dir {
-                                if !arrived.isEmpty { b.reveal(arrived, in: dir, awaitingListing: true) }
-                                await b.reload(force: true)
-                            }
+                            await b.refreshAfterMutation(in: dir, reveal: arrived)
                         }
                         if items.contains(where: { if case .failed = $0.state { return true } else { return false } }) {
                             show("Not everything arrived in \(folder) — see Transfers\(notAll)", isError: true, ended: true)
@@ -1483,20 +1664,22 @@ struct FileBrowserView: View {
         }
     }
 
-    /// ⌘V into the folder shown: files copied on this server are copied (or moved) there on the
-    /// server; from another server they come through this Mac (the temporary copy is removed
-    /// afterwards); files from Finder or an image are uploaded. Nothing is ever replaced.
-    private func paste(into b: FileBrowserModel, move: Bool = false) {
+    /// ⌘V into the folder shown (or a chosen subfolder): files copied on this server are copied
+    /// (or moved) there on the server; from another server they come through this Mac (the temporary
+    /// copy is removed afterwards); files from Finder or an image are uploaded. Nothing is ever replaced.
+    private func paste(into b: FileBrowserModel, directory: String? = nil, move: Bool = false) {
         let pb = NSPasteboard.general
         let clip = model.pastedRemoteClip
         let local = clip == nil ? (PasteboardFiles.filesToPaste(from: pb) ?? []) : []
-        perform(FilePaste.decide(clip: clip, localFiles: local, into: target), into: b, move: move)
+        perform(FilePaste.decide(clip: clip, localFiles: local, into: target), into: b, directory: directory, move: move)
     }
 
-    /// A drop on the list: rows dragged from a file manager (Tether's own type, read before any
-    /// file is asked for, so nothing is downloaded for it), otherwise files from Finder.
-    private func drop(_ providers: [NSItemProvider], into b: FileBrowserModel) -> Bool {
-        let directory = b.directory
+    /// A drop on the list (or on a subfolder row): rows dragged from a file manager (Tether's own
+    /// type, read before any file is asked for, so nothing is downloaded for it), otherwise files
+    /// from Finder.
+    private func drop(_ providers: [NSItemProvider], into b: FileBrowserModel, directory: String? = nil) -> Bool {
+        let directory = directory ?? b.directory
+        guard !directory.isEmpty else { return false }
         let remote = providers.filter { $0.hasItemConformingToTypeIdentifier(RemoteClipboard.typeIdentifier) }
         guard remote.isEmpty else {
             let group = DispatchGroup()
@@ -1550,8 +1733,7 @@ struct FileBrowserView: View {
                     show("\(move ? "Moved" : "Pasted") \(names.count) item\(names.count == 1 ? "" : "s") into \((dir as NSString).lastPathComponent)"
                          + (renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : ""), ended: true)
                     FileBrowserModel.invalidate(target)
-                    b.reveal(names, in: dir, awaitingListing: true)
-                    await b.reload(force: true)
+                    await b.refreshAfterMutation(in: dir, reveal: names, forceRootReload: move)
                 } catch {
                     show(error.localizedDescription, isError: true)
                 }
@@ -1576,11 +1758,23 @@ struct FileBrowserView: View {
     }
 
     private func compress(_ items: [RemoteFile], _ b: FileBrowserModel) {
-        let name = (items.count == 1 ? items[0].name : (b.directory as NSString).lastPathComponent) + ".tar.gz"
+        guard !items.isEmpty else { return }
+        let parents = Set(items.map { ($0.path as NSString).deletingLastPathComponent })
+        let baseDir: String
+        let targets: [String]
+        if parents.count == 1, let parent = parents.first, !parent.isEmpty {
+            baseDir = parent
+            targets = items.map(\.name)
+        } else {
+            baseDir = b.directory
+            let prefix = baseDir.hasSuffix("/") ? baseDir : baseDir + "/"
+            targets = items.map { $0.path.hasPrefix(prefix) ? String($0.path.dropFirst(prefix.count)) : $0.name }
+        }
+        let name = (items.count == 1 ? items[0].name : (baseDir as NSString).lastPathComponent) + ".tar.gz"
         show("Compressing \(items.count) item(s)…")
         Task {
             do {
-                let path = try await b.fs.compress(items.map(\.name), in: b.directory, archiveName: name)
+                let path = try await b.fs.compress(targets, in: baseDir, archiveName: name)
                 show("Created \((path as NSString).lastPathComponent)")
                 await b.reload()
             } catch { show(error.localizedDescription, isError: true) }
@@ -1963,12 +2157,55 @@ private struct MouseNavigationButtons: NSViewRepresentable {
     }
 }
 
+/// Tracks the hovered table row during drag-and-drop so drops onto a folder row (expanded or
+/// collapsed) or onto items inside an expanded subfolder target that subfolder directly.
+private struct FileBrowserDropDelegate: DropDelegate {
+    let resolveDestination: () -> String?
+    let onTargetChange: (String?) -> Void
+    let onDrop: ([NSItemProvider], String) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.tetherRemoteFiles, .fileURL]) && resolveDestination() != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        onTargetChange(resolveDestination())
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard let dest = resolveDestination() else {
+            onTargetChange(nil)
+            return DropProposal(operation: .forbidden)
+        }
+        onTargetChange(dest)
+        return DropProposal(operation: .copy)
+    }
+
+    func dropExited(info: DropInfo) {
+        onTargetChange(nil)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let dest = resolveDestination()
+        onTargetChange(nil)
+        guard let dest else { return false }
+        let providers = info.itemProviders(for: [.tetherRemoteFiles, .fileURL])
+        return onDrop(providers, dest)
+    }
+}
+
 /// Scrolls the SwiftUI `Table`'s backing `NSTableView` smoothly to newly dropped/pasted items
 /// and focuses the table (when appropriate) so selection highlights like Finder.
 @MainActor
 final class FileTableController {
     weak var keyView: FileListKeys.KeyView?
     private var pendingScroll: Task<Void, Never>?
+
+    /// The row currently under the pointer (used for drag-and-drop subfolder targeting).
+    func rowIndexAtMouse() -> Int? {
+        guard let keyView, let window = keyView.window else { return nil }
+        return keyView.row(atScreen: NSEvent.mouseLocation, in: window)
+    }
 
     func scroll(to index: Int, range: ClosedRange<Int>, expectedCount: Int, focus: Bool) {
         pendingScroll?.cancel()
@@ -2105,30 +2342,33 @@ struct FileListKeys: NSViewRepresentable {
                     // A drag, not a click: the folder does not open under the item being dragged.
                     self.cancelPendingClick()
                 case .leftMouseDown:
-                    // The row under the press. A second press opens the row the first press was on:
-                    // the first click may have opened the folder, moving the rows below it. A single
-                    // click opens or closes the folder in the list, once it is known not to be the
-                    // start of a double click (see `commitClick`) — a click can end in a drag or in
-                    // a double click, and the list may keep the mouse up while it selects the row.
+                    // The row under the press. A click outside this table (toolbar, path bar,
+                    // terminal) clears `lastClickRow` so a double-click there can never open a row
+                    // in this file list.
                     let row = self.row(at: event, in: window)
                     self.cancelPendingClick()
-                    guard modifiers.isEmpty else { self.lastClickRow = nil; return event }
+                    guard modifiers.isEmpty, let row else {
+                        self.lastClickRow = nil
+                        return event
+                    }
                     if event.clickCount >= 2, let target = self.lastClickRow {
                         self.lastClickRow = nil
                         DispatchQueue.main.async { [weak self] in self?.rowOpened?(target) }
                         return event
                     }
-                    guard event.clickCount == 1, let row else {
-                        if event.clickCount != 1 { self.lastClickRow = nil }
+                    guard event.clickCount == 1 else {
+                        self.lastClickRow = nil
                         return event
                     }
                     self.lastClickRow = row
-                    self.pendingClickRow = row
-                    let work = DispatchWorkItem { [weak self] in self?.commitClick(row, in: window) }
-                    self.pendingClick = work
-                    // The mouse up may never come back here (the table keeps it while it selects the
-                    // row): after a moment that is still a click, do what the up would have done.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+                    if self.rowClicked != nil {
+                        self.pendingClickRow = row
+                        let work = DispatchWorkItem { [weak self] in self?.commitClick(row, in: window) }
+                        self.pendingClick = work
+                        // The mouse up may never come back here (the table keeps it while it selects
+                        // the row): after a moment, commit only if the button was released.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+                    }
                     // The click gives the list the keyboard (SwiftUI's table selects the row but can
                     // leave the keyboard with the window or the path field).
                     DispatchQueue.main.async { [weak self] in
@@ -2155,6 +2395,8 @@ struct FileListKeys: NSViewRepresentable {
         }
 
         func stopWatching() {
+            cancelPendingClick()
+            lastClickRow = nil
             if let monitor { NSEvent.removeMonitor(monitor) }
             if let clicks { NSEvent.removeMonitor(clicks) }
             monitor = nil
@@ -2197,11 +2439,13 @@ struct FileListKeys: NSViewRepresentable {
             return row >= 0 ? row : nil
         }
 
-        /// Does what the click on `row` does, if the pointer is still on that row (a click that
-        /// moved to another row is a drag and does nothing).
+        /// Does what the click on `row` does, if the pointer is still on that row and the left
+        /// mouse button is no longer held down (holding for a drag never expands a folder).
         private func commitClick(_ row: Int, in window: NSWindow) {
             pendingClick = nil
-            guard pendingClickRow == row, self.row(atScreen: NSEvent.mouseLocation, in: window) == row else { return }
+            guard pendingClickRow == row,
+                  (NSEvent.pressedMouseButtons & 1) == 0,
+                  self.row(atScreen: NSEvent.mouseLocation, in: window) == row else { return }
             pendingClickRow = nil
             rowClicked?(row)
         }
@@ -2224,7 +2468,7 @@ struct FileListKeys: NSViewRepresentable {
         }
 
         /// `point` is in screen (mouse) coordinates.
-        private func row(atScreen point: NSPoint, in window: NSWindow) -> Int? {
+        func row(atScreen point: NSPoint, in window: NSWindow) -> Int? {
             guard let table = table(in: window), let scroll = table.enclosingScrollView else { return nil }
             let inWindow = window.convertPoint(fromScreen: point)
             guard scroll.bounds.contains(scroll.convert(inWindow, from: nil)) else { return nil }

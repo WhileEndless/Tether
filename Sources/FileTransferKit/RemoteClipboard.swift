@@ -125,8 +125,15 @@ public enum FilePaste: Equatable, Sendable {
             // Compared as the server writes them (never resolved on this Mac: `~` or /private mean
             // nothing here); only a trailing slash is ignored.
             func plain(_ p: String) -> String { p.count > 1 && p.hasSuffix("/") ? String(p.dropLast()) : p }
+            let dest = plain(directory)
+            if clip.paths.contains(where: {
+                let p = plain($0)
+                return dest == p || dest.hasPrefix(p == "/" ? "/" : p + "/")
+            }) {
+                return .nothing("A folder cannot be dropped into itself.")
+            }
             let parents = Set(clip.paths.map { plain(($0 as NSString).deletingLastPathComponent) })
-            if parents == [plain(directory)] { return .nothing("Already in this folder.") }
+            if parents == [dest] { return .nothing("Already in this folder.") }
             return .onServer(clip.paths)
         }
         return .fromOtherServer(clip)

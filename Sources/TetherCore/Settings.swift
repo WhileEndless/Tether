@@ -343,6 +343,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var keepRedrawnFrames = false
     /// "Browse" in a terminal of this Mac opens its folder in Finder (off: Tether's file manager).
     public var browseLocalInFinder = true
+    /// Expand folders inline in the file browser (like a tree); off by default.
+    public var inlineFolderTree = false
     /// Tabs not renamed by hand are named after the coding agent session in them (Claude Code,
     /// Codex, opencode).
     public var tabTitleFromAgent = true
@@ -661,6 +663,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         d(.programsMayClearScrollback, &programsMayClearScrollback)
         d(.keepRedrawnFrames, &keepRedrawnFrames)
         d(.browseLocalInFinder, &browseLocalInFinder)
+        d(.inlineFolderTree, &inlineFolderTree)
         d(.tabTitleFromAgent, &tabTitleFromAgent)
         d(.rememberKeyPassphrases, &rememberKeyPassphrases)
         d(.addNewKeysToAgent, &addNewKeysToAgent)
