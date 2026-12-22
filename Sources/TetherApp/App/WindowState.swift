@@ -95,6 +95,17 @@ final class WindowState {
         present(tab.id, mode: mode)
     }
 
+    /// "Browse" a terminal's folder: resolves the shell's live working directory (asking tmux or
+    /// the shell directly rather than relying on a stale periodic poll) before opening Finder or
+    /// a file manager tab.
+    func browse(_ session: TerminalSession) {
+        let target = session.descriptor.target
+        Task {
+            let path = await model.liveDirectory(for: session)
+            browse(target, path: path)
+        }
+    }
+
     /// "Browse" a terminal's folder: on this Mac in Finder (Settings ▸ General ▸ Tabs & Windows ▸
     /// Browse folders of this Mac in Finder), elsewhere in a file manager tab.
     func browse(_ target: ConnectionTarget, path: String? = nil) {

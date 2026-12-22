@@ -79,13 +79,20 @@ struct TetherCommands: Commands {
                 .shortcut(.newWindow)
             Divider()
             Button("Browse Files Here") {
-                if let t = active?.descriptor.target ?? window?.inspectedTarget { window?.browse(t, path: active?.currentDirectory) }
+                if let active { window?.browse(active) }
+                else if let t = window?.inspectedTarget { window?.browse(t, path: nil) }
             }
             .shortcut(.browseHere)
             .disabled(window?.inspectedTarget == nil)
             Button("Open File Manager Window") {
-                if let t = active?.descriptor.target ?? window?.inspectedTarget {
-                    openWindow(id: "files", value: FilesRequest(target: t, path: active?.currentDirectory))
+                if let active {
+                    let target = active.descriptor.target
+                    Task {
+                        let path = await model.liveDirectory(for: active)
+                        openWindow(id: "files", value: FilesRequest(target: target, path: path))
+                    }
+                } else if let t = window?.inspectedTarget {
+                    openWindow(id: "files", value: FilesRequest(target: t, path: nil))
                 }
             }
             .shortcut(.filesWindow)

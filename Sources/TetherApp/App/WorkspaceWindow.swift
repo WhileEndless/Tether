@@ -236,7 +236,7 @@ struct WorkspaceToolbar: ToolbarContent {
 
             Button {
                 guard let session = state.session else { return }
-                state.browse(session.descriptor.target, path: session.currentDirectory)
+                state.browse(session)
             } label: {
                 Label("Browse Files Here", systemImage: "folder")
             }

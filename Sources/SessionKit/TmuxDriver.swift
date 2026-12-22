@@ -262,6 +262,7 @@ final class TmuxDriver {
                 let full = firstTime && terminalIsEmpty && !info.alternateScreen
                 send(TmuxCommands.capturePane(pane: info.paneID, historyLines: full ? historyLines : 0, join: full),
                      expect: .capture(info: info, fullHistory: full))
+                if switched { requestActivity() }
             } else {
                 flushBuffered()
                 markReady()

@@ -425,7 +425,7 @@ struct SessionFooter: View {
             // The terminal's folder, one click from a file manager there (⌘E). A real button, so it
             // reads as one and is never squeezed away by the labels beside it.
             Button {
-                state.browse(session.descriptor.target, path: session.currentDirectory)
+                state.browse(session)
             } label: {
                 Label(session.currentDirectory.map(folderName).map { "Browse \($0)" } ?? "Browse Files",
                       systemImage: "folder")

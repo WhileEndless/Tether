@@ -311,6 +311,38 @@ exit 1
         return .unknown("The terminal's current folder could not be told (the shell does not report it).")
     }
 
+    /// Resolves the terminal's working directory live for "Browse Files Here" (⌘E) and "Open File
+    /// Manager Window" (⌥⌘O): asks tmux directly, probes the shell PID on plain POSIX shells
+    /// (falling back to the shell's own CWD when a root foreground process cannot be inspected), and
+    /// falls back to the last reported directory when offline or on Windows.
+    func liveDirectory(for session: TerminalSession) async -> String? {
+        if session.phase.isOnline, !session.platform.isWindows {
+            if session.persistence == .tmux {
+                if let dir = await session.workingDirectory(), dir.hasPrefix("/") { return dir }
+            }
+            if session.persistence == .plain, case .posix(let pid)? = await session.shellAnchor() {
+                let script = #"""
+p="$1"
+t=$(ps -o tpgid= -p "$p" 2>/dev/null | tr -d ' ')
+case "$t" in ''|-*|0) t="$p" ;; esac
+d=$(readlink "/proc/$t/cwd" 2>/dev/null) || d=$(lsof -a -d cwd -p "$t" -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)
+if [ -z "$d" ] && [ "$t" != "$p" ]; then
+  d=$(readlink "/proc/$p/cwd" 2>/dev/null) || d=$(lsof -a -d cwd -p "$p" -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)
+fi
+if [ -n "$d" ] && [ -d "$d" ]; then printf '%s\n' "$d"; exit 0; fi
+exit 1
+"""#
+                let r = await executor(for: session.descriptor.target).run(script: script, arguments: [String(pid)], timeout: 3, purpose: "files")
+                let out = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                if r.status == 0, out.hasPrefix("/") {
+                    if session.reportedDirectory != out { session.reportedDirectory = out }
+                    return out
+                }
+            }
+        }
+        return session.currentDirectory
+    }
+
     /// Programs that work on another machine: their folder is not where uploads to this host go.
     static func connectsElsewhere(_ command: String) -> Bool {
         ["ssh", "mosh-client", "mosh", "telnet", "docker", "kubectl", "podman", "lxc", "incus"].contains(command)

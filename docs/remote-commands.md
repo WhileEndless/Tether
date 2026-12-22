@@ -274,6 +274,10 @@ could run in, and their command line could take a script's lines as its own comm
     above it can be looked into). For a folder remembered from before, or the one shown being
     deleted, a short loop of `dirname` and `cd` finds the nearest folder that is there (the home
     folder if none is; `Split-Path` and `Test-Path` on Windows) — it only reads.
+  - *Browse Files Here* (⌘E) and *Open File Manager Window* (⌥⌘O) resolve the terminal's live
+    working directory first: in tmux via `#{pane_current_path}`, and in plain POSIX shells via a
+    short read-only check (`ps -o tpgid=`, `readlink /proc/<pid>/cwd`, or `lsof -a -d cwd`) falling
+    back to the shell's own PID or the last OSC 7 report — nothing is written.
   - When *Expand folders inline in the file browser* is enabled (Settings ▸ General; off by default),
     a folder opened in the list (one click or →) is listed once, read-only, with the same
     `find`/`stat` or `ls` (PowerShell on Windows) as the folder shown; its contents appear below it,

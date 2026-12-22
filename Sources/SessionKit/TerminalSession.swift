@@ -455,12 +455,26 @@ public final class TerminalSession: Identifiable {
     @ObservationIgnored private var latencyStore = LatencyStats()
     @ObservationIgnored private var latencyPublishedAt = Date.distantPast
     /// Last directory reported by the shell (tmux pane path or OSC 7).
+    /// Prefers a newer OSC 7 update while a shell is in front so `cd` reflects at once before the
+    /// next tmux poll; ignores OSC 7 while another program (e.g. inner `ssh`) is in front.
     public var currentDirectory: String? {
-        if let p = activity?.path, !p.isEmpty { return p }
-        return reportedDirectory
+        let tmuxPath = activity?.path.isEmpty == false ? activity?.path : nil
+        let oscPath = reportedDirectory?.isEmpty == false ? reportedDirectory : nil
+        if let oscPath, let tmuxPath {
+            let shellInFront = activity.map { Self.isShell($0.command) } ?? true
+            if shellInFront, reportedDirectoryUpdatedAt > activityPathUpdatedAt { return oscPath }
+            return tmuxPath
+        }
+        return tmuxPath ?? oscPath
     }
     /// Directory reported through OSC 7 by shells that support it.
-    public var reportedDirectory: String?
+    public var reportedDirectory: String? {
+        didSet {
+            reportedDirectoryUpdatedAt = reportedDirectory == nil ? 0 : ProcessInfo.processInfo.systemUptime
+        }
+    }
+    @ObservationIgnored private var activityPathUpdatedAt: TimeInterval = 0
+    @ObservationIgnored private var reportedDirectoryUpdatedAt: TimeInterval = 0
     /// Last error text from ssh, useful while waiting.
     public private(set) var lastError: String?
     /// Whether the session has been online at least once.
@@ -1011,6 +1025,7 @@ exit 1
     @ObservationIgnored private var titleFilter = TitleSequenceFilter()
     @ObservationIgnored private var activityTask: Task<Void, Never>?
     @ObservationIgnored private var activityNap: Task<Void, Never>?
+    @ObservationIgnored private var activityWake: Task<Void, Never>?
     @ObservationIgnored private var activityInterval: Double = 2
 
     public init(descriptor: SessionDescriptor, configuration: @escaping () -> SessionConfiguration) {
@@ -1065,8 +1080,13 @@ exit 1
     /// The shell's working directory now: asked from tmux (the pane's current path) when it can
     /// tell, otherwise the last one the shell reported (OSC 7). nil when unknown.
     public func workingDirectory() async -> String? {
-        if persistence == .tmux, phase.isOnline, let path = await tmuxQuery("#{pane_current_path}"), !path.isEmpty {
-            return path
+        if persistence == .tmux, phase.isOnline,
+           let raw = await tmuxQuery("#{pane_current_path}")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            let cmd = activity?.command ?? ""
+            if activity?.path != raw { activity = (cmd, raw) }
+            activityPathUpdatedAt = ProcessInfo.processInfo.systemUptime
+            return raw
         }
         return currentDirectory
     }
@@ -1199,9 +1219,10 @@ exit 1
             passwordPrompt = nil
             promptDetector.reset()
         }
-        // Wake a backed-off idle activity poll when the user submits a command so tab titles update fast.
-        if activityInterval > 2.5, bytes.contains(0x0d) || bytes.contains(0x0a) {
-            activityNap?.cancel()
+        // Refresh tmux activity shortly after the user submits a command (giving `cd` a moment to
+        // complete) so tab titles and Browse Files Here stay up to date without waiting 2-10 s.
+        if tmux != nil, bytes.contains(0x0d) || bytes.contains(0x0a) {
+            wakeActivitySoon()
         }
         switch phase {
         case .online:
@@ -1993,6 +2014,7 @@ exit 1
             startPlainLogin(attachOnly: attachOnly, options: options, windows: true)
             return
         }
+        if !attachOnly { reportedDirectory = nil }
         let mode: PersistenceMode
         switch persistence {
         case .tmux: mode = .tmux
@@ -2338,6 +2360,7 @@ exit 1
             driver.onExit = { [weak self] reason in self?.tmuxExitReason = .some(reason) }
             driver.onActivity = { [weak self] command, path, rtt in
                 guard let self else { return }
+                self.activityPathUpdatedAt = ProcessInfo.processInfo.systemUptime
                 if self.activity?.command != command || self.activity?.path != path {
                     self.activity = (command, path)
                 }
@@ -2748,9 +2771,21 @@ exit 1
     /// display going to sleep, the minutes before the Mac sleeps), and a check that runs late finds
     /// an old question "unanswered" while the answer is still waiting to be read. A late check only
     /// starts the clock again, and a tab is let go only when two checks in a row find it silent.
+    private func wakeActivitySoon() {
+        activityWake?.cancel()
+        activityWake = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            self.activityWake = nil
+            self.activityNap?.cancel()
+        }
+    }
+
     private func startActivityPolling() {
         activityTask?.cancel()
         activityNap?.cancel()
+        activityWake?.cancel()
+        activityWake = nil
         let timeout = configurationProvider().stallTimeout
         activityTask = Task { [weak self] in
             var lastCheck = ProcessInfo.processInfo.systemUptime
@@ -2866,6 +2901,8 @@ exit 1
         activityTask?.cancel()
         activityNap?.cancel()
         activityNap = nil
+        activityWake?.cancel()
+        activityWake = nil
         intentionalStop = true
         process?.terminate()
         process = nil

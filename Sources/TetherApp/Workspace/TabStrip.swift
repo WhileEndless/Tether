@@ -602,7 +602,7 @@ private struct TabChip: View {
                 Button("Disconnect & Move to Background") { state.disconnectToBackground(session) }
             }
             Button("Browse Files Here") {
-                state.browse(session.descriptor.target, path: session.currentDirectory)
+                state.browse(session)
             }
             Button("Search in Session…") {
                 model.searchPreset = SearchPreset(host: nil, session: session.id)

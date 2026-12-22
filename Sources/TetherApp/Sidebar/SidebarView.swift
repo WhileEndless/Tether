@@ -1373,7 +1373,7 @@ struct SessionContextMenu: View {
                 if let source { model.workspaces.closeIfEmpty(source) }
             }
         }
-        Button("Browse Files Here") { state.browse(session.descriptor.target, path: session.currentDirectory) }
+        Button("Browse Files Here") { state.browse(session) }
         SearchInSessionButton(session: session)
         Button("Rename…") { state.renamingSession = session }
         Menu("Color") {
