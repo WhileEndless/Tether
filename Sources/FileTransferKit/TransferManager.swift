@@ -198,8 +198,9 @@ public final class TransferItem: Identifiable {
 
     func checkDestinationAfterDisconnect() {
         guard direction == .upload, !target.isLocal, case .failed(let reason) = state,
+              !reason.hasPrefix("Incomplete upload:"),
               TransferFailure.waitsForConnection(reason),
-              stage == .finishing || stage == .movingIntoPlace || stage == .removingTemporary || progress >= 1 else { return }
+              stage == .finishing || stage == .movingIntoPlace || stage == .removingTemporary || (stage == nil && progress >= 1) else { return }
         destinationNeedsChecking = true
         state = .failed("The connection ended before the destination confirmed the upload. Check the files on \(target.displayName) before starting another upload.")
     }
@@ -524,11 +525,16 @@ public final class TransferManager {
         }
         var remaining = remoteNames.count
         var made: [TransferItem] = []
+        let singleExpectedBytes: Int64? = remoteNames.count == 1 && fileCount == 1 ? totalBytes : nil
         for (remote, local) in zip(remoteNames, localNames) {
             let item = download(TransferItem.join(remoteDirectory, remote), to: localDirectory.appendingPathComponent(local),
                                 target: target) { _ in
                 remaining -= 1
                 if remaining == 0 { completion?(made) }
+            }
+            if let singleExpectedBytes {
+                item.totalBytes = singleExpectedBytes
+                item.fileCount = 1
             }
             made.append(item)
         }
@@ -596,16 +602,22 @@ public final class TransferManager {
                 report(DownloadOutcome(arrived: arrived, failed: missing, message: message))
             }
             if parents.count == 1, let parent = parents.first {
+                let singleFileBytes: Int64? = items.count == 1 && items[0].kind == .file ? items[0].size : size.bytes
                 self.downloadGroup(items.map(\.name), from: parent, to: local, as: names, target: target,
-                                   fileCount: size.files, totalBytes: size.bytes, completion: finish)
+                                   fileCount: size.files, totalBytes: singleFileBytes, completion: finish)
             } else {
                 var made: [TransferItem] = []
                 var remaining = items.count
                 for (f, name) in zip(items, names) {
-                    made.append(self.download(f.path, to: local.appendingPathComponent(name), target: target) { _ in
+                    let item = self.download(f.path, to: local.appendingPathComponent(name), target: target) { _ in
                         remaining -= 1
                         if remaining == 0 { finish(made) }
-                    })
+                    }
+                    if f.kind == .file {
+                        item.totalBytes = f.size
+                        item.fileCount = 1
+                    }
+                    made.append(item)
                 }
             }
         }
@@ -1107,7 +1119,9 @@ public final class TransferManager {
         }
         // An upload: its name is checked right before the copy (it waited in the queue, and scp
         // would replace a file that took it meanwhile); the next free one is used when it is taken.
-        // A partial copy is removed after a failure — it is then this copy's own.
+        // Single regular files on POSIX servers upload to a hidden `.tether-upload-…` file first,
+        // verify the exact byte count on the server, and only then move atomically into place — so
+        // an interrupted or truncated scp never leaves a partial file under the final name.
         if item.direction == .upload, let name = item.remoteName {
             starting.insert(item.id)
             let fs = RemoteFileSystem(executor: RemoteExecutor(target: item.target, options: options))
@@ -1116,37 +1130,64 @@ public final class TransferManager {
                 let checked: Result<String, Error>
                 do { checked = .success(try await self.freeRemoteNames([name], in: item.remotePath, fs: fs, for: item)[0]) }
                 catch { checked = .failure(error) }
-                self.starting.remove(item.id)
-                guard item.state == .running else { done(); return }
+                guard item.state == .running else { self.starting.remove(item.id); done(); return }
                 switch checked {
                 case .failure(let error):
+                    self.starting.remove(item.id)
                     item.state = .failed("Could not check the name on the server, so nothing was sent: \(error.localizedDescription)")
                     item.finishedAt = Date()
                     done()
                 case .success(let free):
+                    let platform = item.target.isLocal ? RemotePlatform.posix : await fs.executor.resolvedPlatform()
+                    self.starting.remove(item.id)
+                    guard item.state == .running else { done(); return }
                     if free != name {
                         item.remoteName = free
                         item.entries = [TransferEntry(from: item.localURL.path, to: item.uploadedPath, renamed: true)]
                     }
                     self.reserve(item)
-                    let path = item.uploadedPath
+                    let finalPath = item.uploadedPath
                     if item.target.isLocal {
-                        let clean: () -> Void = { LocalFiles.discard(URL(fileURLWithPath: path)) }
+                        let clean: () -> Void = { LocalFiles.discard(URL(fileURLWithPath: finalPath)) }
                         self.launchScp(item, options: options, device: device, channel: channel, cleanUp: clean, quitCleanUp: clean, done: done)
+                    } else if !device, !platform.isWindows, let expectedBytes = Self.regularFileSize(item.localURL) {
+                        let target = item.target
+                        let tempName = ".tether-upload-" + item.id.uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+                        let tempPath = TransferItem.join(item.remotePath, tempName)
+                        item.totalBytes = expectedBytes
+                        item.stage = .streaming
+                        self.launchScp(item, options: options, device: device, channel: channel,
+                                       uploadDestination: tempPath,
+                                       alwaysCleanUp: true,
+                                       finalize: {
+                                           try await fs.finalizeUploadedFile(tempPath, to: finalPath, expectedBytes: expectedBytes)
+                                       },
+                                       cleanUp: { [weak self] in
+                                           let removal = UUID(), key = Self.remoteKey(target, finalPath)
+                                           self?.beingRemoved[removal] = [key]
+                                           self?.removals[key] = Task { @MainActor [weak self] in
+                                               await Self.removeWhenReachable(tempPath, fs: fs, host: target.key)
+                                               self?.beingRemoved[removal] = nil
+                                               self?.removals[key] = nil
+                                           }
+                                       },
+                                       quitCleanUp: { Self.detachedRemoteScript(#"[ -n "$1" ] && [ "$1" != / ] && rm -f -- "$1""#,
+                                                                                arguments: [tempPath], target: target, options: options) },
+                                       done: done)
                     } else {
                         let target = item.target
                         self.launchScp(item, options: options, device: device, channel: channel,
                                        cleanUp: { [weak self] in
-                                           let removal = UUID(), key = Self.remoteKey(target, path)
+                                           let removal = UUID(), key = Self.remoteKey(target, finalPath)
                                            self?.beingRemoved[removal] = [key]
                                            self?.removals[key] = Task { @MainActor [weak self] in
-                                               await Self.removeWhenReachable(path, fs: fs, host: target.key)
+                                               await Self.removeWhenReachable(finalPath, fs: fs, host: target.key)
                                                self?.beingRemoved[removal] = nil
                                                self?.removals[key] = nil
                                            }
                                        },
                                        quitCleanUp: { Self.detachedRemoteScript(#"[ -n "$1" ] && [ "$1" != / ] && rm -rf -- "$1""#,
-                                                                                arguments: [path], target: target, options: options) },
+                                                                                arguments: [finalPath], target: target, options: options) },
                                        done: done)
                     }
                 }
@@ -1277,7 +1318,16 @@ public final class TransferManager {
         pump()
     }
 
+    /// Byte size when `url` resolves to a regular file (following a top-level symlink, as scp does).
+    nonisolated static func regularFileSize(_ url: URL) -> Int64? {
+        var info = stat()
+        guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Int64(info.st_size)
+    }
+
     private func launchScp(_ item: TransferItem, options: SSHOptions, device: Bool, channel: RemoteChannel,
+                           uploadDestination: String? = nil, alwaysCleanUp: Bool = false,
+                           finalize: (@MainActor () async throws -> Void)? = nil,
                            cleanUp: @escaping () -> Void, quitCleanUp: @escaping () -> Void, done: @escaping @MainActor () -> Void) {
         guard item.state == .running, !quitting else { done(); return }
         // A cleanup removes only what this transfer reserved (no other transfer can have chosen it).
@@ -1298,18 +1348,20 @@ public final class TransferManager {
             args = scpOptions + ["-r", "-p"]
             switch item.direction {
             case .upload:
-                args += ["--", item.localURL.path, "\(host):\(item.remoteName == nil ? item.remotePath : item.uploadedPath)"]
+                let remoteDest = uploadDestination ?? (item.remoteName == nil ? item.remotePath : item.uploadedPath)
+                args += ["--", item.localURL.path, "\(host):\(remoteDest)"]
             case .download:
                 args += ["--", "\(host):\(item.remotePath)", item.localURL.path]
             }
         }
         // A local cp prints no progress, so nothing could tell a stall from a large file.
-        // On a server, what a failed copy left is removed only when the copy had begun: before
-        // that (still signing in, refused) it wrote nothing, and the name may be someone else's by now.
+        // On a server, an unstaged partial copy is removed only when the copy had begun; a hidden
+        // temporary file created exclusively for this transfer (`alwaysCleanUp`) is always removed.
         weak var made: ScpJob?
         let job = ScpJob(item: item, timeouts: timeouts, watch: !item.target.isLocal,
-                         cleanUp: { if owns(), item.direction == .download || made?.hasMoved == true { cleanUp() } },
-                         quitCleanUp: { if owns(), item.direction == .download || made?.hasMoved == true { quitCleanUp() } }) { _ in
+                         finalize: finalize,
+                         cleanUp: { if owns(), alwaysCleanUp || item.direction == .download || made?.hasMoved == true { cleanUp() } },
+                         quitCleanUp: { if owns(), alwaysCleanUp || item.direction == .download || made?.hasMoved == true { quitCleanUp() } }) { _ in
             done()
         }
         made = job
@@ -1380,7 +1432,7 @@ public final class TransferManager {
     /// on a Windows host is left as it is when Tether quits (it is removed when the copy fails or is
     /// cancelled while Tether runs, through `RemoteFileSystem.delete`, which has a PowerShell variant).
     static func detachedRemoteScript(_ script: String, arguments: [String], target: ConnectionTarget, options: SSHOptions) {
-        if !target.isLocal, PlatformCache.shared.cached(target.key)?.isWindows != false { return }
+        if !target.isLocal, PlatformCache.shared.cached(target.key)?.isWindows == true { return }
         RemoteChannel.detached(script, arguments: arguments, target: target, options: options)
     }
 }
@@ -1416,12 +1468,14 @@ final class ScpJob: TransferJob {
     private let item: TransferItem
     private let timeouts: TransferTimeouts
     private let watch: Bool
+    private let finalize: (@MainActor () async throws -> Void)?
     private let cleanUp: @MainActor () -> Void
     private let quitCleanUp: @MainActor () -> Void
     private var process: LocalProcess?
     private var bridge: ScpBridge?
     private var pid: pid_t = 0
     private var output = ""
+    private var progressBuffer = ""
     private var cancelled = false
     private var stalled = false
     /// The process ended (it is reaped: its pid must not be signalled any more).
@@ -1429,6 +1483,9 @@ final class ScpJob: TransferJob {
     /// Seen ending with status 0 before its end was handled (while quitting).
     private var exitedCleanly = false
     private var finished = false
+    private var finalizing = false
+    private var finalizeTask: Task<Void, Never>?
+    private var reapRetries = 0
     private var lastProgress = ""
     private var lastUIUpdate: TimeInterval = 0
     private var watchdog: StallWatchdog?
@@ -1439,11 +1496,13 @@ final class ScpJob: TransferJob {
     private let onFinish: (ScpJob) -> Void
 
     init(item: TransferItem, timeouts: TransferTimeouts = TransferTimeouts(), watch: Bool = true,
+         finalize: (@MainActor () async throws -> Void)? = nil,
          cleanUp: @escaping @MainActor () -> Void = {}, quitCleanUp: @escaping @MainActor () -> Void = {},
          onFinish: @escaping (ScpJob) -> Void) {
         self.item = item
         self.timeouts = timeouts
         self.watch = watch
+        self.finalize = finalize
         self.cleanUp = cleanUp
         self.quitCleanUp = quitCleanUp
         self.onFinish = onFinish
@@ -1481,6 +1540,7 @@ final class ScpJob: TransferJob {
     func cancel() {
         guard !finished else { return }
         cancelled = true
+        finalizeTask?.cancel()
         stop()
     }
 
@@ -1510,6 +1570,7 @@ final class ScpJob: TransferJob {
 
     func signalForQuit(_ sig: Int32) {
         cancelled = true
+        finalizeTask?.cancel()
         watchdog?.stop()
         signal(sig)
     }
@@ -1533,7 +1594,8 @@ final class ScpJob: TransferJob {
     func cleanUpForQuit() {
         guard !finished else { return }
         finished = true
-        if exitedCleanly {
+        finalizeTask?.cancel()
+        if exitedCleanly && finalize == nil {
             // It had finished the copy just before: kept.
             item.progress = 1
             item.finishedAt = Date()
@@ -1552,10 +1614,16 @@ final class ScpJob: TransferJob {
         let text = String(decoding: bytes, as: UTF8.self)
         output += text
         if output.count > 8192 { output = String(output.suffix(4096)) }
-        // Progress lines are separated by carriage returns.
-        guard let line = text.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).last(where: { $0.contains("%") }) else { return }
+        // Buffer partial PTY chunks so progress lines split across reads are still parsed.
+        progressBuffer += text
+        if progressBuffer.count > 4096 { progressBuffer = String(progressBuffer.suffix(2048)) }
+        let parts = progressBuffer.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\r" || $0 == "\n" })
+        let endsLine = progressBuffer.last == "\r" || progressBuffer.last == "\n"
+        progressBuffer = endsLine ? "" : String(parts.last ?? "")
+        guard let line = parts.last(where: { $0.contains("%") }) else { return }
         let fields = line.split(separator: " ", omittingEmptySubsequences: true)
-        if let pctIndex = fields.firstIndex(where: { $0.hasSuffix("%") }), let pct = Double(fields[pctIndex].dropLast()) {
+        if let pctIndex = fields.lastIndex(where: { $0.hasSuffix("%") && Double($0.dropLast()).map({ $0 >= 0 && $0 <= 100 }) == true }),
+           let pct = Double(fields[pctIndex].dropLast()) {
             let file = fields[..<pctIndex].joined(separator: " ")
             let moved = fields.count > pctIndex + 1 ? String(fields[pctIndex + 1]) : ""
             let progress = "\(file)|\(pct)|\(moved)"
@@ -1572,7 +1640,8 @@ final class ScpJob: TransferJob {
             let now = ProcessInfo.processInfo.systemUptime
             guard changedFile || pct >= 100 || now - lastUIUpdate >= 0.15 else { return }
             lastUIUpdate = now
-            let newProgress = pct / 100
+            // Staged uploads verify size and rename on the server after scp exits: cap at 99% until confirmed.
+            let newProgress = finalize != nil ? min(pct / 100, 0.99) : pct / 100
             if item.progress != newProgress { item.progress = newProgress }
             if changedFile { item.currentFile = file }
             if fields.count > pctIndex + 1, item.transferred != moved { item.transferred = moved }
@@ -1588,27 +1657,90 @@ final class ScpJob: TransferJob {
     }
 
     fileprivate func terminated(_ status: Int32?) {
+        guard !finished, !finalizing else { process = nil; return }
+        // Guard against SwiftTerm's LocalProcess calling `waitpid(pid, &n, WNOHANG)` when NOTE_EXIT
+        // fires slightly before the child is zombie-reapable (leaving `n == 0` on a failed child).
+        var effectiveStatus = status
+        if status == 0, pid > 0, !exited {
+            var reaped: Int32 = 0
+            let r = waitpid(pid, &reaped, WNOHANG)
+            if r == pid {
+                effectiveStatus = reaped
+            } else if r == 0, reapRetries < 20 {
+                reapRetries += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    MainActor.assumeIsolated { self?.terminated(status) }
+                }
+                return
+            } else if r == 0 {
+                effectiveStatus = nil
+            }
+        }
         exited = true
-        guard !finished else { process = nil; return }
         // scp failed without a word yet: its last words (what tells a lost connection from a refusal)
         // come through the terminal separately from its end, and on a busy Mac can come after it.
         // They are waited for a moment before the failure is judged — with the terminal kept open
         // meanwhile (letting go of it closes its reading, and what was still unread is lost).
-        if status != 0, !cancelled, !stalled, !waitedForLastWords, !Self.saysSomething(output) {
+        if effectiveStatus != 0, !cancelled, !stalled, !waitedForLastWords, !Self.saysSomething(output) {
             waitedForLastWords = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                MainActor.assumeIsolated { self?.terminated(status) }
+                MainActor.assumeIsolated { self?.terminated(effectiveStatus) }
             }
             return
         }
         process = nil
-        finished = true
         watchdog?.stop()
+        if effectiveStatus == 0 && !stalled, let finalize {
+            // Verify exact remote byte size and atomically move the staged temp file into place.
+            finalizing = true
+            item.stage = .movingIntoPlace
+            finalizeTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.finalizeTask = nil }
+                do {
+                    try await finalize()
+                    guard !self.finished else { return }
+                    self.finished = true
+                    self.item.stage = nil
+                    self.item.progress = 1
+                    self.item.finishedAt = Date()
+                    self.item.state = .completed
+                    self.succeeded = true
+                } catch is CancellationError {
+                    guard !self.finished else { return }
+                    self.finished = true
+                    self.item.stage = nil
+                    self.item.finishedAt = Date()
+                    self.item.state = .cancelled
+                    self.cleanUp()
+                } catch {
+                    guard !self.finished else { return }
+                    self.finished = true
+                    self.item.finishedAt = Date()
+                    if self.cancelled {
+                        self.item.state = .cancelled
+                    } else {
+                        self.item.state = .failed(TransferFailure.message(error.localizedDescription,
+                                                                          host: self.item.target.displayName,
+                                                                          fallback: error.localizedDescription))
+                        self.item.checkDestinationAfterDisconnect()
+                    }
+                    self.item.stage = nil
+                    if !self.item.destinationNeedsChecking { self.cleanUp() }
+                }
+                self.onFinish(self)
+            }
+            return
+        }
+        finished = true
         item.finishedAt = Date()
-        if status == 0 && !stalled, item.direction == .download, !LocalFiles.exists(item.localURL.path) {
+        if effectiveStatus == 0 && !stalled, item.direction == .download, !LocalFiles.exists(item.localURL.path) {
             // scp said nothing went wrong, but nothing is there: never reported as done.
             item.state = .failed("The copy ended without an error, but nothing arrived at \(item.localURL.path).")
-        } else if status == 0 && !stalled {
+        } else if effectiveStatus == 0 && !stalled, item.direction == .download, item.fileCount == 1,
+                  let expected = item.totalBytes, let actual = TransferManager.regularFileSize(item.localURL), actual != expected {
+            item.state = .failed("Incomplete download: received \(actual) of \(expected) bytes.")
+        } else if effectiveStatus == 0 && !stalled {
             // Complete, also when a cancel came too late: what arrived is kept.
             item.progress = 1
             item.state = .completed
@@ -1622,9 +1754,10 @@ final class ScpJob: TransferJob {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.contains("%") }
             item.state = .failed(TransferFailure.message(lines.suffix(3).joined(separator: "\n"), host: item.target.displayName,
-                                                         fallback: Self.describe(status)))
+                                                         fallback: Self.describe(effectiveStatus)))
         }
         item.checkDestinationAfterDisconnect()
+        item.stage = nil
         if !succeeded && !item.destinationNeedsChecking { cleanUp() }
         onFinish(self)
     }

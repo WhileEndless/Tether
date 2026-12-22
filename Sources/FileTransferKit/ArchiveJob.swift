@@ -883,6 +883,7 @@ enum TransferFailure {
     static func waitsForConnection(_ message: String) -> Bool {
         isConnectionFailure(message) || waitsForUser(message) || message.contains("refused one more session")
             || message.hasPrefix("The jump host could not reach")
+            || message.hasPrefix("Incomplete upload:") || message.hasPrefix("Incomplete download:")
             || SSHFailure.isNetwork(message) || SSHFailure.isUnreachable(message)
             || message.contains(SSHFailure.networkChangedDuringSignIn)
     }

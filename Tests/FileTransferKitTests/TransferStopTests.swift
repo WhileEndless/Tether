@@ -536,4 +536,37 @@ import SSHTransport
         #expect(!contents(dir).contains("big"))
         #expect(await waitUntil(5) { self.contents(dir) == ["keep.txt"] })
     }
+
+    /// A single-file scp upload that silently truncates (exiting 0 after writing only part of the
+    /// file, e.g. 23 bytes of 70) is rejected by remote byte-size verification, removes the
+    /// temporary file, never leaves a partial file under the final name, and retries until the full
+    /// file arrives intact.
+    @Test func truncatedScpUploadIsRejectedAndRetriedUntilComplete() async throws {
+        let count = root.appendingPathComponent("trunc-tries")
+        let scp = try shim("truncating-scp", """
+        for a; do prev=$last; last=$a; done
+        dest=${last#*:}
+        n=$(cat "\(count.path)" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "\(count.path)"
+        if [ $n -eq 1 ]; then
+          head -c 23 "$prev" > "$dest"
+          printf 'big.bin  100%%   23B   1.0MB/s   00:00\\r'
+          exit 0
+        fi
+        cp "$prev" "$dest"
+        """)
+        let m = try manager(scp: scp, timeouts: TransferTimeouts())
+        let src = root.appendingPathComponent("trunc-src"), dest = root.appendingPathComponent("trunc-dest")
+        try write("big.bin", bytes: 70, in: src)
+        try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+        _ = m.upload(src.appendingPathComponent("big.bin"), to: dest.path, target: target)
+        let done = await waitUntil(40) {
+            HostLinks.post(.signedIn(target.key))
+            return m.items.first?.state == .completed
+        }
+        #expect(done, "states=\(m.items.map(\.state))")
+        let tries = (try? String(contentsOf: count, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(tries == "2", "expected 1 truncated attempt + 1 full retry, got \(tries ?? "nil")")
+        #expect(contents(dest) == ["big.bin"], "no leftover temp or partial files: \(contents(dest))")
+        #expect((try? Data(contentsOf: dest.appendingPathComponent("big.bin")))?.count == 70)
+    }
 }

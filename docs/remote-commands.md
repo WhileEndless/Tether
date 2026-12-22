@@ -315,9 +315,14 @@ could run in, and their command line could take a script's lines as its own comm
   (`@@stage` lines on its error output), which also lets it notice that Tether went away and stop;
   a destination folder it made is removed again (`rmdir`, only when empty) if nothing arrived). They write only the
   files you transfer. Right before each upload its name is checked to be still free (a short `sh`
-  script; the next free `name-1.ext` is used when it was taken). When such an upload fails, stalls or
-  is cancelled, the partial file it made is removed (`rm -rf -- <that path>`, `Remove-Item` on
-  Windows). A packed upload unpacks into a hidden `.tether-transfer-…` folder that its script removes
+  script; the next free `name-1.ext` is used when it was taken). Single regular files uploaded via
+  `scp` to POSIX servers are written to a hidden `.tether-upload-…` temporary file beside the
+  destination first; once `scp` finishes, a short `sh` script (`stat`/`wc -c`) verifies the exact
+  byte count matches the local file before moving it into place (`ln` + `rm`, falling back to `mv`
+  only while the destination name is still free — never overwriting). On a size mismatch, failure,
+  stall or cancellation, that temporary file is removed (`rm -f -- <that path>`) and the final name
+  is never left half written; for directories or Windows hosts, a partial file is removed with
+  `rm -rf -- <that path>` (`Remove-Item` on Windows). A packed upload unpacks into a hidden `.tether-transfer-…` folder that its script removes
   when the stream ends, however it ends; the stream's last member is an empty `.tether-end-…` mark,
   and nothing is moved into place unless it arrived. Items take their final names only while they
   are free (`mkdir` for a folder, `ln` for a file, both failing when the name exists), never

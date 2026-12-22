@@ -459,4 +459,43 @@ if [ -d "$1" ]; then du -sk -- "$1" 2>/dev/null | cut -f1; fi
         _ = try await executor.output(RemoteScript(Self.installReplacementScript, windows: WindowsFileScripts.installReplacement),
                                       arguments: [target, temp, followSymlink ? "1" : "0"], timeout: 120, purpose: "files")
     }
+
+    /// Verifies a temporary uploaded file (`tempPath`, named `.tether-upload-…`) has the exact
+    /// expected byte count on the server, then atomically places it at `destinationPath` without
+    /// ever overwriting an existing entry. Removes `tempPath` on any mismatch or error.
+    static let finalizeUploadedFileScript = #"""
+    tmp="$1"; dst="$2"; want="$3"
+    case "$tmp" in */.tether-upload-*) ;; *) echo "Invalid temporary upload path" >&2; exit 2 ;; esac
+    [ -f "$tmp" ] && [ ! -L "$tmp" ] || { echo "The uploaded file did not arrive on the server." >&2; exit 1; }
+    if stat -c %s / >/dev/null 2>&1; then got=$(stat -c %s -- "$tmp" 2>/dev/null); else got=$(stat -f %z -- "$tmp" 2>/dev/null); fi
+    if [ -z "$got" ]; then got=$(wc -c < "$tmp" 2>/dev/null | tr -d ' '); fi
+    if [ "$got" != "$want" ]; then
+      rm -f -- "$tmp"
+      echo "Incomplete upload: server received ${got:-0} of $want bytes." >&2
+      exit 1
+    fi
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+      rm -f -- "$tmp"
+      echo "Destination already exists: $dst" >&2
+      exit 3
+    fi
+    if ln -- "$tmp" "$dst" 2>/dev/null; then
+      rm -f -- "$tmp"
+      exit 0
+    fi
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+      rm -f -- "$tmp"
+      echo "Destination already exists: $dst" >&2
+      exit 3
+    fi
+    mv -- "$tmp" "$dst" || { rm -f -- "$tmp"; exit 1; }
+    """#
+
+    /// Verifies `tempPath` has `expectedBytes` on the server and moves it to `destinationPath`
+    /// without overwriting anything. Removes `tempPath` if verification fails.
+    public func finalizeUploadedFile(_ tempPath: String, to destinationPath: String, expectedBytes: Int64) async throws {
+        _ = try await executor.output(RemoteScript(Self.finalizeUploadedFileScript, windows: nil),
+                                      arguments: [tempPath, destinationPath, String(expectedBytes)],
+                                      timeout: 120, purpose: "files", stopOnCancel: true)
+    }
 }
