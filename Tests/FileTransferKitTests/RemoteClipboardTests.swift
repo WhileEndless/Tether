@@ -97,6 +97,12 @@ import SSHTransport
         guard case .nothing = FilePaste.decideDrop(a, into: server, directory: "/srv/") else {
             Issue.record("dropped where they came from: nothing happens"); return
         }
+        guard case .nothing = FilePaste.decideDrop(a, into: server, directory: "/srv/b dir") else {
+            Issue.record("dropping a folder onto itself: nothing happens"); return
+        }
+        guard case .nothing = FilePaste.decideDrop(a, into: server, directory: "/srv/b dir/nested") else {
+            Issue.record("dropping a folder into its own descendant: nothing happens"); return
+        }
         #expect(FilePaste.decideDrop(a, into: server, directory: "/srv/sub") == .onServer(a.paths))
         #expect(FilePaste.decideDrop(clip(server, ["/srv/a", "/home/x"]), into: server, directory: "/srv") == .onServer(["/srv/a", "/home/x"]),
                 "only some from here: the others are copied (the server's free names keep the rest)")

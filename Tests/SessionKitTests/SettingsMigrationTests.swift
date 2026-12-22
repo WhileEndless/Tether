@@ -77,4 +77,12 @@ import TetherCore
         #expect(decoded.copyTerminalBackground)
         #expect(decoded.ansiCopyEncoding == .raw)
     }
+
+    @Test func inlineFolderTreeDefaultsOffAndRoundTrips() throws {
+        var settings = try decode(#"{"version":9}"#)
+        #expect(!settings.inlineFolderTree)
+        settings.inlineFolderTree = true
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(decoded.inlineFolderTree)
+    }
 }

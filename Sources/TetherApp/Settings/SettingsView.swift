@@ -139,6 +139,8 @@ private struct GeneralSettings: View {
                     .help("A tab running Claude Code, Codex or opencode (in tmux) takes the name of its session, unless you renamed the tab yourself")
                 Toggle("Browse folders of this Mac in Finder", isOn: $store.settings.browseLocalInFinder)
                     .help("Browse (⌘E) in a terminal of this Mac opens its folder in Finder; off, in Tether's file manager. Hosts always use the file manager.")
+                Toggle("Expand folders inline in the file browser", isOn: $store.settings.inlineFolderTree)
+                    .help("Show a folder's contents right below it, indented, on a single click (or → / ←). Off by default; double-click, Return or ⌘↓ still opens folders.")
                 Picker("Sort sessions under a host", selection: $store.settings.sessionSortOrder) {
                     ForEach(SessionSortOrder.allCases) { Text($0.title).tag($0) }
                 }
