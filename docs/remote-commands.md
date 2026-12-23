@@ -285,8 +285,9 @@ could run in, and their command line could take a script's lines as its own comm
     keeping what was shown until the answer lands) when it is opened from a listing cached before.
     Browsing into a folder (double-click, Return or ⌘↓) also counts as listing it, so its row shows
     a chevron when you come back to its parent. Dragging onto any folder row (expanded or collapsed)
-    or onto items inside an expanded subfolder targets that subfolder directly (and never drops a
-    folder into itself). Nothing is written for listing or expanding.
+    or onto items inside an expanded subfolder targets that subfolder directly: on the same server
+    the rows are moved there (`mv`; `Move-Item` on Windows), and a folder is never dropped into
+    itself or one of its descendants. Nothing is written for listing or expanding.
   - Creates, renames, moves or deletes only what you ask for. **New Folder** and **New File** make
     one empty item in the folder shown (or in the folder chosen by the context menu), only under a
     name that is free (`[ -e ]` / `[ -L ]`, `Test-Path` on Windows), with `mkdir` and `: >`
@@ -296,15 +297,19 @@ could run in, and their command line could take a script's lines as its own comm
     nothing is replaced.
   - Paste (⌘V) of items copied on the same server copies them there with `cp -R -p` (or moves them
     with `mv`, *Move Here*), never into themselves (PowerShell's `Copy-Item` / `Move-Item` on
-    Windows). Items copied on another server are downloaded to this Mac, uploaded as any upload,
-    and the temporary copy on the Mac is removed. Before anything is written, one short look (`[ -e ]` / `[ -L ]`,
-    `Test-Path` on Windows) says which of those names are already in the folder.
-  - Names that are taken are asked about: **Overwrite**, **Skip** or **Rename** (the free name
-    `name-1.ext`, as before). Overwrite first copies (or moves) every item to a free name, then puts
-    each complete copy in place with one `mv` (`Move-Item` on Windows) at the end. A copy that fails
-    before the swap leaves what was there untouched; a folder being overwritten is removed whole
-    just before its swap, because a folder cannot be renamed over another one. Rename (or a paste
-    with no taken name) never replaces anything.
+    Windows). Dragging rows onto another folder on the same server moves them there with `mv`
+    (`Move-Item` on Windows) — nothing is copied; a folder is never moved into itself or a
+    descendant, and a drop back into its own folder does nothing. Dropping rows on another
+    server's file manager downloads and uploads them as a copy, as any paste from another server.
+    Items copied on another server are downloaded to this Mac, uploaded as any upload, and the
+    temporary copy on the Mac is removed. Before anything is written, one short look (`[ -e ]` /
+    `[ -L ]`, `Test-Path` on Windows) says which of those names are already in the folder.
+  - Names that are taken are asked about, for a paste or a drop: **Overwrite**, **Skip** or
+    **Rename** (the free name `name-1.ext`, as before). Overwrite first copies (or moves) every
+    item to a free name, then puts each complete copy in place with one `mv` (`Move-Item` on
+    Windows) at the end. A copy that fails before the swap leaves what was there untouched; a folder
+    being overwritten is removed whole just before its swap, because a folder cannot be renamed
+    over another one. Rename (or a paste or drop with no taken name) never replaces anything.
   - **Edit with** is the other place a file is replaced: the file you chose to edit is replaced —
     but only by the fully uploaded copy, swapped in with one `mv` (`Move-Item` on Windows) under a
     hidden `.tether-edit-…` name beside it, so a failed or interrupted save leaves the server's

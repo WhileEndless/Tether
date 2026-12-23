@@ -6,8 +6,8 @@ hosts to look at them are listed in [remote-commands.md](remote-commands.md).
 
 ## Rules every store follows
 
-1. **Nothing you made is overwritten,** unless you choose *Overwrite* when a paste finds that a
-   name is taken: then the complete new copy takes its place (one rename), never half written.
+1. **Nothing you made is overwritten,** unless you choose *Overwrite* when a paste or drop finds
+   that a name is taken: then the complete new copy takes its place (one rename), never half written.
    Otherwise files are written next to the old one and swapped in when
    complete. A file Tether cannot read (damaged, or written by a newer version) is moved aside as
    `name.unreadable-<date>.json` and left there, never replaced.
@@ -212,8 +212,8 @@ terminal emulator, so the text is what the terminal showed:
   - A session that never came online is ended when its tab closes.
   - A session that was restored, or opened to attach to an existing one, is never ended.
 - **Transfers:** they write only the files you transfer, under free names — or, when you chose
-  *Overwrite* for a paste whose names were taken, under those very names once the complete copy has
-  arrived. A cancelled or failed copy removes the partial file it made, and nothing else: on a
+  *Overwrite* for a paste or drop whose names were taken, under those very names once the complete
+  copy has arrived. A cancelled or failed copy removes the partial file it made, and nothing else: on a
   server only when that name was still free right before the copy started (checked then).
 - **A save from "Edit with":** it replaces the one file you chose to edit. The edited copy travels
   as any upload, under a hidden `.tether-edit-…` name beside the file, and one `mv` puts it in the

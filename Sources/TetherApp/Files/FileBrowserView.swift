@@ -1292,11 +1292,11 @@ struct FileBrowserView: View {
                 .allowsHitTesting(false)
             }
         }
-        // Files from Finder are uploaded; rows dragged from a file manager (this one, another tab or
-        // window, another server's) are pasted like a copy — nothing is downloaded for a drag that
-        // ends in the folder it began in, and on the same server they are copied there.
-        // Dropping onto any folder row (expanded or collapsed) or onto an item inside an expanded
-        // subfolder targets that subfolder directly.
+        // Files from Finder are uploaded; rows dragged from a file manager on this server (this
+        // window, another tab or window) are moved into another folder, and rows from another
+        // server come through this Mac as a copy — nothing is downloaded for a drag that ends in the
+        // folder it began in. Dropping onto any folder row (expanded or collapsed) or onto an item
+        // inside an expanded subfolder targets that subfolder directly.
         .onDrop(of: [.tetherRemoteFiles, .fileURL], delegate: FileBrowserDropDelegate(
             resolveDestination: {
                 guard !b.directory.isEmpty else { return nil }
@@ -1814,8 +1814,8 @@ struct FileBrowserView: View {
     }
 
     /// A drop on the list (or on a subfolder row): rows dragged from a file manager (Tether's own
-    /// type, read before any file is asked for, so nothing is downloaded for it), otherwise files
-    /// from Finder.
+    /// type, read before any file is asked for, so nothing is downloaded for it) are moved when
+    /// they are on this server, otherwise uploaded; files from Finder are uploaded.
     private func drop(_ providers: [NSItemProvider], into b: FileBrowserModel, directory: String? = nil) -> Bool {
         let directory = directory ?? b.directory
         guard !directory.isEmpty else { return false }
@@ -1835,7 +1835,7 @@ struct FileBrowserView: View {
                 guard let clip = RemoteClipboard.merge(clips.sorted { $0.key < $1.key }.map(\.value)) else { return }
                 let action = FilePaste.decideDrop(clip, into: target, directory: directory)
                 // Dropped back where they came from: nothing to do, and nothing to say.
-                if case .nothing = action { return }
+                if case .droppedInPlace = action { return }
                 perform(action, into: b, directory: directory)
             }
             return true
@@ -1862,26 +1862,9 @@ struct FileBrowserView: View {
         let dir = directory ?? b.directory
         switch action {
         case .onServer(let paths):
-            let names = paths.map { ($0 as NSString).lastPathComponent }
-            // A paste into the folder the items came from is a duplicate (or a move that does
-            // nothing): it keeps the old behavior (free names) and asks nothing — Finder too.
-            let sameFolder = paths.allSatisfy {
-                Self.plainPath(($0 as NSString).deletingLastPathComponent) == Self.plainPath(dir)
-            }
-            guard !sameFolder else {
-                copyOnServer(paths, into: dir, b: b, move: move, choice: .rename, replaced: 0, skipped: 0)
-                return
-            }
-            askAboutConflicts(names, in: dir, fs: b.fs) { choice, taken in
-                let kept = choice == .skip
-                    ? zip(paths, names).filter { !taken.contains($0.1) }.map(\.0) : paths
-                guard !kept.isEmpty else {
-                    showLeftAsTheyWere(taken.count, move: move)
-                    return
-                }
-                copyOnServer(kept, into: dir, b: b, move: move, choice: choice,
-                             replaced: taken.count, skipped: paths.count - kept.count)
-            }
+            serverPaste(paths, into: dir, b: b, move: move)
+        case .moveOnServer(let paths):
+            serverPaste(paths, into: dir, b: b, move: true)
         case .fromOtherServer(let clip):
             if move { show("Moving works within one server; from \(clip.target.displayName) the items are copied.") }
             askAboutConflicts(clip.items.map(\.name), in: dir, fs: b.fs) { choice, taken in
@@ -1917,6 +1900,41 @@ struct FileBrowserView: View {
             }
         case .nothing(let why):
             show(why, isError: true)
+        case .droppedInPlace:
+            break
+        }
+    }
+
+    /// Copies (⌘V) or moves (a drag on the same server, or *Move Here*) items already on this
+    /// server. A name that is taken in `dir` is asked about first (Overwrite, Skip or Rename).
+    private func serverPaste(_ paths: [String], into dir: String, b: FileBrowserModel, move: Bool) {
+        // Items already in the destination folder stay where they are when moving; the others move.
+        let candidates = move
+            ? paths.filter { Self.plainPath(($0 as NSString).deletingLastPathComponent) != Self.plainPath(dir) }
+            : paths
+        guard !candidates.isEmpty else {
+            show("Already in this folder.", ended: true)
+            return
+        }
+        let names = candidates.map { ($0 as NSString).lastPathComponent }
+        // A paste into the folder the items came from is a duplicate: it keeps the old behavior
+        // (free names) and asks nothing — Finder too.
+        let sameFolder = !move && candidates.allSatisfy {
+            Self.plainPath(($0 as NSString).deletingLastPathComponent) == Self.plainPath(dir)
+        }
+        guard !sameFolder else {
+            copyOnServer(candidates, into: dir, b: b, move: false, choice: .rename, replaced: 0, skipped: 0)
+            return
+        }
+        askAboutConflicts(names, in: dir, fs: b.fs) { choice, taken in
+            let kept = choice == .skip
+                ? zip(candidates, names).filter { !taken.contains($0.1) }.map(\.0) : candidates
+            guard !kept.isEmpty else {
+                showLeftAsTheyWere(taken.count, move: move)
+                return
+            }
+            copyOnServer(kept, into: dir, b: b, move: move, choice: choice,
+                         replaced: taken.count, skipped: candidates.count - kept.count)
         }
     }
 
