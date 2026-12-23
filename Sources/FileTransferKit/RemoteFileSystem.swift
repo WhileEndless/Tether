@@ -180,6 +180,25 @@ if [ -n "$p" ] && cd -- "$p" 2>/dev/null; then pwd; else cd && pwd; fi
         return result
     }
 
+    /// Which of `names` are already there in `directory`, in the order asked (what a paste asks
+    /// before it starts, to offer Overwrite, Skip or Rename). A link to nowhere counts as taken:
+    /// writing there would follow it.
+    public func existingNames(_ names: [String], in directory: String) async throws -> [String] {
+        guard !names.isEmpty else { return [] }
+        let out = try await executor.output(RemoteScript(Self.existingNamesScript, windows: WindowsFileScripts.existingNames),
+                                            arguments: [directory] + names, timeout: 30 + Double(names.count) / 50, purpose: "files")
+        return out.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    static let existingNamesScript = #"""
+d="$1"; shift
+[ -d "$d" ] || exit 0
+for n in "$@"; do
+  [ -n "$n" ] || continue
+  if [ -e "$d/$n" ] || [ -L "$d/$n" ]; then printf '%s\n' "$n"; fi
+done
+"""#
+
     /// Free names (`MAKE` is replaced by how the folder is made and checked). Names chosen earlier in
     /// the batch are kept in one string and matched with `case` (no program started per name); a
     /// link to nowhere counts as taken (writing there would follow it).
@@ -317,6 +336,52 @@ for p in "$@"; do
 done
 """#
 
+    /// Copies (or moves) items into `directory` under the names they have, replacing what is there
+    /// — only when you chose Overwrite. Every item is first copied (or moved) to a free name and
+    /// only then swapped in, so a failed or interrupted copy leaves the existing item as it was.
+    /// Returns the names used (a repeated name keeps its free one, so nothing is lost).
+    public func copyReplacing(_ paths: [String], to directory: String, move: Bool = false) async throws -> [String] {
+        let wanted = paths.map { ($0 as NSString).lastPathComponent }
+        let staged = try await copyWithFreeNames(paths, to: directory, move: move)
+        var final = wanted
+        var seen = Set<String>()
+        for i in final.indices where !seen.insert(final[i]).inserted { final[i] = staged[i] }
+        let pairs = zip(staged, final).filter { $0 != $1 }
+        if !pairs.isEmpty {
+            try await replace(pairs.map(\.0), with: pairs.map(\.1), in: directory)
+        }
+        return final
+    }
+
+    /// Puts `staged` names (already in `directory`, complete copies) in place of `names` there,
+    /// replacing whatever has those names — the last step of Overwrite. A folder being replaced is
+    /// removed whole; for a file the rename itself replaces it (one `mv`). Names are plain names.
+    public func replace(_ staged: [String], with names: [String], in directory: String) async throws {
+        guard staged.count == names.count, !staged.isEmpty else {
+            throw RemoteError("Could not put the copied items in place.")
+        }
+        var arguments = [directory]
+        for pair in zip(staged, names) { arguments += [pair.0, pair.1] }
+        _ = try await executor.output(RemoteScript(Self.replaceScript, windows: WindowsFileScripts.replace),
+                                      arguments: arguments, timeout: 300, purpose: "files")
+    }
+
+    static let replaceScript = #"""
+d="$1"; shift
+[ -d "$d" ] && [ -w "$d" ] || { echo "Cannot write to $d" >&2; exit 1; }
+while [ "$#" -ge 2 ]; do
+  s="$1"; t="$2"; shift 2
+  case "$s" in ''|.|..|*/*) echo "Not a plain name: $s" >&2; exit 2 ;; esac
+  case "$t" in ''|.|..|*/*) echo "Not a plain name: $t" >&2; exit 2 ;; esac
+  [ -e "$d/$s" ] || [ -L "$d/$s" ] || { echo "$s is no longer there" >&2; exit 1; }
+  # A folder cannot be renamed over another one: it goes first (only for Overwrite).
+  if { [ -d "$d/$t" ] && [ ! -L "$d/$t" ]; } || { [ -d "$d/$s" ] && [ ! -L "$d/$s" ]; }; then
+    rm -rf -- "$d/$t" || exit 1
+  fi
+  mv -f -- "$d/$s" "$d/$t" || exit 1
+done
+"""#
+
     /// chmod with a numeric (755) or symbolic (u+x) mode. Paths are absolute, so no `--` is needed
     /// (BSD chmod does not accept it after the mode).
     public func setPermissions(_ paths: [String], mode: String, recursive: Bool) async throws {
@@ -343,9 +408,27 @@ done
         return (directory == "/" ? "" : directory) + "/" + unique
     }
 
+    /// Makes a folder there (New Folder). Never over something that has the name.
     public func makeDirectory(_ path: String) async throws {
-        _ = try await executor.output(RemoteScript(#"mkdir -p -- "$1""#, windows: WindowsFileScripts.makeDirectory), arguments: [path], purpose: "files")
+        _ = try await executor.output(RemoteScript(Self.makeDirectoryScript, windows: WindowsFileScripts.makeDirectory),
+                                      arguments: [path], purpose: "files")
     }
+
+    static let makeDirectoryScript = #"""
+if [ -e "$1" ] || [ -L "$1" ]; then echo "Something named that is already there." >&2; exit 1; fi
+mkdir -- "$1"
+"""#
+
+    /// Makes an empty file there (New File). Never over something that has the name.
+    public func createFile(_ path: String) async throws {
+        _ = try await executor.output(RemoteScript(Self.createFileScript, windows: WindowsFileScripts.createFile),
+                                      arguments: [path], purpose: "files")
+    }
+
+    static let createFileScript = #"""
+if [ -e "$1" ] || [ -L "$1" ]; then echo "Something named that is already there." >&2; exit 1; fi
+: > "$1"
+"""#
 
     /// Never over something that is there (`mv` would replace a file, or move into a folder of
     /// that name): refused with a reason. A new spelling of the same name on a disk that ignores

@@ -756,12 +756,16 @@ struct FileBrowserView: View {
     @State private var newFolderName = ""
     @State private var newFolderDirectory: String?
     @State private var showNewFolder = false
+    @State private var showNewFile = false
+    @State private var newFileName = ""
+    @State private var newFileDirectory: String?
     @State private var renaming: RemoteFile?
     @State private var renameText = ""
     @State private var deleting: [RemoteFile] = []
     @State private var pendingLargeEdit: (file: RemoteFile, app: URL?)?
     @State private var previewURL: URL?
     @State private var bulk: BulkAction?
+    @State private var pasteConflict: PasteConflictRequest?
     @State private var notice: Notice?
     @State private var width: CGFloat = 1000
     @State private var findHost = FileBrowserFindHost()
@@ -890,6 +894,13 @@ struct FileBrowserView: View {
         .sheet(item: $bulk) { action in
             BulkActionSheet(action: action) { perform($0, b) }.appLockCover()
         }
+        .sheet(item: $pasteConflict) { request in
+            PasteConflictSheet(request: request) { choice in
+                pasteConflict = nil
+                if let choice { request.resolve(choice) }
+            }
+            .appLockCover()
+        }
         .sheet(item: $syncEditor) { req in
             SyncProfileEditorView(profile: req.profile, isNew: req.isNew, openTerminal: { t in
                 openTerminalForTarget(t)
@@ -909,22 +920,26 @@ struct FileBrowserView: View {
             TextField("Name", text: $newFolderName)
             Button("Create") {
                 let dir = newFolderDirectory ?? b.directory
-                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = newFolderName
                 newFolderName = ""
                 newFolderDirectory = nil
-                guard !name.isEmpty, !dir.isEmpty else { return }
-                let path = dir.hasSuffix("/") ? dir + name : dir + "/" + name
-                Task {
-                    do {
-                        try await b.fs.makeDirectory(path)
-                        FileBrowserModel.invalidate(target)
-                        await b.refreshAfterMutation(in: dir, reveal: [name])
-                    } catch {
-                        show("Could not create folder: \(error.localizedDescription)", isError: true)
-                    }
-                }
+                createRemoteItem(named: name, folder: true, in: b, directory: dir)
             }
+            .disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { newFolderDirectory = nil }
+        }
+        .alert(newFileDirectory.flatMap { $0 != b.directory ? "New File in \((($0) as NSString).lastPathComponent)" : nil } ?? "New File",
+               isPresented: $showNewFile) {
+            TextField("Name", text: $newFileName)
+            Button("Create") {
+                let dir = newFileDirectory ?? b.directory
+                let name = newFileName
+                newFileName = ""
+                newFileDirectory = nil
+                createRemoteItem(named: name, folder: false, in: b, directory: dir)
+            }
+            .disabled(newFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) { newFileDirectory = nil }
         }
         .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameText)
@@ -994,7 +1009,8 @@ struct FileBrowserView: View {
                 }
                 Menu {
                     Button("Upload Files…") { pickUpload(b) }
-                    Button("New Folder…") { newFolderDirectory = b.directory; showNewFolder = true }
+                    Button("New Folder…") { newFolderName = ""; newFolderDirectory = b.directory; showNewFolder = true }
+                    Button("New File…") { newFileName = ""; newFileDirectory = b.directory; showNewFile = true }
                     Divider()
                     Button("Configure Directory Sync…") { configureSync(for: b.directory) }
                         .disabled(b.directory.isEmpty)
@@ -1120,8 +1136,9 @@ struct FileBrowserView: View {
         )
     }
 
-    /// Destination folder for context-menu actions (Paste, Move, New Folder, Upload): a single
-    /// right-clicked folder row, the enclosing expanded subfolder of nested items, or the root folder.
+    /// Destination folder for context-menu actions (Paste, Move, New Folder, New File, Upload): a
+    /// single right-clicked folder row, the enclosing expanded subfolder of nested items, or the
+    /// root folder.
     private func contextDirectory(for items: [RemoteFile], in b: FileBrowserModel) -> String {
         if items.count == 1, let f = items.first, f.isDirectory { return f.path }
         if !items.isEmpty, items.allSatisfy({ b.depth(of: $0) > 0 }) {
@@ -1195,20 +1212,34 @@ struct FileBrowserView: View {
             let ctxDir = contextDirectory(for: items, in: b)
             let intoSubfolder = !ctxDir.isEmpty && ctxDir != b.directory
             let ctxName = (ctxDir as NSString).lastPathComponent
+            Button(intoSubfolder ? "New Folder in \(ctxName)…" : "New Folder…") {
+                newFolderName = ""
+                newFolderDirectory = ctxDir
+                showNewFolder = true
+            }
+            Button(intoSubfolder ? "New File in \(ctxName)…" : "New File…") {
+                newFileName = ""
+                newFileDirectory = ctxDir
+                showNewFile = true
+            }
+            if !items.isEmpty {
+                Button(items.count > 1 ? "Duplicate \(items.count) Items" : "Duplicate") { duplicate(items, b) }
+                    .help("A copy beside each item, under a free name such as report-1.pdf — nothing is replaced")
+            }
+            Divider()
             if !items.isEmpty {
                 Button(items.count > 1 ? "Copy \(items.count) Items" : "Copy") { copyItems(items) }
                     .help("Paste them in another folder here or on another server, in a terminal, or in Finder")
             }
             Button(intoSubfolder ? "Paste into \(ctxName)" : "Paste Here") { paste(into: b, directory: ctxDir) }
-                .help("Files copied here or on another server, or in Finder (or an image) — nothing is replaced")
+                .help("Files copied here or on another server, or in Finder (or an image) — asks if a name is already taken")
                 .disabled(!clipboardHasFiles)
             if clipboardFromThisServer {
                 Button(intoSubfolder ? "Move into \(ctxName)" : "Move Here") { paste(into: b, directory: ctxDir, move: true) }
-                    .help("Moves the items copied on this server into this folder (free names, nothing replaced)")
+                    .help("Moves the items copied on this server into this folder — asks if a name is already taken")
             }
             if intoSubfolder {
                 Button("Upload Files to \(ctxName)…") { pickUpload(b, directory: ctxDir) }
-                Button("New Folder in \(ctxName)…") { newFolderDirectory = ctxDir; showNewFolder = true }
             }
             Button("Copy Path\(items.count > 1 ? "s" : "")") {
                 NSPasteboard.general.clearContents()
@@ -1316,6 +1347,12 @@ struct FileBrowserView: View {
                    quickLook(f)
                }
            },
+           duplicate: {
+               let items = b.items(b.selection)
+               if items.isEmpty { NSSound.beep() } else { duplicate(items, b) }
+           },
+           newFolder: { newFolderName = ""; newFolderDirectory = b.directory; showNewFolder = true },
+           newFile: { newFileName = ""; newFileDirectory = b.directory; showNewFile = true },
            find: { findHost.focusSearch() }, standalone: standalone, controller: tableController))
         .onChange(of: b.scrollRequest) { _, req in
             guard let req else { return }
@@ -1569,7 +1606,7 @@ struct FileBrowserView: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         guard panel.runModal() == .OK else { return }
-        uploadSafely(panel.urls, into: b, directory: directory)
+        perform(.upload(panel.urls), into: b, directory: directory)
     }
 
     // MARK: Uploads, clipboard and bulk actions
@@ -1583,13 +1620,18 @@ struct FileBrowserView: View {
         model.pastedRemoteClip?.targetKey == target.key
     }
 
-    /// Uploads into the current folder without overwriting: clashing names get a suffix.
+    /// Uploads into the current folder: names that are taken get a suffix (Rename), or — after
+    /// Overwrite — the new copy is uploaded beside them and put in place once it has all arrived.
     /// Many files travel as one packed stream (see Settings ▸ Transfers).
     /// - Parameters:
     ///   - from: the server the files were copied on (a paste through this Mac), for the notices.
     ///   - missing: items of that paste that could not be downloaded (said with the outcome).
+    ///   - skipped: items left out because their names were already there (Skip).
+    ///   - choice: what you chose when names were taken; `.rename` when nothing was.
+    ///   - replaced: how many existing items Overwrite replaces (for the notices).
     ///   - after: runs once when the upload has ended or will not happen.
-    private func uploadSafely(_ urls: [URL], into b: FileBrowserModel, directory: String? = nil, from: String? = nil, missing: Int = 0,
+    private func uploadSafely(_ urls: [URL], into b: FileBrowserModel, directory: String? = nil, from: String? = nil,
+                              missing: Int = 0, skipped: Int = 0, choice: PasteConflictChoice = .rename, replaced: Int = 0,
                               after: (() -> Void)? = nil) {
         guard !urls.isEmpty else { after?(); return }
         let dir = directory ?? b.directory
@@ -1617,29 +1659,57 @@ struct FileBrowserView: View {
                     if !reported { reported = true; after?() }
                     let folder = (dir as NSString).lastPathComponent
                     let notAll = missing > 0 ? " — \(missing) of \(urls.count + missing) could not be downloaded from \(from ?? "the server")" : ""
+                    let left = skipped > 0 ? " — \(skipped) left as \(skipped == 1 ? "it was" : "they were")" : ""
                     let arrived = FileBrowserReveal.arrivedNames(from: items, fallback: names)
-                    FileBrowserModel.invalidate(target)
-                    if items.allSatisfy({ $0.state == .completed }) {
-                        let n = "\(urls.count) item\(urls.count == 1 ? "" : "s")"
-                        show((from.map { "Pasted \(n) from \($0) into \(folder)" } ?? "Uploaded \(n) to \(folder)")
-                             + (renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : "") + notAll, isError: missing > 0, ended: true)
+                    let n = "\(urls.count) item\(urls.count == 1 ? "" : "s")"
+                    let done = from.map { "Pasted \(n) from \($0) into \(folder)" } ?? "Uploaded \(n) to \(folder)"
+                    let reveal: ([String]) -> Void = { shown in
+                        FileBrowserModel.invalidate(target)
                         Task {
-                            await b.refreshAfterMutation(in: dir, reveal: arrived)
+                            await b.refreshAfterMutation(in: dir, reveal: shown)
+                        }
+                    }
+                    if items.allSatisfy({ $0.state == .completed }) {
+                        if choice == .overwrite {
+                            // The old items stay until every copy is complete: one swap each.
+                            Task {
+                                do {
+                                    // A repeated name keeps the free name it was uploaded to.
+                                    var final = wanted
+                                    var seen = Set<String>()
+                                    for i in final.indices where !seen.insert(final[i]).inserted { final[i] = arrived[i] }
+                                    let pairs = zip(arrived, final).filter { $0 != $1 }
+                                    if !pairs.isEmpty {
+                                        try await fs.replace(pairs.map(\.0), with: pairs.map(\.1), in: dir)
+                                    }
+                                    show(done + (pairs.isEmpty ? "" : " — \(pairs.count) replaced") + notAll + left,
+                                         isError: missing > 0, ended: true)
+                                    reveal(final)
+                                } catch {
+                                    show("The items arrived but could not replace the existing ones — they are under the free names shown: \(error.localizedDescription)",
+                                         isError: true, ended: true)
+                                    reveal(arrived)
+                                }
+                            }
+                        } else {
+                            show(done + (renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : "") + notAll + left,
+                                 isError: missing > 0, ended: true)
+                            reveal(arrived)
                         }
                     } else {
-                        Task {
-                            await b.refreshAfterMutation(in: dir, reveal: arrived)
-                        }
+                        reveal(arrived)
                         if items.contains(where: { if case .failed = $0.state { return true } else { return false } }) {
-                            show("Not everything arrived in \(folder) — see Transfers\(notAll)", isError: true, ended: true)
+                            show("Not everything arrived in \(folder) — see Transfers\(notAll)\(left)", isError: true, ended: true)
                         } else {
-                            show("Cancelled — what had not arrived in \(folder) yet was not sent\(notAll)", isError: true)
+                            show("Cancelled — what had not arrived in \(folder) yet was not sent\(notAll)\(left)", isError: true)
                         }
                     }
                 }
                 let how = made.first?.method == .archive ? " as one stream" : ""
-                show(renamed > 0 ? "Uploading \(size.files.formatted()) file(s)\(how) — \(renamed) renamed to avoid overwriting"
-                                 : "Uploading \(size.files.formatted()) file(s)\(how) to \((dir as NSString).lastPathComponent)", busy: true)
+                show(choice == .overwrite && replaced > 0
+                     ? "Uploading \(size.files.formatted()) file(s)\(how) — the existing ones are replaced once everything has arrived"
+                     : renamed > 0 ? "Uploading \(size.files.formatted()) file(s)\(how) — \(renamed) renamed to avoid overwriting"
+                                   : "Uploading \(size.files.formatted()) file(s)\(how) to \((dir as NSString).lastPathComponent)", busy: true)
             } catch {
                 show(error.localizedDescription, isError: true)
                 after?()
@@ -1667,9 +1737,75 @@ struct FileBrowserView: View {
         }
     }
 
+    /// New Folder (⇧⌘N) and New File (⌥⌘N): one empty item in the folder shown (or a chosen
+    /// subfolder), under the name you typed. A name that is taken is refused — creating never
+    /// replaces anything.
+    private func createRemoteItem(named typed: String, folder: Bool, in b: FileBrowserModel, directory: String? = nil) {
+        let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let what = folder ? "folder" : "file"
+        let dir = directory ?? b.directory
+        guard !name.isEmpty, !dir.isEmpty else { return }
+        // On Windows a backslash and a colon are path syntax too (and control characters break any
+        // listing): such a name is refused rather than written somewhere else.
+        let windows = PlatformCache.shared.cached(target.key)?.isWindows == true
+        let invalid = name.contains("/") || name.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+            || (windows && (name.contains("\\") || name.contains(":")))
+        guard name != ".", name != "..", !invalid else {
+            show("\u{201C}\(name)\u{201D} cannot be the name of a \(what) here.", isError: true)
+            return
+        }
+        let path = dir + (dir.hasSuffix("/") ? "" : "/") + name
+        show("Creating the \(what) \u{201C}\(name)\u{201D}…", busy: true)
+        Task {
+            do {
+                // Checked first for a clear answer (the server refuses too, in case it appeared meanwhile).
+                guard try await b.fs.existingNames([name], in: dir).isEmpty else {
+                    show("\u{201C}\(name)\u{201D} is already in \((dir as NSString).lastPathComponent) — nothing was created.",
+                         isError: true, ended: true)
+                    return
+                }
+                if folder { try await b.fs.makeDirectory(path) } else { try await b.fs.createFile(path) }
+                show("Created the \(what) \u{201C}\(name)\u{201D}", ended: true)
+                FileBrowserModel.invalidate(target)
+                await b.refreshAfterMutation(in: dir, reveal: [name])
+            } catch {
+                show("Could not create the \(what) \u{201C}\(name)\u{201D}: \(error.localizedDescription)",
+                     isError: true, ended: true)
+            }
+        }
+    }
+
+    /// Duplicate (⌘D): a copy of each selected item beside it, under the next free name
+    /// (`report-1.pdf`). Nothing is replaced, as when pasting into the folder the items came from.
+    private func duplicate(_ items: [RemoteFile], _ b: FileBrowserModel) {
+        guard !items.isEmpty else { return }
+        let what = "\(items.count) item\(items.count == 1 ? "" : "s")"
+        show("Duplicating \(what)…", busy: true)
+        Task {
+            do {
+                var made: [String] = []
+                // Rows shown by a search can be in different folders: each copy goes beside its item.
+                let groups = Dictionary(grouping: items) { ($0.path as NSString).deletingLastPathComponent }
+                for (dir, group) in groups.sorted(by: { $0.key < $1.key }) {
+                    let names = try await b.fs.copyWithFreeNames(group.map(\.path), to: dir)
+                    if Self.plainPath(dir) == Self.plainPath(b.directory) { made += names }
+                }
+                show("Duplicated \(what) — nothing was replaced", ended: true)
+                FileBrowserModel.invalidate(target)
+                if !made.isEmpty {
+                    b.reveal(made, in: b.directory, awaitingListing: true)
+                }
+                await b.reload(force: true)
+            } catch {
+                show("Could not duplicate \(what): \(error.localizedDescription)", isError: true, ended: true)
+            }
+        }
+    }
+
     /// ⌘V into the folder shown (or a chosen subfolder): files copied on this server are copied
     /// (or moved) there on the server; from another server they come through this Mac (the temporary
-    /// copy is removed afterwards); files from Finder or an image are uploaded. Nothing is ever replaced.
+    /// copy is removed afterwards); files from Finder or an image are uploaded. A name that is taken
+    /// there is asked about first (Overwrite, Skip or Rename); otherwise nothing is replaced.
     private func paste(into b: FileBrowserModel, directory: String? = nil, move: Bool = false) {
         let pb = NSPasteboard.general
         let clip = model.pastedRemoteClip
@@ -1717,7 +1853,7 @@ struct FileBrowserView: View {
             }
         }
         group.notify(queue: .main) {
-            uploadSafely(urls.sorted { $0.key < $1.key }.map(\.value), into: b, directory: directory)
+            perform(.upload(urls.sorted { $0.key < $1.key }.map(\.value)), into: b, directory: directory)
         }
         return true
     }
@@ -1726,37 +1862,123 @@ struct FileBrowserView: View {
         let dir = directory ?? b.directory
         switch action {
         case .onServer(let paths):
-            let fs = b.fs
-            let verb = move ? "Moving" : "Copying"
-            show("\(verb) \(paths.count) item\(paths.count == 1 ? "" : "s") on the server…", busy: true)
-            Task {
-                do {
-                    let names = try await fs.copyWithFreeNames(paths, to: dir, move: move)
-                    let renamed = zip(paths, names).filter { ($0.0 as NSString).lastPathComponent != $0.1 }.count
-                    show("\(move ? "Moved" : "Pasted") \(names.count) item\(names.count == 1 ? "" : "s") into \((dir as NSString).lastPathComponent)"
-                         + (renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : ""), ended: true)
-                    FileBrowserModel.invalidate(target)
-                    await b.refreshAfterMutation(in: dir, reveal: names, forceRootReload: move)
-                } catch {
-                    show(error.localizedDescription, isError: true)
+            let names = paths.map { ($0 as NSString).lastPathComponent }
+            // A paste into the folder the items came from is a duplicate (or a move that does
+            // nothing): it keeps the old behavior (free names) and asks nothing — Finder too.
+            let sameFolder = paths.allSatisfy {
+                Self.plainPath(($0 as NSString).deletingLastPathComponent) == Self.plainPath(dir)
+            }
+            guard !sameFolder else {
+                copyOnServer(paths, into: dir, b: b, move: move, choice: .rename, replaced: 0, skipped: 0)
+                return
+            }
+            askAboutConflicts(names, in: dir, fs: b.fs) { choice, taken in
+                let kept = choice == .skip
+                    ? zip(paths, names).filter { !taken.contains($0.1) }.map(\.0) : paths
+                guard !kept.isEmpty else {
+                    showLeftAsTheyWere(taken.count, move: move)
+                    return
                 }
+                copyOnServer(kept, into: dir, b: b, move: move, choice: choice,
+                             replaced: taken.count, skipped: paths.count - kept.count)
             }
         case .fromOtherServer(let clip):
             if move { show("Moving works within one server; from \(clip.target.displayName) the items are copied.") }
-            show("Copying \(clip.items.count) item\(clip.items.count == 1 ? "" : "s") from \(clip.target.displayName) through this Mac — downloading…",
-                 busy: true)
-            model.localCopies(of: clip) { urls, madeHere in
-                guard let urls else {
-                    show("Nothing arrived from \(clip.target.displayName), so nothing was pasted — see Transfers", isError: true, ended: true)
+            askAboutConflicts(clip.items.map(\.name), in: dir, fs: b.fs) { choice, taken in
+                let kept = choice == .skip ? clip.items.filter { !taken.contains($0.name) } : clip.items
+                guard !kept.isEmpty else {
+                    showLeftAsTheyWere(taken.count, move: false)
                     return
                 }
-                uploadSafely(urls, into: b, directory: dir, from: clip.target.displayName, missing: max(clip.items.count - urls.count, 0),
-                             after: { AppModel.removeTemporaryCopy(madeHere) })
+                let paste = kept.count == clip.items.count ? clip : RemoteClip(target: clip.target, items: kept)
+                show("Copying \(kept.count) item\(kept.count == 1 ? "" : "s") from \(clip.target.displayName) through this Mac — downloading…",
+                     busy: true)
+                model.localCopies(of: paste) { urls, madeHere in
+                    guard let urls else {
+                        show("Nothing arrived from \(clip.target.displayName), so nothing was pasted — see Transfers", isError: true, ended: true)
+                        return
+                    }
+                    uploadSafely(urls, into: b, directory: dir, from: clip.target.displayName,
+                                 missing: max(kept.count - urls.count, 0), skipped: clip.items.count - kept.count,
+                                 choice: choice, replaced: taken.count,
+                                 after: { AppModel.removeTemporaryCopy(madeHere) })
+                }
             }
         case .upload(let urls):
-            uploadSafely(urls, into: b, directory: dir)
+            let names = urls.map(\.lastPathComponent)
+            askAboutConflicts(names, in: dir, fs: b.fs) { choice, taken in
+                let kept = choice == .skip ? urls.filter { !taken.contains($0.lastPathComponent) } : urls
+                guard !kept.isEmpty else {
+                    showLeftAsTheyWere(taken.count, move: false, uploaded: true)
+                    return
+                }
+                uploadSafely(kept, into: b, directory: dir, skipped: urls.count - kept.count,
+                             choice: choice, replaced: taken.count)
+            }
         case .nothing(let why):
             show(why, isError: true)
+        }
+    }
+
+    /// Asks the server which of `names` are already in `dir`: none — the paste goes on as it
+    /// always did (free names; there is nothing to choose). Some — you are asked once what to do
+    /// with all of them (Overwrite, Skip or Rename).
+    private func askAboutConflicts(_ names: [String], in dir: String, fs: RemoteFileSystem,
+                                   then: @escaping (PasteConflictChoice, Set<String>) -> Void) {
+        Task {
+            do {
+                let taken = Set(try await fs.existingNames(names, in: dir))
+                guard !taken.isEmpty else { then(.rename, []); return }
+                var seen = Set<String>()
+                let clashes = names.filter { taken.contains($0) && seen.insert($0).inserted }
+                pasteConflict = PasteConflictRequest(directory: dir, names: clashes) { choice in
+                    then(choice, taken)
+                }
+            } catch {
+                show("Could not check the names in \((dir as NSString).lastPathComponent) — nothing was pasted: \(error.localizedDescription)",
+                     isError: true, ended: true)
+            }
+        }
+    }
+
+    /// A server path as it is written, with only a trailing slash ignored (never resolved here:
+    /// `~` or `/private` mean nothing on this Mac).
+    nonisolated private static func plainPath(_ path: String) -> String {
+        path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    /// "Pasted nothing": everything this paste would have written has that name already.
+    private func showLeftAsTheyWere(_ count: Int, move: Bool, uploaded: Bool = false) {
+        let noun = count == 1 ? "item" : "items"
+        show("\(move ? "Moved" : uploaded ? "Uploaded" : "Pasted") nothing — the existing \(noun) \(count == 1 ? "was" : "were") left as \(count == 1 ? "it is" : "they are").",
+             ended: true)
+    }
+
+    /// Copies (or moves) items on the server: under free names, or — after Overwrite — under their
+    /// own names, each complete copy swapped in only at the end.
+    private func copyOnServer(_ paths: [String], into dir: String, b: FileBrowserModel, move: Bool,
+                              choice: PasteConflictChoice, replaced: Int, skipped: Int) {
+        let fs = b.fs
+        let verb = move ? "Moving" : "Copying"
+        show("\(verb) \(paths.count) item\(paths.count == 1 ? "" : "s") on the server…", busy: true)
+        Task {
+            do {
+                let names = choice == .overwrite
+                    ? try await fs.copyReplacing(paths, to: dir, move: move)
+                    : try await fs.copyWithFreeNames(paths, to: dir, move: move)
+                let wanted = paths.map { ($0 as NSString).lastPathComponent }
+                let renamed = zip(wanted, names).filter { $0 != $1 }.count
+                let how = choice == .overwrite && replaced > 0
+                    ? " — \(replaced) replaced"
+                    : renamed > 0 ? " — \(renamed) under a new name, nothing replaced" : ""
+                let left = skipped > 0 ? " — \(skipped) left as \(skipped == 1 ? "it was" : "they were")" : ""
+                show("\(move ? "Moved" : "Pasted") \(names.count) item\(names.count == 1 ? "" : "s") into \((dir as NSString).lastPathComponent)"
+                     + how + left, ended: true)
+                FileBrowserModel.invalidate(target)
+                await b.refreshAfterMutation(in: dir, reveal: names, forceRootReload: move)
+            } catch {
+                show(error.localizedDescription, isError: true)
+            }
         }
     }
 
@@ -2274,12 +2496,12 @@ final class FileTableController {
     }
 }
 
-/// ⌘C and ⌘V for the file list straight from the keyboard (SwiftUI's copy and paste commands do
-/// not reliably reach a table), and a plain single click on a folder row, which opens or closes
-/// it in the list (the tree). They act only while this list's table has the keyboard focus, so the
-/// path field, a rename and other text fields keep their own copy and paste. A click in the list
-/// gives it the keyboard, as in Finder: SwiftUI's table selects the row but left the keyboard
-/// with the window (a new tab) or the path field (⌘V then pasted the copied paths into it).
+/// ⌘C, ⌘V, ⌘D, ⇧⌘N and ⌥⌘N for the file list straight from the keyboard (SwiftUI's copy and paste
+/// commands do not reliably reach a table), and a plain single click on a folder row, which opens
+/// or closes it in the list (the tree). They act only while this list's table has the keyboard
+/// focus, so the path field, a rename and other text fields keep their own copy and paste. A click
+/// in the list gives it the keyboard, as in Finder: SwiftUI's table selects the row but left the
+/// keyboard with the window (a new tab) or the path field (⌘V then pasted the copied paths into it).
 struct FileListKeys: NSViewRepresentable {
     var copy: () -> Void
     var paste: () -> Void
@@ -2287,6 +2509,11 @@ struct FileListKeys: NSViewRepresentable {
     var rowClicked: ((Int) -> Void)?
     /// A double click on a row: opens the folder as the folder shown, or shows a file.
     var rowOpened: ((Int) -> Void)?
+    /// ⌘D: a copy of each selected item beside it.
+    var duplicate: () -> Void
+    /// ⇧⌘N / ⌥⌘N: an empty folder or file in the folder shown.
+    var newFolder: () -> Void
+    var newFile: () -> Void
     /// ⌘F (Find…) for this list: its search field.
     var find: () -> Void
     /// A Files tab or window (not the host panel beside a terminal).
@@ -2304,6 +2531,9 @@ struct FileListKeys: NSViewRepresentable {
         view.paste = paste
         view.rowClicked = rowClicked
         view.rowOpened = rowOpened
+        view.duplicate = duplicate
+        view.newFolder = newFolder
+        view.newFile = newFile
         view.find = find
         view.standalone = standalone
         controller?.keyView = view
@@ -2318,6 +2548,9 @@ struct FileListKeys: NSViewRepresentable {
         var paste: (() -> Void)?
         var rowClicked: ((Int) -> Void)?
         var rowOpened: ((Int) -> Void)?
+        var duplicate: (() -> Void)?
+        var newFolder: (() -> Void)?
+        var newFile: (() -> Void)?
         var find: (() -> Void)?
         var standalone = false
         private var monitor: Any?
@@ -2389,10 +2622,20 @@ struct FileListKeys: NSViewRepresentable {
             }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, let window = self.window, event.window === window,
-                      event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                      let key = event.charactersIgnoringModifiers?.lowercased(), key == "c" || key == "v",
+                      let key = event.charactersIgnoringModifiers?.lowercased(),
                       self.listHasFocus(in: window) else { return event }
-                if key == "c" { self.copy?() } else { self.paste?() }
+                // Only ⌘ shortcuts (Caps Lock and the like do not count): the keys without ⌘ stay
+                // with the terminal.
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                    .subtracting([.capsLock, .numericPad, .function])
+                switch (key, flags) {
+                case ("c", .command): self.copy?()
+                case ("v", .command): self.paste?()
+                case ("d", .command): self.duplicate?()
+                case ("n", [.command, .shift]): self.newFolder?()
+                case ("n", [.command, .option]): self.newFile?()
+                default: return event
+                }
                 return nil
             }
         }

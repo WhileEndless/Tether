@@ -159,9 +159,15 @@ struct Shortcut: Identifiable {
     static let filesWindow = Shortcut("Open File Manager Window", .files, k("o", [.command, .option]))
     static let transfers = Shortcut("Show Transfers", .files, k("l", [.command, .option]))
     static let fileCopyPaste = Shortcut("Copy / Paste Files", .files, display: "⌘C  ⌘V",
-                                        note: "In the file manager: paste into another folder or server, a terminal or Finder; files copied in Finder are uploaded. Nothing is replaced")
+                                        note: "In the file manager: paste into another folder or server, a terminal or Finder; files copied in Finder are uploaded. A taken name asks first (Overwrite, Skip or Rename)")
     static let fileOpen = Shortcut("Open / Go Up", .files, display: "↩  ⌘↓  ⌘↑")
     static let fileDelete = Shortcut("Delete", .files, display: "⌘⌫", note: "Asks first")
+    static let fileNewFolder = Shortcut("New Folder", .files, display: "⇧⌘N",
+                                        note: "In a file manager: an empty folder in the folder shown; a name that is taken is refused")
+    static let fileNewFile = Shortcut("New File", .files, display: "⌥⌘N",
+                                      note: "In a file manager: an empty file in the folder shown; a name that is taken is refused")
+    static let fileDuplicate = Shortcut("Duplicate", .files, display: "⌘D",
+                                        note: "In a file manager: a copy beside each selected item, under a free name such as report-1.pdf; nothing is replaced")
     static let fileSearch = Shortcut("Search Files", .files, display: "⌘F  ↩  Esc",
                                      note: "In a file manager: ⌘F goes to its search field, typing filters the folder, ↩ searches the folders below, Esc ends the search")
     static let fileBackForward = Shortcut("Back / Forward", .files, display: "⌘[  ⌘]",
@@ -194,6 +200,7 @@ struct Shortcut: Identifiable {
         biggerFont, smallerFont, defaultFont,
         find, findNext, findPrevious, useSelection, searchAll, searchSession,
         browseHere, pasteFilesTo, filesWindow, transfers, fileCopyPaste, fileOpen, fileBackForward, toggleHiddenFiles, fileDelete, fileSearch,
+        fileNewFolder, fileNewFile, fileDuplicate,
         toggleSidebar, hostPanel, runningCommand, showArchive, statusBar,
         biggerInterface, smallerInterface, defaultInterface, settings, lockApp, shortcuts,
     ]

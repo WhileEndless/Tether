@@ -97,7 +97,7 @@ public enum RemoteClipboard {
 
 /// What pasting into a file manager folder does.
 public enum FilePaste: Equatable, Sendable {
-    /// Copied from the same server: copied (or moved) there, under free names.
+    /// Copied from the same server: copied (or moved) there (the app asks about taken names first).
     case onServer([String])
     /// Copied from another server: through this Mac (downloaded, uploaded, the temporary copy removed).
     case fromOtherServer(RemoteClip)

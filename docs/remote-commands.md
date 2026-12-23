@@ -287,16 +287,29 @@ could run in, and their command line could take a script's lines as its own comm
     a chevron when you come back to its parent. Dragging onto any folder row (expanded or collapsed)
     or onto items inside an expanded subfolder targets that subfolder directly (and never drops a
     folder into itself). Nothing is written for listing or expanding.
-  - Creates, renames, moves or deletes only what you ask for.
+  - Creates, renames, moves or deletes only what you ask for. **New Folder** and **New File** make
+    one empty item in the folder shown (or in the folder chosen by the context menu), only under a
+    name that is free (`[ -e ]` / `[ -L ]`, `Test-Path` on Windows), with `mkdir` and `: >`
+    (`New-Item` on Windows); a name that is taken is refused and what has it is left as it was.
+    **Duplicate** copies each selected item beside it (`cp -R -p`, `Copy-Item -Recurse` on Windows)
+    under the next free name such as `report-1.pdf` — like a paste into the folder it came from,
+    nothing is replaced.
   - Paste (⌘V) of items copied on the same server copies them there with `cp -R -p` (or moves them
-    with `mv`, *Move Here*) under free names, never into themselves (PowerShell's `Copy-Item` /
-    `Move-Item` on Windows). Items copied on another server are downloaded to this Mac, uploaded as
-    any upload, and the temporary copy on the Mac is removed.
-  - Never overwrites: new names are free ones (`name-1.ext`). The one exception is **Edit with**:
-    the file you chose to edit is replaced — but only by the fully uploaded copy, swapped in with
-    one `mv` (`Move-Item` on Windows) under a hidden `.tether-edit-…` name beside it, so a failed
-    or interrupted save leaves the server's file as it was. On POSIX the file keeps its
-    permissions, and a symbolic link is followed (what it points to is replaced, not the link).
+    with `mv`, *Move Here*), never into themselves (PowerShell's `Copy-Item` / `Move-Item` on
+    Windows). Items copied on another server are downloaded to this Mac, uploaded as any upload,
+    and the temporary copy on the Mac is removed. Before anything is written, one short look (`[ -e ]` / `[ -L ]`,
+    `Test-Path` on Windows) says which of those names are already in the folder.
+  - Names that are taken are asked about: **Overwrite**, **Skip** or **Rename** (the free name
+    `name-1.ext`, as before). Overwrite first copies (or moves) every item to a free name, then puts
+    each complete copy in place with one `mv` (`Move-Item` on Windows) at the end. A copy that fails
+    before the swap leaves what was there untouched; a folder being overwritten is removed whole
+    just before its swap, because a folder cannot be renamed over another one. Rename (or a paste
+    with no taken name) never replaces anything.
+  - **Edit with** is the other place a file is replaced: the file you chose to edit is replaced —
+    but only by the fully uploaded copy, swapped in with one `mv` (`Move-Item` on Windows) under a
+    hidden `.tether-edit-…` name beside it, so a failed or interrupted save leaves the server's
+    file as it was. On POSIX the file keeps its permissions, and a symbolic link is followed (what
+    it points to is replaced, not the link).
   - Search (the search field, ↩): only reads. `find` from the folder shown downwards with `-iname`
     (a name containing the text, or a pattern such as `*.log`), or `find … -print | xargs grep -l -i -F`
     for files up to 20 MB containing the text; details come from GNU `find -printf`, else `stat`.
