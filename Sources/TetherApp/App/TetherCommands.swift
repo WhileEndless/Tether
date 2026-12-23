@@ -196,6 +196,8 @@ struct TetherCommands: Commands {
             Button("Show Running Command") { window?.showRunningCommand() }
                 .shortcut(.runningCommand)
                 .disabled(window?.session == nil)
+            Button("Show or Hide Hidden Files") { toggleHiddenFiles() }
+                .shortcut(.toggleHiddenFiles)
             Toggle("Show Archive in Sidebar", isOn: Binding(get: { model.settings.showSidebarArchive },
                                                             set: { model.settings.showSidebarArchive = $0 }))
                 .shortcut(.showArchive)
@@ -263,6 +265,12 @@ struct TetherCommands: Commands {
 
     private func cycle(_ offset: Int) {
         if let window { model.workspaces.selectNeighbour(in: window.workspaceID, offset: offset) }
+    }
+
+    private func toggleHiddenFiles() {
+        guard !AppLock.shared.isLocked, let key = NSApp.keyWindow else { return }
+        let terminalShown = active != nil || key.firstResponder is TetherTerminalView
+        if !FileBrowserFindHost.toggleHidden(in: key, terminalShown: terminalShown) { NSSound.beep() }
     }
 
     private func sendFind(_ action: NSTextFinder.Action) {

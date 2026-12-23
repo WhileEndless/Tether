@@ -782,11 +782,13 @@ struct FileBrowserView: View {
             if let external {
                 external.treeEnabled = model.settings.inlineFolderTree
                 external.shown(initialPath: initialPath)
+                findHost.onToggleHidden = { external.showHidden.toggle() }
                 return
             }
-            guard own == nil else {
-                own?.treeEnabled = model.settings.inlineFolderTree
-                own?.shown()
+            if let own {
+                own.treeEnabled = model.settings.inlineFolderTree
+                own.shown()
+                findHost.onToggleHidden = { own.showHidden.toggle() }
                 return
             }
             let b = FileBrowserModel(target: target, fs: RemoteFileSystem(executor: model.executor(for: target)))
@@ -794,6 +796,7 @@ struct FileBrowserView: View {
             own = b
             let requested = model.fileBrowserRequests.removeValue(forKey: target.key)
             b.shown(initialPath: initialPath ?? requested)
+            findHost.onToggleHidden = { b.showHidden.toggle() }
         }
         .onChange(of: model.settings.inlineFolderTree) { _, enabled in
             browser?.treeEnabled = enabled
@@ -2504,6 +2507,7 @@ final class FileBrowserFindHost {
     weak var searchAnchorView: NSView?
     var standalone = false
     var onFocus: (() -> Void)?
+    var onToggleHidden: (() -> Void)?
 
     func register() { Self.live.add(self) }
     func unregister() { Self.live.remove(self) }
@@ -2521,6 +2525,23 @@ final class FileBrowserFindHost {
         }
         guard !terminalShown, let host = hosts.first(where: \.standalone) ?? hosts.first else { return false }
         host.focusSearch()
+        return true
+    }
+
+    /// Toggles hidden files in `window`'s active file browser (⇧⌘., as in Finder): the focused
+    /// one when the keyboard is inside a file browser, or — with no terminal shown (a Files tab or
+    /// window) — the visible standalone/first one. false: no file browser to act on.
+    static func toggleHidden(in window: NSWindow, terminalShown: Bool) -> Bool {
+        let hosts = live.allObjects.filter { host in
+            guard let v = host.containerView, v.window === window, !v.isHiddenOrHasHiddenAncestor else { return false }
+            return !v.bounds.isEmpty
+        }
+        if let focused = hosts.first(where: { $0.contains(window.firstResponder) }) {
+            focused.onToggleHidden?()
+            return true
+        }
+        guard !terminalShown, let host = hosts.first(where: \.standalone) ?? hosts.first else { return false }
+        host.onToggleHidden?()
         return true
     }
 

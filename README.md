@@ -168,6 +168,7 @@ Anything with ⌘ belongs to the app. Everything else — Ctrl keys, Option (cha
 | Jump between commands / select a command's output | ⌘↑ ⌘↓ / ⇧⌘↑ ⇧⌘↓ |
 | Find in terminal / search all sessions | ⌘F (⌘G, ⇧⌘G, ⇧⌘E) / ⇧⌘F |
 | Browse files here / file manager window / transfers | ⌘E / ⌥⌘O / ⌥⌘L |
+| Show hidden files in the file manager | ⇧⌘. |
 | Sidebar / host panel | ⌃⌘S / ⌥⌘I |
 | Clear scrollback · font size | ⌘K · ⌘+ ⌘- ⌘0 |
 

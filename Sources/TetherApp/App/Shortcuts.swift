@@ -166,6 +166,8 @@ struct Shortcut: Identifiable {
                                      note: "In a file manager: ⌘F goes to its search field, typing filters the folder, ↩ searches the folders below, Esc ends the search")
     static let fileBackForward = Shortcut("Back / Forward", .files, display: "⌘[  ⌘]",
                                           note: "The mouse's side buttons work too")
+    static let toggleHiddenFiles = Shortcut("Show / Hide Hidden Files", .files, k(".", [.command, .shift]),
+                                            note: "In the file manager, as in Finder")
 
     // MARK: View
     static let toggleSidebar = Shortcut("Show / Hide Sidebar", .view, display: "⌃⌘S")
@@ -191,7 +193,7 @@ struct Shortcut: Identifiable {
         clearScrollback, mouseReporting, clearScreen, copy, jumpMarks, selectMarks, scrollPage, scrollEnds,
         biggerFont, smallerFont, defaultFont,
         find, findNext, findPrevious, useSelection, searchAll, searchSession,
-        browseHere, pasteFilesTo, filesWindow, transfers, fileCopyPaste, fileOpen, fileBackForward, fileDelete, fileSearch,
+        browseHere, pasteFilesTo, filesWindow, transfers, fileCopyPaste, fileOpen, fileBackForward, toggleHiddenFiles, fileDelete, fileSearch,
         toggleSidebar, hostPanel, runningCommand, showArchive, statusBar,
         biggerInterface, smallerInterface, defaultInterface, settings, lockApp, shortcuts,
     ]
