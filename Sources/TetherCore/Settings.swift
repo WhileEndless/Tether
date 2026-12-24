@@ -514,6 +514,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// Ask for a folder every time something is downloaded.
     public var askWhereToDownload = false
 
+    // Editing
+    /// The application chosen in Settings ▸ Editor for the file manager's "Edit with" menu (path to
+    /// a `.app` bundle; empty = none). Kept even when the app is on an unmounted disk.
+    public var editorAppPath = ""
+    /// Offer only `editorAppPath` in "Edit with" (plus Other Application…); off shows the other
+    /// editors and the default handler when it is an editor too.
+    public var alwaysUseEditor = false
+
     // Updates
     /// At launch (and once a day), ask GitHub whether a newer release exists (one request to api.github.com).
     public var checkForUpdates = true
@@ -744,6 +752,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         d(.uploadTypesPaths, &uploadTypesPaths)
         d(.downloadFolder, &downloadFolder)
         d(.askWhereToDownload, &askWhereToDownload)
+        d(.editorAppPath, &editorAppPath)
+        d(.alwaysUseEditor, &alwaysUseEditor)
         d(.checkForUpdates, &checkForUpdates)
         d(.installUpdatesAutomatically, &installUpdatesAutomatically)
         d(.appLockMode, &appLockMode)
