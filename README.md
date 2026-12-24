@@ -99,6 +99,7 @@ Search across every terminal, the archive and recordings.
 - Connection details: server address and port, the address you appear as, sshd ports, and latency with jitter and a quality rating.
 - Metrics with sparklines, disks, and **GPUs** (NVIDIA via `nvidia-smi`, including unified-memory systems such as DGX Spark; AMD via `rocm-smi` or sysfs).
 - Processes with signals, **systemd services** (start, stop, restart, logs), and **Docker/Podman containers** with their published ports and whether each is public or local only.
+- **Session info** by clicking **Persistent (tmux)** or **Persistent (screen)** in the terminal footer: the terminal's name, backend, tab creation time, and — for tmux and screen sessions — the server session's creation time, attached state, window count and last activity, read from the host only when you click.
 - **Kubernetes**: pods (status, ready containers, restarts, node, age) and nodes of the cluster that `kubectl`, k3s, microk8s or `oc` on the host can reach, filtered by namespace or name, with logs, describe and Delete Pod.
 - **Listening ports:**
   - every TCP/UDP port the server listens on, with the process and container behind it

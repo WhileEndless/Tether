@@ -559,6 +559,16 @@ public final class RemoteMonitor {
         }
     }
 
+    /// Reads the details of one tmux or screen session on demand (the terminal footer's Session
+    /// Info popover). Nil when the host cannot tell or monitoring is switched off.
+    public func sessionDetails(kind: RemoteSessionEntry.Kind, name: String) async -> RemoteSessionEntry? {
+        guard !frozen, allows(.monitoring), !name.isEmpty else { return nil }
+        guard let text = try? await executor.output(RemoteScript(ProbeScripts.sessionDetails),
+                                                    arguments: [kind.rawValue, name], timeout: 10,
+                                                    purpose: "monitor", stopOnCancel: true) else { return nil }
+        return await Task.detached(priority: .utility) { ProbeParser.sessionDetails(text) }.value
+    }
+
     public func loadLogs(_ source: LogSource, lines: Int, level: LogLevel = .all) async {
         guard !frozen, allows(.logsPanel) else { return }
         let (script, args) = ProbeScripts.logs(source, lines: lines, level: level)

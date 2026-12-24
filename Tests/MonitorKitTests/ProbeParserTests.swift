@@ -112,6 +112,43 @@ import TetherCore
         #expect(tether[0].attached == false)
     }
 
+    @Test func parsesSessionDetails() {
+        let tmux = """
+        @@tmux
+        work|1700000000|1|3|1700000500
+        @@screen
+        @@screencreated
+        @@end
+        """
+        let t = ProbeParser.sessionDetails(tmux)
+        #expect(t?.kind == .tmux)
+        #expect(t?.name == "work")
+        #expect(t?.created == Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(t?.attached == true)
+        #expect(t?.windows == 3)
+        #expect(t?.lastActivity == Date(timeIntervalSince1970: 1_700_000_500))
+
+        let screen = """
+        @@tmux
+        @@screen
+        \t4321.tether-0000def0\t(Detached)
+        @@screencreated
+        tether-0000def0\t1700001234
+        @@end
+        """
+        let s = ProbeParser.sessionDetails(screen)
+        #expect(s?.kind == .screen)
+        #expect(s?.name == "tether-0000def0")
+        #expect(s?.created == Date(timeIntervalSince1970: 1_700_001_234))
+        #expect(s?.attached == false)
+        #expect(s?.windows == nil)
+
+        // A missing session or missing creation time is not invented.
+        #expect(ProbeParser.sessionDetails("@@tmux\n@@screen\n@@screencreated\n@@end\n") == nil)
+        let unknown = ProbeParser.sessionDetails("@@tmux\n@@screen\n\t42.work\t(Detached)\n@@screencreated\n@@end\n")
+        #expect(unknown?.name == "work" && unknown?.created == nil)
+    }
+
     @Test func parsesTmuxPanesWithForegroundCommands() {
         let text = """
         @@tmux

@@ -161,6 +161,76 @@ import TestSupport
         }
     }
 
+    /// One tmux or screen session is queried by exact name: tmux reports its created time,
+    /// attached state and windows; screen gets its created time from the process elapsed time.
+    @Test func sessionDetailsAreReadOnlyAndExact() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("tether-details-\(UUID().uuidString.prefix(6))")
+        let bin = dir.appendingPathComponent("bin"), tools = dir.appendingPathComponent("tools")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        func write(_ name: String, _ target: URL, _ body: String) throws {
+            let path = target.appendingPathComponent(name)
+            try ("#!/bin/sh\n" + body).write(to: path, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path.path)
+        }
+        try write("tmux", bin, """
+        [ "$1" = ls ] || exit 2
+        cat <<'END'
+        work|1700000000|1|3|1700000500
+        workshop|1700000001|0|1|1700000001
+        END
+        """)
+        try write("screen", bin, """
+        [ "$1" = -ls ] || exit 2
+        cat <<'END'
+        There are screens on:
+        \t4242.tether-0000def0\t(Detached)
+        \t4243.other\t(Attached)
+        1 Socket in /run/screen/S-user.
+        END
+        """)
+        try write("ps", bin, """
+        [ "$1" = -o ] && [ "$2" = etime= ] && [ "$3" = -p ] || exit 1
+        case "$4" in
+          4242) echo "1-02:03:04" ;;
+          4243) echo "00:05" ;;
+          *) exit 1 ;;
+        esac
+        """)
+        for (name, candidates) in [("awk", ["/usr/bin/awk", "/bin/awk"]),
+                                   ("date", ["/bin/date", "/usr/bin/date"])] {
+            if let path = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+                try fm.createSymbolicLink(atPath: tools.appendingPathComponent(name).path, withDestinationPath: path)
+            }
+        }
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = bin.path + ":" + tools.path + ":/usr/bin:/bin"
+
+        let tmuxOut = try run(ProbeScripts.sessionDetails, ["tmux", "work"], seconds: 5, environment: env)
+        let tmux = ProbeParser.sessionDetails(tmuxOut)
+        #expect(tmux?.kind == .tmux && tmux?.name == "work")
+        #expect(tmux?.created == Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(tmux?.attached == true && tmux?.windows == 3)
+        #expect(tmux?.lastActivity == Date(timeIntervalSince1970: 1_700_000_500))
+
+        let screenOut = try run(ProbeScripts.sessionDetails, ["screen", "tether-0000def0"], seconds: 5, environment: env)
+        let screen = try #require(ProbeParser.sessionDetails(screenOut))
+        #expect(screen.kind == .screen && screen.name == "tether-0000def0")
+        #expect(screen.attached == false)
+        let age = Date().timeIntervalSince(try #require(screen.created))
+        #expect(abs(age - (86_400 + 7_200 + 180 + 4)) < 15, "age: \(age)")
+
+        let otherOut = try run(ProbeScripts.sessionDetails, ["screen", "other"], seconds: 5, environment: env)
+        let other = try #require(ProbeParser.sessionDetails(otherOut))
+        #expect(other.attached == true)
+        #expect(abs(Date().timeIntervalSince(try #require(other.created)) - 5) < 15)
+
+        let missingOut = try run(ProbeScripts.sessionDetails, ["tmux", "missing"], seconds: 5, environment: env)
+        #expect(ProbeParser.sessionDetails(missingOut) == nil)
+    }
+
     /// tmux sessions on a private server (never the user's) show their panes' full command lines and the
     /// session names of fake coding agents, read from private stand-ins for their config folders.
     @Test func remoteSessionsReportPaneCommands() throws {

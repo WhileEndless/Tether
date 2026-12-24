@@ -402,4 +402,51 @@ echo "@@end"
 
     /// Session discovery never reads an agent transcript.
     public static let remoteSessions = remoteSessionsTemplate
+
+    /// Details of one tmux or screen session (arguments: kind, name), read only.
+    /// tmux prints the same `session_name|created|attached|windows|activity` line as `remoteSessions`;
+    /// screen prints its matching `screen -ls` line and, when the process can be found, the time the
+    /// screen process started (computed from its elapsed time) as `name<TAB>epoch`.
+    private static let sessionDetailsTemplate = #"""
+export LC_ALL=C
+K=$1 N=$2
+echo "@@tmux"
+if [ "$K" = tmux ]; then
+  tmux ls -F '#{session_name}|#{session_created}|#{session_attached}|#{session_windows}|#{session_activity}' 2>/dev/null |
+    N="$N" awk -F'|' '$1 == ENVIRON["N"] { print; exit }'
+fi
+echo "@@screen"
+created=
+if [ "$K" = screen ]; then
+  line=$(screen -ls 2>/dev/null | N="$N" awk 'BEGIN { n = ENVIRON["N"] } {
+    i = index($1, ".");
+    if (i && substr($1, i + 1) == n) { print; exit }
+  }')
+  if [ -n "$line" ]; then
+    printf '%s\n' "$line"
+    pid=$(printf '%s\n' "$line" | awk '{ i = index($1, "."); if (i) print substr($1, 1, i - 1) }')
+    case "$pid" in ''|*[!0-9]*) pid= ;; esac
+    if [ -n "$pid" ]; then
+      elapsed=$(ps -o etime= -p "$pid" 2>/dev/null | awk 'NF { print $1; exit }')
+      secs=$(printf '%s\n' "$elapsed" | awk -F'[-:]' '
+        NF == 4 { print $1 * 86400 + $2 * 3600 + $3 * 60 + $4; exit }
+        NF == 3 { print $1 * 3600 + $2 * 60 + $3; exit }
+        NF == 2 { print $1 * 60 + $2; exit }
+        NF == 1 { print $1 + 0; exit }')
+      case "$secs" in
+        ''|*[!0-9]*) ;;
+        *)
+          now=$(date +%s 2>/dev/null)
+          case "$now" in ''|*[!0-9]*) ;; *) created=$((now - secs)) ;; esac
+          ;;
+      esac
+    fi
+  fi
+fi
+echo "@@screencreated"
+[ -n "$created" ] && printf '%s\t%s\n' "$N" "$created"
+echo "@@end"
+"""#
+
+    public static let sessionDetails = sessionDetailsTemplate
 }

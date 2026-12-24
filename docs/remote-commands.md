@@ -202,6 +202,13 @@ could run in, and their command line could take a script's lines as its own comm
     and Aider), read from those tools' own files where available. No terminal transcript is read.
 - **Changes:** nothing.
 
+### Session info
+- **When:** only when you click **Persistent (tmux)** or **Persistent (screen)** in the terminal
+  footer.
+- **Reads:** that session's creation time, attached state, window count and last activity
+  (`tmux ls`, `screen -ls`, and the start time of the screen process from `ps`).
+- **Changes:** nothing.
+
 ### Logs
 - **When:** when you load a log in the Logs tab.
 - **Reads:** `journalctl`, `/var/log` files, `log show` or the Windows event log, as chosen. With
