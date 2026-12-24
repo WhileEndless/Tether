@@ -13,29 +13,54 @@ struct EditWithMenu: View {
 
     var body: some View {
         let edits = model.remoteEdits
-        let apps = edits.editors(for: file.name)
+        let settings = model.settingsStore.settings
+        let plan = edits.editorMenu(for: file.name, preferredEditorPath: settings.editorAppPath,
+                                    alwaysUseEditor: settings.alwaysUseEditor)
         let defaultApp = edits.defaultEditor(for: file.name)
         let unsafeDefault = edits.isUnsafeDefaultOpen(fileName: file.name, defaultApp: defaultApp)
-        let defaultName = defaultApp.map { " (\(RemoteEdits.appName($0)))" } ?? ""
+        let onlyPreferred = settings.alwaysUseEditor && plan.preferred != nil
+        let showsDefault = plan.defaultApplication != nil
+        let showsSafetyNote = !showsDefault && unsafeDefault && !onlyPreferred
+        let hasTop = showsDefault || showsSafetyNote
+        let hasEditors = plan.hasEditors
         Menu("Edit with") {
-            if !unsafeDefault {
+            if let defaultOption = plan.defaultApplication {
                 Button { requestEdit(file, nil) } label: {
-                    AppMenuLabel(title: "Default Application\(defaultName)", app: defaultApp)
+                    AppMenuLabel(title: "Default Application (\(RemoteEdits.appName(defaultOption.url)))",
+                                 app: defaultOption.url)
                 }
-            } else {
+            } else if showsSafetyNote {
                 Text("Choose an editor below (default handler runs this file type)")
             }
-            if !apps.isEmpty {
-                Divider()
-                ForEach(apps, id: \.self) { app in
+            if hasTop && hasEditors { Divider() }
+            if let preferred = plan.preferred {
+                Button {
+                    requestEdit(file, preferred.url)
+                } label: {
+                    AppMenuLabel(title: RemoteEdits.appName(preferred.url), app: preferred.url)
+                }
+            }
+            if !plan.recent.isEmpty {
+                if plan.preferred != nil { Divider() }
+                ForEach(plan.recent, id: \.key) { app in
                     Button {
-                        requestEdit(file, app)
+                        requestEdit(file, app.url)
                     } label: {
-                        AppMenuLabel(title: RemoteEdits.appName(app), app: app)
+                        AppMenuLabel(title: RemoteEdits.appName(app.url), app: app.url)
                     }
                 }
             }
-            Divider()
+            if !plan.detected.isEmpty {
+                if plan.preferred != nil || !plan.recent.isEmpty { Divider() }
+                ForEach(plan.detected, id: \.key) { app in
+                    Button {
+                        requestEdit(file, app.url)
+                    } label: {
+                        AppMenuLabel(title: RemoteEdits.appName(app.url), app: app.url)
+                    }
+                }
+            }
+            if hasTop || hasEditors { Divider() }
             Button {
                 if let app = edits.chooseApplication(for: file.name) {
                     requestEdit(file, app)
@@ -52,7 +77,7 @@ struct EditWithMenu: View {
 /// A menu item with the application's icon in front, as Finder's "Open With" shows it.
 /// `.labelStyle(.titleAndIcon)` keeps the icon visible in menus that would otherwise hide it
 /// (macOS 26 and later). `nil` (beside "Other Application…") gets the generic application icon.
-private struct AppMenuLabel: View {
+struct AppMenuLabel: View {
     let title: String
     let app: URL?
 

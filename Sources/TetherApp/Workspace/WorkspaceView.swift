@@ -400,12 +400,30 @@ struct SessionFooter: View {
                     .help("Round-trip time to the server" + (session.latency.jitter.map { ", jitter \(LatencyStats.format($0))" } ?? ""))
                     .contentTransition(.numericText())
             }
-            // Narrow windows keep just the icon (the text is in its tooltip).
-            ViewThatFits(in: .horizontal) {
-                Label(persistenceText, systemImage: persistenceIcon).fixedSize()
-                Image(systemName: persistenceIcon)
+            // Narrow windows keep just the icon (the text is in its tooltip). Clicking the
+            // tmux/screen label opens Session Info; nothing is read from the host before that.
+            if isPersistent {
+                Button { showSessionInfo = true } label: {
+                    ViewThatFits(in: .horizontal) {
+                        Label(persistenceText, systemImage: persistenceIcon).fixedSize()
+                        Image(systemName: persistenceIcon)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(persistenceHelp + " Click for session info.")
+                .popover(isPresented: $showSessionInfo, arrowEdge: .top) {
+                    SessionInfoCard(monitor: model.monitor(for: session.descriptor.target), session: session)
+                        .padding(12)
+                        .frame(width: 340)
+                        .id(session.id)
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    Label(persistenceText, systemImage: persistenceIcon).fixedSize()
+                    Image(systemName: persistenceIcon)
+                }
+                .help(persistenceHelp)
             }
-            .help(persistenceHelp)
             if suggestsTmux {
                 Button("Keep Shells Running…") { showTmuxSuggestion = true }
                     .buttonStyle(.link)
@@ -459,6 +477,12 @@ struct SessionFooter: View {
     }
 
     @State private var showTmuxSuggestion = false
+    @State private var showSessionInfo = false
+
+    /// tmux/screen sessions open Session Info from the persistence label.
+    private var isPersistent: Bool {
+        session.persistence == .tmux || session.persistence == .screen
+    }
 
     /// A plain shell only because the system has no tmux or screen (not Windows, not a device, not
     /// a host set to plain shells), and not turned off for this host.

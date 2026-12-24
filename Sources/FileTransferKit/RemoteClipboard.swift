@@ -97,14 +97,19 @@ public enum RemoteClipboard {
 
 /// What pasting into a file manager folder does.
 public enum FilePaste: Equatable, Sendable {
-    /// Copied from the same server: copied (or moved) there, under free names.
+    /// Copied from the same server: copied (or moved) there (the app asks about taken names first).
     case onServer([String])
+    /// Dragged on the same server into another folder: moved there (the app asks about taken names
+    /// first).
+    case moveOnServer([String])
     /// Copied from another server: through this Mac (downloaded, uploaded, the temporary copy removed).
     case fromOtherServer(RemoteClip)
     /// Files from this Mac (Finder, a screenshot): uploaded.
     case upload([URL])
     /// Nothing to paste, and why.
     case nothing(String)
+    /// Dropped back into the folder the items came from: nothing happens, and nothing is said.
+    case droppedInPlace
 
     /// - Parameters:
     ///   - clip: remote files on the pasteboard; `localFiles`: files from this Mac on it.
@@ -116,9 +121,10 @@ public enum FilePaste: Equatable, Sendable {
         return .nothing("The clipboard holds no files. Copy files in Finder or in a file manager (⌘C), or take a screenshot with ⌃⇧⌘4.")
     }
 
-    /// What dropping remote files dragged from a file manager into `directory` does: like a paste,
-    /// except that a drop back into the folder they came from does nothing (a drag that ended
-    /// where it began, never a copy of each item).
+    /// What dropping remote files dragged from a file manager into `directory` does: within the
+    /// same server they are moved into another folder (a drop back into the folder they came from
+    /// does nothing), and a folder is never dropped into itself or one of its descendants. From
+    /// another server they come through this Mac as a copy.
     public static func decideDrop(_ clip: RemoteClip, into destination: ConnectionTarget, directory: String) -> FilePaste {
         guard !clip.items.isEmpty else { return .nothing("Nothing was dropped.") }
         if clip.targetKey == destination.key {
@@ -132,9 +138,11 @@ public enum FilePaste: Equatable, Sendable {
             }) {
                 return .nothing("A folder cannot be dropped into itself.")
             }
-            let parents = Set(clip.paths.map { plain(($0 as NSString).deletingLastPathComponent) })
-            if parents == [dest] { return .nothing("Already in this folder.") }
-            return .onServer(clip.paths)
+            let moving = clip.paths.filter {
+                plain(($0 as NSString).deletingLastPathComponent) != dest
+            }
+            if moving.isEmpty { return .droppedInPlace }
+            return .moveOnServer(moving)
         }
         return .fromOtherServer(clip)
     }

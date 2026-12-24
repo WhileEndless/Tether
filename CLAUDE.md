@@ -14,8 +14,10 @@ This file is public: it is committed to GitHub like everything else.
 2. **English only**: UI text, code, comments, docs, commit messages, release notes.
 3. **Nothing is installed on servers.** Remote features use POSIX `sh` scripts sent over the
    existing SSH connection and tools that are already there (tmux, screen, tar, ps, …).
-4. **Never overwrite user data** — locally or remotely. Transfers, moves and copies pick
-   conflict-free names (`name-1.ext` on servers, `name 2.ext` on the Mac).
+4. **Never overwrite user data** — locally or remotely — unless the user explicitly chooses
+   *Overwrite* in the conflict prompt shown before a paste or drop replaces something. Transfers,
+   moves and copies otherwise pick conflict-free names (`name-1.ext` on servers, `name 2.ext` on
+   the Mac).
 5. **Every remote script has a Windows answer.** Remote work goes through `RemoteScript(posix, windows:)`:
    give a PowerShell variant (arguments arrive as `$A`, output uses the same `@@section` formats),
    or leave `windows` nil on purpose so Windows hosts get a clear "not available" message.

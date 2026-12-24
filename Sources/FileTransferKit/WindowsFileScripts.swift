@@ -99,6 +99,17 @@ for ($k = 1; $k + 2 -le $A.Count - 1; $k += 3) {
 }
 """#
 
+    /// `$A[0]` = folder, rest = names. Prints the names that already exist there (as the POSIX
+    /// `existingNamesScript`), in the order asked.
+    static let existingNames = pathHelper + #"""
+$d = WinPath $A[0]
+if (-not (Test-Path -LiteralPath $d -PathType Container)) { exit 0 }
+foreach ($n in ($A | Select-Object -Skip 1)) {
+  if (-not $n) { continue }
+  if (Test-Path -LiteralPath (Join-Path $d $n)) { $n }
+}
+"""#
+
     static let measure = pathHelper + #"""
 $files = 0; $bytes = 0
 foreach ($p in $A) {
@@ -153,6 +164,25 @@ foreach ($p in ($A | Select-Object -Skip 2)) {
 }
 """#
 
+    /// `$A[0]` = folder, then staged name and wanted name pairs. Puts each completed copy in place
+    /// of what has the wanted name (Overwrite), as the POSIX `replaceScript`.
+    static let replace = pathHelper + #"""
+$d = WinPath $A[0]
+if (-not (Test-Path -LiteralPath $d -PathType Container)) { [Console]::Error.WriteLine("Cannot write to $($A[0])"); exit 1 }
+for ($k = 1; $k + 1 -lt $A.Count; $k += 2) {
+  $s = $A[$k]; $t = $A[$k + 1]
+  if ($s -match '[\\/]' -or $t -match '[\\/]' -or $s -in @('', '.', '..') -or $t -in @('', '.', '..')) { [Console]::Error.WriteLine("Not a plain name: $s / $t"); exit 2 }
+  $sp = Join-Path $d $s; $tp = Join-Path $d $t
+  if (-not (Test-Path -LiteralPath $sp)) { [Console]::Error.WriteLine("$s is no longer there"); exit 1 }
+  $dst = Get-Item -LiteralPath $tp -Force -ErrorAction SilentlyContinue
+  if ($dst) {
+    $srcItem = Get-Item -LiteralPath $sp -Force
+    if ($dst.PSIsContainer -or $srcItem.PSIsContainer) { Remove-Item -LiteralPath $tp -Recurse -Force -ErrorAction Stop }
+  }
+  Move-Item -LiteralPath $sp -Destination $tp -Force -ErrorAction Stop
+}
+"""#
+
     /// `$A[0]` = folder, `$A[1]` = archive name, rest = names. Uses the tar.exe built into Windows 10+.
     static let compress = pathHelper + #"""
 Set-Location -LiteralPath (WinPath $A[0])
@@ -161,7 +191,19 @@ tar -czf $A[1] @names
 exit $LASTEXITCODE
 """#
 
-    static let makeDirectory = pathHelper + "New-Item -ItemType Directory -Force -Path (WinPath $A[0]) -ErrorAction Stop | Out-Null\n"
+    /// `$A[0]` = path. Makes a folder; never over something that has the name.
+    static let makeDirectory = pathHelper + #"""
+$p = WinPath $A[0]
+if (Test-Path -LiteralPath $p) { [Console]::Error.WriteLine('Something named that is already there.'); exit 1 }
+New-Item -ItemType Directory -Path $p -ErrorAction Stop | Out-Null
+"""#
+
+    /// `$A[0]` = path. Makes an empty file; never over something that has the name.
+    static let createFile = pathHelper + #"""
+$p = WinPath $A[0]
+if (Test-Path -LiteralPath $p) { [Console]::Error.WriteLine('Something named that is already there.'); exit 1 }
+New-Item -ItemType File -Path $p -ErrorAction Stop | Out-Null
+"""#
 
     /// Never over something that is there (Move-Item would move into a folder of that name). A new
     /// spelling of the same name (`readme` → `README`) is that very item: renamed through a free

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import MonitorKit
 import TetherCore
 import SSHTransport
@@ -42,6 +43,7 @@ struct SettingsView: View {
             SessionSettings().tabItem { Label("Sessions", systemImage: "arrow.triangle.2.circlepath") }.tag(SettingsTab.sessions)
             RecordingSettings().tabItem { Label("Recordings", systemImage: "record.circle") }.tag(SettingsTab.recordings)
             TransferSettings().tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down.circle") }.tag(SettingsTab.transfers)
+            EditorSettings().tabItem { Label("Editor", systemImage: "square.and.pencil") }.tag(SettingsTab.editor)
             MonitoringSettings().tabItem { Label("Monitoring", systemImage: "gauge.with.dots.needle.33percent") }.tag(SettingsTab.monitoring)
             SecuritySettingsPane().tabItem { Label("Security", systemImage: "lock") }.tag(SettingsTab.security)
             PasswordSettings().tabItem { Label("Passwords", systemImage: "key") }.tag(SettingsTab.passwords)
@@ -50,7 +52,7 @@ struct SettingsView: View {
     }
 }
 
-private enum SettingsTab: String, CaseIterable { case general, appearance, terminal, keyboard, sessions, recordings, transfers, monitoring, security, passwords, ssh }
+private enum SettingsTab: String, CaseIterable { case general, appearance, terminal, keyboard, sessions, recordings, transfers, editor, monitoring, security, passwords, ssh }
 
 private enum SettingsSearchTarget: Hashable { case tab(SettingsTab)
     var tab: SettingsTab {
@@ -74,6 +76,7 @@ private struct SettingsSearchResults: View {
         .init(target: .tab(.sessions), title: "Session persistence and reconnect", detail: "tmux, screen, history, retries, keep-alives and timeouts"),
         .init(target: .tab(.recordings), title: "Recordings", detail: "record terminal output, storage limit, compression, retention and free space"),
         .init(target: .tab(.transfers), title: "Transfers", detail: "upload destination, download location, archive mode, compression and parallelism"),
+        .init(target: .tab(.editor), title: "Editor for Edit with", detail: "preferred editor, always use this application and editor list"),
         .init(target: .tab(.monitoring), title: "Host monitoring", detail: "host panel, background monitoring, status bar, processes, history, traffic and logs"),
         .init(target: .tab(.security), title: "Security and app lock", detail: "encryption, lock, privacy and protected app access"),
         .init(target: .tab(.passwords), title: "Passwords and sign-in memory", detail: "Keychain, password prompts, remembered sign-ins and lock behavior"),
@@ -543,6 +546,95 @@ private struct TransferSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct EditorSettings: View {
+    @Environment(AppModel.self) private var model
+    @State private var detectedEditors: [URL] = []
+
+    var body: some View {
+        @Bindable var store = model.settingsStore
+        let path = store.settings.editorAppPath
+        let editorURL = path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+        let editorIsValid = editorURL.map { RemoteEdits.isValidEditorApp($0) } ?? false
+        Form {
+            Section {
+                LabeledContent("Editor") {
+                    HStack(spacing: 8) {
+                        if let editorURL, editorIsValid {
+                            Image(nsImage: RemoteEdits.menuIcon(for: editorURL))
+                                .frame(width: 18, height: 18)
+                            Text(RemoteEdits.appName(editorURL)).lineLimit(1)
+                        } else if editorURL != nil {
+                            Label("Application not found", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("Not set").foregroundStyle(.secondary)
+                        }
+                        Menu {
+                            if !detectedEditors.isEmpty {
+                                ForEach(detectedEditors, id: \.self) { app in
+                                    Button {
+                                        store.settings.editorAppPath = app.path
+                                    } label: {
+                                        AppMenuLabel(title: RemoteEdits.appName(app), app: app)
+                                    }
+                                }
+                                Divider()
+                            }
+                            Button {
+                                if let app = chooseEditorApplication() {
+                                    store.settings.editorAppPath = app.path
+                                }
+                            } label: {
+                                AppMenuLabel(title: "Other Application…", app: nil)
+                            }
+                        } label: {
+                            Text("Choose Editor…")
+                        }
+                        if editorURL != nil {
+                            Button("Clear") {
+                                store.settings.editorAppPath = ""
+                                store.settings.alwaysUseEditor = false
+                            }
+                        }
+                    }
+                }
+                if let editorURL, editorIsValid {
+                    Text((editorURL.path as NSString).abbreviatingWithTildeInPath)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Toggle("Always use this application", isOn: $store.settings.alwaysUseEditor)
+                    .disabled(!editorIsValid)
+                if let editorURL, !editorIsValid {
+                    Text("“\(editorURL.lastPathComponent)” is no longer available. Choose another application, or clear the selection. If it is on an external disk, mount the disk again.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Edit with")
+            } footer: {
+                Text("Edit with opens a local copy of a remote file in the chosen application and updates the server when you save. The menu lists editors that support the file's type; viewers and browsers are left out. Always use this application leaves only the selected editor and Other Application… in the menu, without changing Quick Look or double-click.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { detectedEditors = RemoteEdits.detectedEditors() }
+    }
+
+    private func chooseEditorApplication() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.prompt = "Choose Editor"
+        panel.message = "Choose the application to use with Edit with. Saves in that application update the file on the server."
+        guard panel.runModal() == .OK, let url = panel.url,
+              RemoteEdits.isValidEditorApp(url) else { return nil }
+        return url
     }
 }
 

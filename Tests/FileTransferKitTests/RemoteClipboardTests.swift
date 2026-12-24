@@ -94,7 +94,7 @@ import SSHTransport
         pasteboard.writeObjects(items)
         #expect(RemoteClipboard.read(from: pasteboard)?.paths == ["/srv/a", "/srv/b dir", "/srv/c"])
 
-        guard case .nothing = FilePaste.decideDrop(a, into: server, directory: "/srv/") else {
+        guard case .droppedInPlace = FilePaste.decideDrop(a, into: server, directory: "/srv/") else {
             Issue.record("dropped where they came from: nothing happens"); return
         }
         guard case .nothing = FilePaste.decideDrop(a, into: server, directory: "/srv/b dir") else {
@@ -103,9 +103,10 @@ import SSHTransport
         guard case .nothing = FilePaste.decideDrop(a, into: server, directory: "/srv/b dir/nested") else {
             Issue.record("dropping a folder into its own descendant: nothing happens"); return
         }
-        #expect(FilePaste.decideDrop(a, into: server, directory: "/srv/sub") == .onServer(a.paths))
-        #expect(FilePaste.decideDrop(clip(server, ["/srv/a", "/home/x"]), into: server, directory: "/srv") == .onServer(["/srv/a", "/home/x"]),
-                "only some from here: the others are copied (the server's free names keep the rest)")
+        #expect(FilePaste.decideDrop(a, into: server, directory: "/srv/sub") == .moveOnServer(a.paths),
+                "a drag on the same server moves into another folder")
+        #expect(FilePaste.decideDrop(clip(server, ["/srv/a", "/home/x"]), into: server, directory: "/srv") == .moveOnServer(["/home/x"]),
+                "an item already in the folder stays; the others move")
         #expect(FilePaste.decideDrop(a, into: other, directory: "/srv") == .fromOtherServer(a), "same folder on another server is another folder")
     }
 
@@ -128,8 +129,9 @@ import SSHTransport
         #expect(names == ["proj-1"])
         #expect(contents(root.appendingPathComponent("src")) == ["proj", "proj-1", "report.pdf"])
 
-        // Never into itself.
+        // Never into itself, whether copying or moving.
         await #expect(throws: (any Error).self) { try await fs.copyWithFreeNames([src + "/proj"], to: src + "/proj") }
+        await #expect(throws: (any Error).self) { try await fs.copyWithFreeNames([src + "/proj"], to: src + "/proj", move: true) }
         #expect(contents(root.appendingPathComponent("src/proj")) == ["a.txt"])
 
         // A move within its folder does nothing; to another folder it moves, under a free name.

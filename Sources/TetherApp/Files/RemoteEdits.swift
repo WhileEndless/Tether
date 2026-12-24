@@ -111,27 +111,62 @@ final class RemoteEdits {
 
     // MARK: Editors
 
-    /// The applications that can open this file (a recent one first), for the "Edit with" menu.
-    func editors(for fileName: String) -> [URL] {
-        let type = Self.contentType(for: fileName)
-        var apps = NSWorkspace.shared.urlsForApplications(toOpen: type)
-        // Tether itself is not an editor here.
-        apps.removeAll { $0.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL }
-        var ordered: [URL] = []
-        var known = Set<String>()
-        for path in recentEditors() {
-            let url = URL(fileURLWithPath: path, isDirectory: true)
-            guard Self.isValidEditorApp(url) else { continue }
-            let key = Self.identity(of: url)
-            guard known.insert(key).inserted else { continue }
-            ordered.append(url)
+    /// The applications the "Edit with" menu offers for `fileName`: the default handler when it is
+    /// an editor, the editor chosen in Settings, recent choices, and editors that declared support
+    /// for this file type. With `alwaysUseEditor` on and a valid preferred app, only that app is
+    /// left (the view always adds "Other Application…").
+    func editorMenu(for fileName: String, preferredEditorPath: String,
+                    alwaysUseEditor: Bool) -> EditorMenuPlan {
+        let type = EditorSelection.contentType(forFileName: fileName)
+        var defaultOption: EditorAppOption?
+        if let app = defaultEditor(for: fileName),
+           !isUnsafeDefaultOpen(fileName: fileName, defaultApp: app),
+           Self.isEditorApp(app, forFileName: fileName) {
+            defaultOption = Self.option(for: app)
         }
-        for app in apps {
-            let key = Self.identity(of: app)
-            guard known.insert(key).inserted else { continue }
-            ordered.append(app)
+        var preferred: EditorAppOption?
+        if !preferredEditorPath.isEmpty {
+            let app = URL(fileURLWithPath: preferredEditorPath, isDirectory: true)
+            if Self.isValidEditorApp(app) { preferred = Self.option(for: app) }
         }
-        return Array(ordered.prefix(10))
+        let recents = recentEditors().compactMap { path -> EditorAppOption? in
+            let app = URL(fileURLWithPath: path, isDirectory: true)
+            guard Self.isValidEditorApp(app) else { return nil }
+            return Self.option(for: app)
+        }
+        let detected = NSWorkspace.shared.urlsForApplications(toOpen: type)
+            .filter { Self.isValidEditorApp($0) && Self.isEditorApp($0, forFileName: fileName) }
+            .map { Self.option(for: $0) }
+        return EditorSelection.menuPlan(alwaysUse: alwaysUseEditor, preferred: preferred,
+                                        defaultApplication: defaultOption, recent: recents,
+                                        detected: detected)
+    }
+
+    /// Text and source-code editors installed on this Mac, for Settings ▸ Editor. The list is only
+    /// a shortcut: the app picker still accepts any `.app` bundle.
+    static func detectedEditors() -> [URL] {
+        let sampleFiles = ["Untitled.txt", "Untitled.swift", "Untitled.json"]
+        var candidates = Set<URL>()
+        for name in sampleFiles {
+            let type = EditorSelection.contentType(forFileName: name)
+            for app in NSWorkspace.shared.urlsForApplications(toOpen: type) {
+                candidates.insert(app.standardizedFileURL)
+            }
+        }
+        for identifier in EditorSelection.knownEditorBundleIDs {
+            if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
+                candidates.insert(app.standardizedFileURL)
+            }
+        }
+        return candidates.filter { app in
+            guard isValidEditorApp(app) else { return false }
+            let metadata = editorMetadata(of: app)
+            if EditorSelection.isKnownEditor(bundleIdentifier: metadata.bundleIdentifier) { return true }
+            return sampleFiles.contains { name in
+                EditorSelection.isEditor(bundleIdentifier: metadata.bundleIdentifier,
+                                         documentTypes: metadata.documentTypes, forFileName: name)
+            }
+        }.sorted { appName($0).localizedCaseInsensitiveCompare(appName($1)) == .orderedAscending }
     }
 
     /// The application macOS would open this file with.
@@ -202,16 +237,32 @@ final class RemoteEdits {
         Bundle(url: app)?.bundleIdentifier ?? app.standardizedFileURL.path
     }
 
+    private static func option(for app: URL) -> EditorAppOption {
+        EditorAppOption(url: app.standardizedFileURL, key: identity(of: app))
+    }
+
+    private static func editorMetadata(of app: URL) -> (bundleIdentifier: String?, documentTypes: [[String: Any]]) {
+        guard let bundle = Bundle(url: app) else { return (nil, []) }
+        let documentTypes = bundle.infoDictionary?["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
+        return (bundle.bundleIdentifier, documentTypes)
+    }
+
+    private static func isEditorApp(_ app: URL, forFileName fileName: String) -> Bool {
+        guard app.standardizedFileURL != Bundle.main.bundleURL.standardizedFileURL else { return false }
+        let metadata = editorMetadata(of: app)
+        return EditorSelection.isEditor(bundleIdentifier: metadata.bundleIdentifier,
+                                        documentTypes: metadata.documentTypes, forFileName: fileName)
+    }
+
     private static func contentType(for fileName: String) -> UTType {
-        let ext = (fileName as NSString).pathExtension.lowercased()
-        if !ext.isEmpty, let type = UTType(filenameExtension: ext) { return type }
-        return .plainText
+        EditorSelection.contentType(forFileName: fileName)
     }
 
     /// Ensures a path remembered in preferences still points to a real `.app` bundle outside
-    /// shared temporary directories.
+    /// shared temporary directories. Tether itself is not offered as an editor.
     static func isValidEditorApp(_ url: URL) -> Bool {
         let std = url.standardizedFileURL
+        guard std != Bundle.main.bundleURL.standardizedFileURL else { return false }
         guard std.pathExtension.lowercased() == "app" else { return false }
         let path = std.path
         let tempDirs = ["/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/",

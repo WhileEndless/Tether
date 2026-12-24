@@ -488,6 +488,12 @@ public enum ProbeParser {
         let s = sections(text)
         var out: [RemoteSessionEntry] = []
         var seen = Set<String>()
+        var screenCreated: [String: Date] = [:]
+        for line in s["screencreated"] ?? [] {
+            let f = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard f.count == 2, let epoch = Double(f[1]), epoch > 0 else { continue }
+            screenCreated[f[0]] = Date(timeIntervalSince1970: epoch)
+        }
         let panes = tmuxPanes(s["tmuxpanes"] ?? [], foreground: s["fg"] ?? [], agents: s["agents"] ?? [],
                               titles: s["tmuxtitles"] ?? [])
         /// A name Tether can show and attach to: not absurdly long, nothing a line cannot hold.
@@ -513,9 +519,14 @@ public enum ProbeParser {
                   let dot = first.firstIndex(of: ".") else { continue }
             let name = String(first[first.index(after: dot)...])
             guard usable(name), prefix.isEmpty || name.hasPrefix(prefix), seen.insert("screen:" + name).inserted else { continue }
-            out.append(RemoteSessionEntry(kind: .screen, name: name, created: nil, attached: t.contains("Attached")))
+            out.append(RemoteSessionEntry(kind: .screen, name: name, created: screenCreated[name], attached: t.contains("Attached")))
         }
         return out
+    }
+
+    /// The single session returned by `ProbeScripts.sessionDetails`, if the host reported it.
+    public static func sessionDetails(_ text: String) -> RemoteSessionEntry? {
+        remoteSessions(text).first
     }
 
     /// `session|window|name|windowActive|paneActive|paneID|tty|command|path` lines, keyed by session.
