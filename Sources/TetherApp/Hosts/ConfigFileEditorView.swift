@@ -13,13 +13,40 @@ struct ConfigFileEditorView: View {
     /// The file is there but could not be read: an empty editor saved would replace it.
     @State private var readFailed = false
     @State private var loadedURL: URL?
+    @State private var sourceID = ""
+
+    private var roots: [SSHConfigRoot] { model.config.roots }
+
+    private var selectedRoot: SSHConfigRoot? {
+        roots.first { $0.id == sourceID }
+            ?? roots.first { $0.kind == .shared }
+            ?? roots.first
+    }
+
+    private var selectedURL: URL? { selectedRoot?.url }
+
+    private var sourceBinding: Binding<String> {
+        Binding(
+            get: { selectedRoot?.id ?? "" },
+            set: { sourceID = $0 }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading) {
-                    Text("SSH Config").font(.headline)
-                    Text(model.settings.resolvedSSHConfigURL.path(percentEncoded: false)
+                    HStack(spacing: 8) {
+                        Text("SSH Config").font(.headline)
+                        if roots.count > 1 {
+                            Picker("Source", selection: sourceBinding) {
+                                ForEach(roots) { Text($0.name).tag($0.id) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 190)
+                        }
+                    }
+                    Text((selectedURL?.path(percentEncoded: false) ?? "")
                         .replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false), with: "~/"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -29,7 +56,7 @@ struct ConfigFileEditorView: View {
             .padding()
             TextEditor(text: $text)
                 .font(.system(.body, design: .monospaced))
-                .disabled(loadedURL != model.settings.resolvedSSHConfigURL || readFailed)
+                .disabled(loadedURL != selectedURL || readFailed)
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .background(Color(nsColor: .textBackgroundColor))
@@ -42,7 +69,7 @@ struct ConfigFileEditorView: View {
                 Button("Save") { save() }
                     .keyboardShortcut("s")
                     .prominentGlassButtonStyle()
-                    .disabled(text == original || readFailed || loadedURL != model.settings.resolvedSSHConfigURL)
+                    .disabled(text == original || readFailed || loadedURL != selectedURL)
             }
             .padding()
         }
@@ -54,15 +81,15 @@ struct ConfigFileEditorView: View {
             let count = await Task.detached { SSHConfigDocument(text: snapshot).hosts.count }.value
             if !Task.isCancelled { hostCount = count }
         }
-        .task(id: model.settings.resolvedSSHConfigURL) {
-            let url = model.settings.resolvedSSHConfigURL
+        .task(id: selectedURL) {
+            guard let url = selectedURL else { return }
             loadedURL = nil
             readFailed = false
             error = nil
             let result = await Task.detached {
                 Result { try String(contentsOf: url, encoding: .utf8) }
             }.value
-            guard !Task.isCancelled, url == model.settings.resolvedSSHConfigURL else { return }
+            guard !Task.isCancelled, url == selectedURL else { return }
             switch result {
             case .success(let value): original = value
             case .failure(let failure as NSError) where failure.domain == NSCocoaErrorDomain && failure.code == NSFileReadNoSuchFileError:
@@ -78,8 +105,9 @@ struct ConfigFileEditorView: View {
     }
 
     private func save() {
+        guard let url = selectedURL else { return }
         do {
-            let doc = SSHConfigDocument(text: text, sourceURL: model.settings.resolvedSSHConfigURL)
+            let doc = SSHConfigDocument(text: text, sourceURL: url)
             try SSHConfigLibrary.write(doc, backupDirectory: model.configBackupDirectory)
             model.reloadConfig()
             dismiss()

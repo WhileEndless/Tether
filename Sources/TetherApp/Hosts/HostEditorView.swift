@@ -26,6 +26,7 @@ struct HostEditorView: View {
     @State private var user = ""
     @State private var port = ""
     @State private var proxyJump = ""
+    @State private var sourceID = ""
     @State private var auth: AuthMethod = .agent
     @State private var identityFile = ""
     @State private var password = ""
@@ -53,6 +54,12 @@ struct HostEditorView: View {
                     TextField("Host name or IP", text: $hostName, prompt: Text("server.example.com"))
                     TextField("User", text: $user, prompt: Text("Default"))
                     TextField("Port", text: $port, prompt: Text("22"))
+                    Picker("Save to", selection: $sourceID) {
+                        ForEach(model.settings.activeSSHConfigSources) { source in
+                            Text(source.name).tag(source.id)
+                        }
+                    }
+                    .help("Tether Private stays private to Tether. The shared config is read by ssh and other apps.")
                 }
 
                 Section {
@@ -186,6 +193,7 @@ struct HostEditorView: View {
         let aliasName = request.alias
         if let a = aliasName, let entry = model.config.entry(for: a) {
             alias = a
+            sourceID = model.rootID(for: a) ?? model.settings.resolvedDefaultNewHostSourceID
             hostName = entry.hostName ?? ""
             user = entry.user ?? ""
             port = entry.value("Port") ?? ""
@@ -211,6 +219,9 @@ struct HostEditorView: View {
             user = u ?? ""
             port = p.map(String.init) ?? ""
             proxyJump = j ?? ""
+        }
+        if sourceID.isEmpty {
+            sourceID = model.settings.resolvedDefaultNewHostSourceID
         }
     }
 
@@ -239,10 +250,7 @@ struct HostEditorView: View {
 
         do {
             if let old = request.alias {
-                try model.editConfig(alias: old) { doc in
-                    try doc.renameHost(old, to: newAlias)
-                    try doc.replaceOptions(forHost: newAlias, with: options)
-                }
+                try model.saveConfigHost(oldAlias: old, newAlias: newAlias, rootID: sourceID, options: options)
                 if old != newAlias {
                     model.updateMetadata(for: newAlias) { $0 = model.metadata(for: old) }
                     model.renameSyncTarget(from: old, to: newAlias)
@@ -257,7 +265,7 @@ struct HostEditorView: View {
                     }
                 }
             } else {
-                try model.editConfig(alias: nil) { try $0.addHost(newAlias, options: options) }
+                try model.saveConfigHost(oldAlias: nil, newAlias: newAlias, rootID: sourceID, options: options)
             }
             model.updateMetadata(for: newAlias) {
                 $0.groupID = groupID

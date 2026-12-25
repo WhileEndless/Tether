@@ -38,8 +38,10 @@ public struct SSHOptions: Sendable, Equatable {
     }
 
     public init(settings: AppSettings) {
-        let custom = settings.sshConfigPath.isEmpty ? nil : settings.resolvedSSHConfigURL
-        self.init(sshBinary: settings.sshBinary, scpBinary: settings.scpBinary, configFile: custom,
+        // Always pass a derived config: it Includes every enabled source (Tether Private, external
+        // files and the shared config) plus the system config when the shared path is the default.
+        self.init(sshBinary: settings.sshBinary, scpBinary: settings.scpBinary,
+                  configFile: SSHConfigComposer.effectiveURL(for: settings),
                   useControlMaster: settings.useControlMaster, controlPersistSeconds: settings.controlPersistSeconds,
                   serverAliveInterval: settings.serverAliveInterval, serverAliveCountMax: settings.serverAliveCountMax,
                   hostKeyPolicy: settings.hostKeyPolicy)

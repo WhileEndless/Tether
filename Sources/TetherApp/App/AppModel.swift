@@ -186,7 +186,9 @@ final class AppModel {
     @ObservationIgnored var commandHubs: [String: CommandHub] = [:]
     /// What runs in each terminal (see `AppModel+Commands`).
     var commandSamplers: [UUID: CommandSampler] = [:]
-    @ObservationIgnored private var configWatcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var configWatchers: [DispatchSourceFileSystemObject] = []
+    @ObservationIgnored private var configWatchRetry: DispatchWorkItem?
+    @ObservationIgnored private var configWatchGeneration = 0
 
     var settings: AppSettings {
         get { settingsStore.settings }
@@ -203,6 +205,14 @@ final class AppModel {
         // Another Tether already uses this data folder: show that one instead of running twice.
         if !InstanceLock.acquire() { Self.handOverToRunningCopy() }
         let store = SettingsStore.shared
+        // The derived config must exist before the first connection can start.
+        let initialConfigError: String?
+        do {
+            _ = try SSHConfigComposer.writeEffectiveConfig(for: store.settings)
+            initialConfigError = nil
+        } catch {
+            initialConfigError = "The combined SSH config could not be prepared: \(error.localizedDescription)"
+        }
         sessions = SessionManager(settings: store)
         transfers = TransferManager(options: { SSHOptions(settings: store.settings) }, policy: {
             TransferPolicy(parallel: store.settings.transferParallel, archiveMode: store.settings.transferArchiveMode,
@@ -213,8 +223,9 @@ final class AppModel {
         remoteEdits = RemoteEdits(transfers: transfers) { target in
             RemoteFileSystem(executor: RemoteExecutor(target: target, options: SSHOptions(settings: store.settings)))
         }
-        config = SSHConfigLibrary(mainURL: store.settings.resolvedSSHConfigURL)
+        config = SSHConfigLibrary(roots: Self.sshConfigRoots(from: store.settings))
         library = libraryStore.load() ?? HostLibrary()
+        configError = initialConfigError
         syncManager.isAsleep = { [weak self] in self?.isAsleep ?? false }
         syncManager.onSyncFinished = { [weak self] profile, summary, failed in
             guard let self else { return }
@@ -332,7 +343,7 @@ final class AppModel {
         }
         let keep = remoteEdits.activeFolderNames
         DispatchQueue.global(qos: .utility).async { AppPaths.removeLeftovers(keepRemoteEditFolders: keep); PasteboardFiles.removeOldFiles() }
-        watchConfigFile()
+        watchConfigFiles()
         // Platforms detected earlier (Windows or Unix-like) are known before the first connection;
         // newly detected ones are remembered per host.
         PlatformCache.shared.seed(library.metadata.compactMapValues(\.platform))
@@ -641,25 +652,46 @@ final class AppModel {
         libraryStore.saveSoon(library)
     }
 
+    /// Converts the settings' sources to the library's roots, in effective order.
+    nonisolated static func sshConfigRoots(from settings: AppSettings) -> [SSHConfigRoot] {
+        settings.activeSSHConfigSources.map { source in
+            let kind: SSHConfigRoot.Kind
+            switch source.kind {
+            case .tetherPrivate: kind = .tetherPrivate
+            case .external: kind = .external
+            case .shared: kind = .shared
+            }
+            return SSHConfigRoot(id: source.id, kind: kind, name: source.name, url: source.url)
+        }
+    }
+
     @ObservationIgnored private var configRevision = 0
     @ObservationIgnored private var configRead: Task<Void, Never>?
     @discardableResult
     func reloadConfig() -> Task<Void, Never> {
         configRevision += 1
         let revision = configRevision
-        let url = settings.resolvedSSHConfigURL
+        let snapshot = settings
+        let roots = Self.sshConfigRoots(from: snapshot)
         let old = config
         configRead?.cancel()
+        do {
+            try SSHConfigComposer.writeEffectiveConfig(for: snapshot)
+            configError = nil
+        } catch {
+            configError = "The combined SSH config could not be prepared: \(error.localizedDescription)"
+        }
         let read = Task {
             let loaded = await Task.detached {
-                guard old.mainURL == url else { return SSHConfigLibrary(mainURL: url) }
+                guard old.roots == roots else { return SSHConfigLibrary(roots: roots) }
                 var next = old
                 next.reload()
                 return next
             }.value
-            guard !Task.isCancelled, revision == configRevision, url == settings.resolvedSSHConfigURL else { return }
+            guard !Task.isCancelled, revision == configRevision,
+                  roots == Self.sshConfigRoots(from: settings) else { return }
             config = loaded
-            watchConfigFile()
+            watchConfigFiles()
             configChanged()
         }
         configRead = read
@@ -677,16 +709,34 @@ final class AppModel {
     }
 
     /// Applies a change to the ssh config and reloads it.
-    func editConfig(alias: String?, _ change: (inout SSHConfigDocument) throws -> Void) throws {
-        guard config.mainURL == settings.resolvedSSHConfigURL else {
+    /// - Parameter rootID: destination source for new hosts; nil uses the configured default.
+    func editConfig(alias: String?, rootID: String? = nil, _ change: (inout SSHConfigDocument) throws -> Void) throws {
+        guard config.roots == Self.sshConfigRoots(from: settings) else {
             throw NSError(domain: "Tether.SSHConfig", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "The selected SSH config is still loading. Try saving again once its hosts appear."
             ])
         }
-        try config.edit(alias: alias, backupDirectory: configBackupDirectory, change)
+        let destination = rootID ?? (alias == nil ? settings.resolvedDefaultNewHostSourceID : nil)
+        try config.edit(alias: alias, rootID: destination, backupDirectory: configBackupDirectory, change)
         configChanged()
         reloadConfig()
     }
+
+    /// Saves a host to the chosen source, including renaming and moving between sources.
+    func saveConfigHost(oldAlias: String?, newAlias: String, rootID: String?, options: [(String, String)]) throws {
+        guard config.roots == Self.sshConfigRoots(from: settings) else {
+            throw NSError(domain: "Tether.SSHConfig", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "The selected SSH config is still loading. Try saving again once its hosts appear."
+            ])
+        }
+        let destination = rootID ?? (oldAlias == nil ? settings.resolvedDefaultNewHostSourceID : nil)
+        try config.saveHost(oldAlias: oldAlias, newAlias: newAlias, rootID: destination,
+                            options: options, backupDirectory: configBackupDirectory)
+        configChanged()
+        reloadConfig()
+    }
+
+    func rootID(for alias: String) -> String? { config.rootID(for: alias) }
 
     func removeHost(_ alias: String) throws {
         try editConfig(alias: alias) { try $0.removeHost(alias) }
@@ -728,35 +778,47 @@ final class AppModel {
         passwordCache.forget(login: key, reason: "its saved password was changed or removed")
     }
 
-    private func watchConfigFile() {
-        configWatcher?.cancel()
-        configWatcher = nil
-        let url = settings.resolvedSSHConfigURL
-        let fd = open(url.path, O_EVTONLY)
-        guard fd >= 0 else {
-            // No ssh_config yet (a first launch): looked for again, so one made later is read.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, self.configWatcher == nil else { return }
-                if FileManager.default.fileExists(atPath: url.path) {
-                    self.reloadConfig()
-                } else {
-                    self.watchConfigFile()
+    private func watchConfigFiles() {
+        configWatchRetry?.cancel()
+        configWatchRetry = nil
+        configWatchGeneration += 1
+        let generation = configWatchGeneration
+        for watcher in configWatchers { watcher.cancel() }
+        configWatchers.removeAll()
+        let urls = config.roots.map(\.url)
+        var missing = false
+        for url in urls {
+            let fd = open(url.path, O_EVTONLY)
+            if fd < 0 {
+                missing = true
+                continue
+            }
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.reloadConfig()
+                // Atomic saves replace the file; re-arm the watcher on the new inode.
+                if source.data.contains(.rename) || source.data.contains(.delete) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        self?.watchConfigFiles()
+                    }
                 }
             }
-            return
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            configWatchers.append(source)
         }
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
-        source.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.reloadConfig()
-            // Atomic saves replace the file; re-arm the watcher on the new inode.
-            if source.data.contains(.rename) || source.data.contains(.delete) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.watchConfigFile() }
+        if missing {
+            // A source not there yet (first launch or an optional external file): look again later,
+            // so one made afterwards is read.
+            let retry = DispatchWorkItem { [weak self] in
+                guard let self, self.configWatchGeneration == generation else { return }
+                self.configWatchRetry = nil
+                self.watchConfigFiles()
             }
+            configWatchRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: retry)
         }
-        source.setCancelHandler { close(fd) }
-        source.resume()
-        configWatcher = source
     }
 
     // MARK: Sessions
@@ -1289,7 +1351,17 @@ final class AppModel {
                                  compressAfterDays: settings.compressRecordingsAfterDays,
                                  partMB: settings.recordingPartMB, shortenLargestFirst: settings.recordingShortenLargestFirst,
                                  minFreeGB: settings.recordingProtectFreeSpace ? settings.recordingMinFreeGB : 0)
-        if config.mainURL != settings.resolvedSSHConfigURL { reloadConfig() }
+        let sshRoots = Self.sshConfigRoots(from: settings)
+        if config.roots != sshRoots {
+            reloadConfig()
+        } else {
+            do {
+                try SSHConfigComposer.writeEffectiveConfig(for: settings)
+                configError = nil
+            } catch {
+                configError = "The combined SSH config could not be prepared: \(error.localizedDescription)"
+            }
+        }
         applyCommandSettings()
         for s in sessions.sessions { applyAgentSettings(to: s) }
         // Open file tabs and command watchers use the new ssh settings from now on too.

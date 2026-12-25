@@ -5,13 +5,18 @@ import Foundation
 public enum AppPaths {
     public static let appName = "Tether"
 
-    /// ~/Library/Application Support/Tether (overridable with TETHER_SUPPORT_DIR for tests).
-    public static var supportDirectory: URL {
+    /// ~/Library/Application Support/Tether without creating it (safe for computing paths in tests).
+    static var rawSupportDirectory: URL {
         if let custom = debugOverride("TETHER_SUPPORT_DIR") {
-            return ensure(URL(fileURLWithPath: custom, isDirectory: true))
+            return URL(fileURLWithPath: custom, isDirectory: true)
         }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return ensure(base.appendingPathComponent(appName, isDirectory: true))
+        return base.appendingPathComponent(appName, isDirectory: true)
+    }
+
+    /// ~/Library/Application Support/Tether (overridable with TETHER_SUPPORT_DIR for tests).
+    public static var supportDirectory: URL {
+        ensure(rawSupportDirectory)
     }
 
     /// Terminal recordings (session backups).
@@ -154,6 +159,22 @@ public enum AppPaths {
 
     public static var userSSHDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+    }
+
+    /// Tether's own SSH configuration folder, private to this user and kept out of ~/.ssh.
+    /// The folder is created (0700) when Tether first writes the private or derived config.
+    public static var sshConfigDirectory: URL {
+        rawSupportDirectory.appendingPathComponent("SSHConfig", isDirectory: true)
+    }
+
+    /// Hosts kept by Tether in its private source (not shared with other programs).
+    public static var tetherPrivateSSHConfig: URL {
+        sshConfigDirectory.appendingPathComponent("private.conf")
+    }
+
+    /// Derived ssh_config files generated from all enabled sources (see `SSHConfigComposer`).
+    public static var effectiveSSHConfigDirectory: URL {
+        sshConfigDirectory.appendingPathComponent("Effective", isDirectory: true)
     }
 
     /// ~/.ssh/config (overridable with TETHER_SSH_CONFIG for tests and the demo).

@@ -80,7 +80,7 @@ private struct SettingsSearchResults: View {
         .init(target: .tab(.monitoring), title: "Host monitoring", detail: "host panel, background monitoring, status bar, processes, history, traffic and logs"),
         .init(target: .tab(.security), title: "Security and app lock", detail: "encryption, lock, privacy and protected app access"),
         .init(target: .tab(.passwords), title: "Passwords and sign-in memory", detail: "Keychain, password prompts, remembered sign-ins and lock behavior"),
-        .init(target: .tab(.ssh), title: "SSH configuration", detail: "ssh config, host keys, connection sharing, keys and control master"),
+        .init(target: .tab(.ssh), title: "SSH configuration", detail: "ssh config, host keys, connection sharing, keys, control master and Cyberduck import"),
     ]
     var body: some View {
         let words = query.lowercased().split(whereSeparator: { $0.isWhitespace })
@@ -976,17 +976,48 @@ private struct CodingAgentSettings: View {
 
 private struct SSHSettings: View {
     @Environment(AppModel.self) private var model
+    @State private var showCyberduckImport = false
+    @State private var sourceError: String?
 
     var body: some View {
         @Bindable var store = model.settingsStore
         Form {
             Section("Configuration") {
-                GuardedPathRow(title: "Config file", keyPath: \.sshConfigPath, placeholder: "~/.ssh/config", defaultValue: "")
+                GuardedPathRow(title: "Shared config file", keyPath: \.sshConfigPath, placeholder: "~/.ssh/config", defaultValue: "")
                 GuardedPathRow(title: "ssh program", keyPath: \.sshBinary, placeholder: "/usr/bin/ssh", defaultValue: "/usr/bin/ssh")
                 GuardedPathRow(title: "scp program", keyPath: \.scpBinary, placeholder: "/usr/bin/scp", defaultValue: "/usr/bin/scp")
                 Picker("Unknown host keys", selection: model.guardedSetting(\.hostKeyPolicy, reason: "accept new host keys automatically") { _, new in new == .acceptNew }) {
                     ForEach(HostKeyPolicy.allCases) { Text($0.title).tag($0) }
                 }
+            }
+            Section {
+                ForEach(model.settings.sshConfigSources()) { source in
+                    sourceRow(source)
+                }
+                HStack {
+                    Button("Add Config File…") { addExternalConfig() }
+                    Spacer()
+                    Picker("New hosts go to", selection: defaultSourceBinding) {
+                        ForEach(model.settings.activeSSHConfigSources) { source in
+                            Text(source.name).tag(source.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+                if let sourceError {
+                    Label(sourceError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.red)
+                }
+                if let configError = model.configError {
+                    Label(configError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.red)
+                }
+            } header: {
+                Text("Config Sources")
+            } footer: {
+                Text("ssh reads these files in order: Tether Private, enabled external files, then the shared config. Relative Include paths resolve from ~/.ssh; when the shared config is the default, the system /etc/ssh/ssh_config is read last. Tether passes the combined file to its own ssh and scp commands only.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Toggle("Share one connection per host (ControlMaster)", isOn: $store.settings.useControlMaster)
@@ -1004,9 +1035,150 @@ private struct SSHSettings: View {
                 Text("Terminals, file transfers, port forwards and monitoring reuse one signed-in connection per server, so you sign in (and pass jump hosts) only once, however many tabs are open. It stays open while Tether runs. Quitting closes it (the sessions on the server keep running), unless you keep it open: then relaunching within that time signs in nobody.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Import SFTP hosts from Cyberduck")
+                        Text("Reads Cyberduck .duck files or its Bookmarks folder. Passwords, passphrases and key files are not imported.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Import from Cyberduck…") { showCyberduckImport = true }
+                }
+            } header: {
+                Text("Import")
+            }
             SSHKeysSection()
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showCyberduckImport) {
+            CyberduckImportView().appLockCover()
+        }
+    }
+
+    @ViewBuilder
+    private func sourceRow(_ source: SSHConfigSourceDescriptor) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: source.enabled ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(source.enabled ? .green : .secondary)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.name)
+                Text(displayPath(source.path))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(source.path)
+                if source.kind == .tetherPrivate {
+                    Text("Private to Tether; other apps do not read this file.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if source.kind == .external, let index = externalIndex(source.id) {
+                Toggle("Enabled", isOn: Binding(
+                    get: { model.settings.externalSSHConfigs.indices.contains(index) ? model.settings.externalSSHConfigs[index].enabled : false },
+                    set: { value in updateExternals { list in
+                        guard list.indices.contains(index) else { return }
+                        list[index].enabled = value
+                    } }))
+                    .labelsHidden()
+                    .help("Read this file in the combined SSH config")
+                Button { moveExternal(index, by: -1) } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .buttonStyle(.borderless)
+                .disabled(index == 0)
+                .help("Read earlier")
+                Button { moveExternal(index, by: 1) } label: {
+                    Image(systemName: "arrow.down")
+                }
+                .buttonStyle(.borderless)
+                .disabled(index >= model.settings.externalSSHConfigs.count - 1)
+                .help("Read later")
+                Button(role: .destructive) { removeExternal(at: index) } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("Remove this source from Tether (the file itself is not deleted)")
+            }
+        }
+    }
+
+    private func externalIndex(_ id: String) -> Int? {
+        model.settings.externalSSHConfigs.firstIndex { $0.sourceID == id }
+    }
+
+    private var defaultSourceBinding: Binding<String> {
+        Binding(
+            get: { model.settings.resolvedDefaultNewHostSourceID },
+            set: { newValue in
+                model.guardedSetting(\.defaultNewHostSourceID,
+                                     reason: "change where new hosts are saved") { _, _ in true }.wrappedValue = newValue
+            })
+    }
+
+    private func updateExternals(_ change: (inout [ExternalSSHConfig]) -> Void) {
+        let binding = model.guardedSetting(\.externalSSHConfigs,
+                                           reason: "change the SSH config files Tether reads") { _, _ in true }
+        var list = binding.wrappedValue
+        change(&list)
+        sourceError = nil
+        binding.wrappedValue = list
+    }
+
+    private func addExternalConfig() {
+        let panel = NSOpenPanel()
+        panel.title = "Add SSH Config File"
+        panel.prompt = "Add"
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.showsHiddenFiles = true
+        guard panel.runModal() == .OK else { return }
+        let existing = Set(model.settings.externalSSHConfigs.map { $0.resolvedURL.standardizedFileURL.path })
+        var additions: [ExternalSSHConfig] = []
+        var seen = existing
+        for url in panel.urls {
+            let path = url.standardizedFileURL.path
+            guard !seen.contains(path) else { continue }
+            seen.insert(path)
+            additions.append(ExternalSSHConfig(name: url.lastPathComponent, path: path))
+        }
+        guard !additions.isEmpty else {
+            sourceError = "That config file is already in the list."
+            return
+        }
+        updateExternals { $0.append(contentsOf: additions) }
+    }
+
+    private func moveExternal(_ index: Int, by delta: Int) {
+        let destination = index + delta
+        guard model.settings.externalSSHConfigs.indices.contains(destination) else { return }
+        updateExternals { list in
+            guard list.indices.contains(index), list.indices.contains(destination) else { return }
+            list.swapAt(index, destination)
+        }
+    }
+
+    private func removeExternal(at index: Int) {
+        let removed = model.settings.externalSSHConfigs.indices.contains(index)
+            ? model.settings.externalSSHConfigs[index] : nil
+        updateExternals { list in
+            guard list.indices.contains(index) else { return }
+            list.remove(at: index)
+        }
+        if let removed, model.settings.defaultNewHostSourceID == removed.sourceID {
+            model.guardedSetting(\.defaultNewHostSourceID,
+                                 reason: "change where new hosts are saved") { _, _ in true }
+                .wrappedValue = SSHConfigSourceDescriptor.privateID
+        }
+    }
+
+    private func displayPath(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let prefix = home.hasSuffix("/") ? home : home + "/"
+        return path.hasPrefix(prefix) ? "~" + path.dropFirst(home.count) : path
     }
 }
 

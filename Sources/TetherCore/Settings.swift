@@ -571,6 +571,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     // SSH
     public var sshConfigPath: String = ""     // empty = ~/.ssh/config
+    /// Extra ssh_config files read after Tether Private and before the shared config.
+    public var externalSSHConfigs: [ExternalSSHConfig] = []
+    /// Source ID where Add Host saves by default ("private", "shared" or "external:<uuid>").
+    public var defaultNewHostSourceID: String = "private"
     public var sshBinary = "/usr/bin/ssh"
     public var scpBinary = "/usr/bin/scp"
     public var useControlMaster = true
@@ -785,6 +789,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         d(.detectPasswordPrompts, &detectPasswordPrompts)
         d(.autoFillPasswordPrompts, &autoFillPasswordPrompts)
         d(.sshConfigPath, &sshConfigPath)
+        d(.externalSSHConfigs, &externalSSHConfigs)
+        d(.defaultNewHostSourceID, &defaultNewHostSourceID)
         d(.sshBinary, &sshBinary)
         d(.scpBinary, &scpBinary)
         d(.useControlMaster, &useControlMaster)

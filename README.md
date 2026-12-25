@@ -79,11 +79,13 @@ Search across every terminal, the archive and recordings.
 
 **Hosts and connections**
 - Comment-preserving editor for `~/.ssh/config` (and `Include`d files), with backups before each save.
+- **SSH config sources:** Tether keeps hosts private to itself in `~/Library/Application Support/Tether/SSHConfig/private.conf`, can read extra external config files, and reads `~/.ssh/config` as the shared config. Settings ▸ SSH lists the sources, lets you enable, reorder and add external files, and chooses where new hosts go; the host editor can move a host between sources. Tether's own `ssh` and `scp` commands receive a generated `-F` file that includes the enabled sources in order. Other apps never see the private hosts unless you move them to the shared config.
 - Jump host chains (ProxyJump), each hop with its own saved password.
 - *Identify by name* (HostKeyAlias), so an address reused on another network is not confused with your host.
 - Direct connections (user, host, port, jump host, password or key) without saving anything.
 - One authenticated connection per host (ControlMaster), shared by terminals, transfers, monitoring and port forwards; one sign-in however many of them start at once. Hosts behind the same jump host share its connection.
 - Connections survive short outages, Wi-Fi changes, the screen locking and sleep: patient keep-alives keep firewalls from forgetting idle ones but end a connection only after 10 minutes without any answer; servers are not sent data while the Mac sleeps; after waking each connection is checked over its own link without running anything on the server, and only a dead one is replaced. With connection sharing on, your ssh_config's ConnectTimeout and keep-alive interval are kept. See [docs/connections-and-passwords.md](docs/connections-and-passwords.md).
+- **Cyberduck import:** Settings ▸ SSH ▸ Import from Cyberduck… previews SFTP bookmarks from exported `.duck` files or Cyberduck’s Bookmarks folder, then adds the chosen hosts to the SSH config. Hostname, user, port, SSH key path, notes and the initial folder are imported; passwords, passphrases and key contents are never read, and existing hosts are never overwritten.
 - Passwords stay in the keychain and reach `ssh` via a private askpass bridge.
 - **SSH keys:** *Set Up SSH Key…* on a host creates a key (Ed25519, or RSA 4096 for older servers), with or without a passphrase (typed twice), adds it to the server's `authorized_keys`, checks that the key alone logs in, and sets it in your SSH config. An existing key can be used instead. Existing files are never replaced. It is offered only where key login doesn't already work.
 - **Keys with a passphrase:** when ssh asks for it, Tether answers with the passphrase it keeps in your keychain (after Touch ID, if you turned that on), or asks you and can remember it — once per key file, however many hosts and tabs use it (see [docs/connections-and-passwords.md](docs/connections-and-passwords.md#key-passphrases)). Optionally new keys also go to the macOS ssh-agent for Terminal and git. Settings ▸ SSH ▸ Keys lists your keys and adds, changes or removes a passphrase.
@@ -230,6 +232,7 @@ Your data stays until you remove it:
 | Settings, host groups, session list, recordings | `~/Library/Application Support/Tether` |
 | Saved passwords | Login keychain (search for "Tether" in Keychain Access) |
 | Your SSH config | `~/.ssh/config` — Tether edits it only when you save a host, and keeps a backup; a file it could not read is never written |
+| Tether's private SSH config | `~/Library/Application Support/Tether/SSHConfig/private.conf` (and derived files under `Effective/`) — private to Tether, mode `0600` |
 
 Tether sessions that are still running on servers can be ended from the sidebar (*Terminate*) before uninstalling, or later with `tmux kill-session -t tether-…` on the server.
 

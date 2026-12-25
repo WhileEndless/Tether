@@ -16,6 +16,8 @@ public struct SecuritySettings: Codable, Equatable, Sendable {
     public var autoFillPasswordPrompts: Bool
     public var sshBinary: String
     public var sshConfigPath: String
+    public var externalSSHConfigs: [ExternalSSHConfig]
+    public var defaultNewHostSourceID: String
     public var scpBinary: String
     public var authGraceSeconds: Int
     public var lockOnSleep: Bool
@@ -40,6 +42,8 @@ public struct SecuritySettings: Codable, Equatable, Sendable {
         autoFillPasswordPrompts = try c.decodeIfPresent(Bool.self, forKey: .autoFillPasswordPrompts) ?? d.autoFillPasswordPrompts
         sshBinary = try c.decodeIfPresent(String.self, forKey: .sshBinary) ?? d.sshBinary
         sshConfigPath = try c.decodeIfPresent(String.self, forKey: .sshConfigPath) ?? d.sshConfigPath
+        externalSSHConfigs = try c.decodeIfPresent([ExternalSSHConfig].self, forKey: .externalSSHConfigs) ?? d.externalSSHConfigs
+        defaultNewHostSourceID = try c.decodeIfPresent(String.self, forKey: .defaultNewHostSourceID) ?? d.defaultNewHostSourceID
         scpBinary = try c.decodeIfPresent(String.self, forKey: .scpBinary) ?? d.scpBinary
         authGraceSeconds = try c.decodeIfPresent(Int.self, forKey: .authGraceSeconds) ?? d.authGraceSeconds
         lockOnSleep = try c.decodeIfPresent(Bool.self, forKey: .lockOnSleep) ?? d.lockOnSleep
@@ -61,6 +65,8 @@ public struct SecuritySettings: Codable, Equatable, Sendable {
         autoFillPasswordPrompts = s.autoFillPasswordPrompts
         sshBinary = s.sshBinary
         sshConfigPath = s.sshConfigPath
+        externalSSHConfigs = s.externalSSHConfigs
+        defaultNewHostSourceID = s.defaultNewHostSourceID
         scpBinary = s.scpBinary
         authGraceSeconds = s.authGraceSeconds
         lockOnSleep = s.lockOnSleep
@@ -93,6 +99,8 @@ public struct SecuritySettings: Codable, Equatable, Sendable {
         s.autoFillPasswordPrompts = autoFillPasswordPrompts
         s.sshBinary = sshBinary
         s.sshConfigPath = sshConfigPath
+        s.externalSSHConfigs = externalSSHConfigs
+        s.defaultNewHostSourceID = defaultNewHostSourceID
         s.scpBinary = scpBinary
         s.authGraceSeconds = authGraceSeconds
         s.lockOnSleep = lockOnSleep
@@ -116,6 +124,8 @@ public struct SecuritySettings: Codable, Equatable, Sendable {
         if autoFillPasswordPrompts != other.autoFillPasswordPrompts { names.append("Fill saved passwords automatically") }
         if sshBinary != other.sshBinary { names.append("ssh program") }
         if sshConfigPath != other.sshConfigPath { names.append("SSH config file") }
+        if externalSSHConfigs != other.externalSSHConfigs { names.append("External SSH config files") }
+        if defaultNewHostSourceID != other.defaultNewHostSourceID { names.append("Default SSH config source for new hosts") }
         if scpBinary != other.scpBinary { names.append("scp program") }
         if authGraceSeconds != other.authGraceSeconds { names.append("Touch ID grace period") }
         if lockOnSleep != other.lockOnSleep { names.append("Lock on sleep") }
