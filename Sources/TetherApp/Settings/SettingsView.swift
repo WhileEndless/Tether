@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 import MonitorKit
@@ -49,10 +50,152 @@ struct SettingsView: View {
             PasswordSettings().tabItem { Label("Passwords", systemImage: "key") }.tag(SettingsTab.passwords)
             SSHSettings().tabItem { Label("SSH", systemImage: "lock.shield") }.tag(SettingsTab.ssh)
         }
+        .background(SettingsToolbarTabFix(
+            selectedIndex: SettingsTab.allCases.firstIndex(of: selectedTab) ?? 0,
+            titles: SettingsTab.allCases.map(\.title)
+        ) { index in
+            guard SettingsTab.allCases.indices.contains(index) else { return }
+            selectedTab = SettingsTab.allCases[index]
+        })
     }
 }
 
-private enum SettingsTab: String, CaseIterable { case general, appearance, terminal, keyboard, sessions, recordings, transfers, editor, monitoring, security, passwords, ssh }
+private enum SettingsTab: String, CaseIterable {
+    case general, appearance, terminal, keyboard, sessions, recordings, transfers, editor, monitoring, security, passwords, ssh
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .appearance: "Appearance"
+        case .terminal: "Terminal"
+        case .keyboard: "Keyboard"
+        case .sessions: "Sessions"
+        case .recordings: "Recordings"
+        case .transfers: "Transfers"
+        case .editor: "Editor"
+        case .monitoring: "Monitoring"
+        case .security: "Security"
+        case .passwords: "Passwords"
+        case .ssh: "SSH"
+        }
+    }
+}
+
+/// SwiftUI puts the settings tabs in the window toolbar in a `Settings` scene. When the window is
+/// too narrow, AppKit moves the clipped tabs into the toolbar's `>>` overflow menu, but SwiftUI's
+/// menu form items are disabled and have no action, so they look dim and cannot be clicked.
+/// This keeps the native toolbar tabs and replaces only those overflow menu items with enabled
+/// ones that select the matching tab.
+private struct SettingsToolbarTabFix: NSViewRepresentable {
+    var selectedIndex: Int
+    var titles: [String]
+    var select: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(select: select) }
+
+    func makeNSView(context: Context) -> PatchView {
+        let view = PatchView()
+        view.coordinator = context.coordinator
+        view.selectedIndex = selectedIndex
+        view.titles = titles
+        return view
+    }
+
+    func updateNSView(_ view: PatchView, context: Context) {
+        context.coordinator.select = select
+        view.coordinator = context.coordinator
+        view.selectedIndex = selectedIndex
+        view.titles = titles
+        view.patch()
+    }
+
+    final class Coordinator: NSObject, NSMenuItemValidation {
+        var select: (Int) -> Void
+        init(select: @escaping (Int) -> Void) { self.select = select }
+        @objc func choose(_ sender: NSMenuItem) { select(sender.tag) }
+        func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+            menuItem.isEnabled = true
+            return true
+        }
+    }
+
+    final class PatchView: NSView {
+        weak var coordinator: Coordinator?
+        var selectedIndex = 0
+        var titles: [String] = []
+        private var observers: [NSObjectProtocol] = []
+        private var timer: Timer?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopWatching()
+            guard let window else {
+                patch()
+                return
+            }
+            // SwiftUI rewrites the toolbar items' menu forms when the app resigns or regains
+            // focus. Patch on those notifications, and keep a light timer as a fallback so the
+            // overflow menu stays usable after switching apps and coming back.
+            let center = NotificationCenter.default
+            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+                observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.patch() }
+                })
+            }
+            for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                         NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+                observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.patch()
+                        DispatchQueue.main.async { [weak self] in self?.patch() }
+                    }
+                })
+            }
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.patch() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+            patch()
+            DispatchQueue.main.async { [weak self] in self?.patch() }
+        }
+
+        private func stopWatching() {
+            timer?.invalidate()
+            timer = nil
+            for observer in observers { NotificationCenter.default.removeObserver(observer) }
+            observers = []
+        }
+
+        deinit {
+            timer?.invalidate()
+            for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func patch() {
+            guard let window, let toolbar = window.toolbar, let coordinator else { return }
+            for (position, item) in toolbar.items.enumerated() {
+                let index = titles.firstIndex(of: item.label) ?? (position < titles.count ? position : nil)
+                guard let index else { continue }
+                let title = titles[index]
+                if let current = item.menuFormRepresentation, current.target === coordinator {
+                    current.isEnabled = true
+                    current.state = index == selectedIndex ? .on : .off
+                    continue
+                }
+                let menuItem = NSMenuItem(title: title, action: #selector(Coordinator.choose(_:)), keyEquivalent: "")
+                menuItem.target = coordinator
+                menuItem.tag = index
+                menuItem.image = item.menuFormRepresentation?.image
+                menuItem.isEnabled = true
+                menuItem.state = index == selectedIndex ? .on : .off
+                item.menuFormRepresentation = menuItem
+            }
+        }
+    }
+}
 
 private enum SettingsSearchTarget: Hashable { case tab(SettingsTab)
     var tab: SettingsTab {
