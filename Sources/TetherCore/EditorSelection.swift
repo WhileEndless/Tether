@@ -113,21 +113,27 @@ public enum EditorSelection {
         return false
     }
 
-    /// Orders the menu's applications and applies "Always use this application".
+    /// Orders the menu's applications and applies the menu mode and "Always use this application".
     ///
     /// `preferred` and `recent` are choices the user made explicitly, so the caller adds them
-    /// without the Editor-role test; `detected` contains only editors that declared support for the
-    /// file's type. With `alwaysUse` on and a preferred app, only that app is offered (plus the
-    /// always-present "Other Application…" item the view adds).
-    public static func menuPlan(alwaysUse: Bool, preferred: EditorAppOption?,
-                                defaultApplication: EditorAppOption?, recent: [EditorAppOption],
-                                detected: [EditorAppOption], limit: Int = 10) -> EditorMenuPlan {
+    /// without the Editor-role test; `compatible` contains every application macOS offers for the
+    /// file's type and `editors` the subset that declared support as an editor. With `alwaysUse`
+    /// on and a preferred app, only that app is offered (plus the always-present "Other
+    /// Application…" item the view adds). Otherwise `.systemDefault` keeps every compatible app
+    /// and the default handler, while `.editorsOnly` leaves out viewers, browsers and a default
+    /// handler that is not an editor.
+    public static func menuPlan(mode: EditWithMenuMode = .editorsOnly,
+                                alwaysUse: Bool, preferred: EditorAppOption?,
+                                defaultApplication: EditorAppOption?, defaultIsEditor: Bool,
+                                recent: [EditorAppOption], compatible: [EditorAppOption],
+                                editors: [EditorAppOption], limit: Int = 10) -> EditorMenuPlan {
         if alwaysUse, let preferred {
             return EditorMenuPlan(preferred: preferred)
         }
         var seen = Set<String>()
         var plan = EditorMenuPlan()
-        if let defaultApplication, seen.insert(defaultApplication.key).inserted {
+        if let defaultApplication, mode == .systemDefault || defaultIsEditor,
+           seen.insert(defaultApplication.key).inserted {
             plan.defaultApplication = defaultApplication
         }
         var remaining = max(0, limit)
@@ -140,7 +146,7 @@ public enum EditorSelection {
             plan.recent.append(app)
             remaining -= 1
         }
-        for app in detected where remaining > 0 {
+        for app in (mode == .systemDefault ? compatible : editors) where remaining > 0 {
             guard seen.insert(app.key).inserted else { continue }
             plan.detected.append(app)
             remaining -= 1

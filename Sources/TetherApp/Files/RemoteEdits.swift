@@ -111,18 +111,19 @@ final class RemoteEdits {
 
     // MARK: Editors
 
-    /// The applications the "Edit with" menu offers for `fileName`: the default handler when it is
-    /// an editor, the editor chosen in Settings, recent choices, and editors that declared support
-    /// for this file type. With `alwaysUseEditor` on and a valid preferred app, only that app is
-    /// left (the view always adds "Other Application…").
+    /// The applications the "Edit with" menu offers for `fileName`: the default handler, the editor
+    /// chosen in Settings, recent choices, and applications that support this file type. With
+    /// `alwaysUseEditor` on and a valid preferred app, only that app is left (the view always adds
+    /// "Other Application…"). `menuMode` chooses between editors only (the default) and the system
+    /// list of every compatible application, as before.
     func editorMenu(for fileName: String, preferredEditorPath: String,
-                    alwaysUseEditor: Bool) -> EditorMenuPlan {
+                    alwaysUseEditor: Bool, menuMode: EditWithMenuMode) -> EditorMenuPlan {
         let type = EditorSelection.contentType(forFileName: fileName)
+        let defaultApp = defaultEditor(for: fileName)
+        let defaultIsEditor = defaultApp.map { Self.isEditorApp($0, forFileName: fileName) } ?? false
         var defaultOption: EditorAppOption?
-        if let app = defaultEditor(for: fileName),
-           !isUnsafeDefaultOpen(fileName: fileName, defaultApp: app),
-           Self.isEditorApp(app, forFileName: fileName) {
-            defaultOption = Self.option(for: app)
+        if let defaultApp, !isUnsafeDefaultOpen(fileName: fileName, defaultApp: defaultApp) {
+            defaultOption = Self.option(for: defaultApp)
         }
         var preferred: EditorAppOption?
         if !preferredEditorPath.isEmpty {
@@ -134,12 +135,14 @@ final class RemoteEdits {
             guard Self.isValidEditorApp(app) else { return nil }
             return Self.option(for: app)
         }
-        let detected = NSWorkspace.shared.urlsForApplications(toOpen: type)
-            .filter { Self.isValidEditorApp($0) && Self.isEditorApp($0, forFileName: fileName) }
+        let apps = NSWorkspace.shared.urlsForApplications(toOpen: type)
+            .filter { Self.isValidEditorApp($0) }
+        let compatible = apps.map { Self.option(for: $0) }
+        let editors = apps.filter { Self.isEditorApp($0, forFileName: fileName) }
             .map { Self.option(for: $0) }
-        return EditorSelection.menuPlan(alwaysUse: alwaysUseEditor, preferred: preferred,
-                                        defaultApplication: defaultOption, recent: recents,
-                                        detected: detected)
+        return EditorSelection.menuPlan(mode: menuMode, alwaysUse: alwaysUseEditor, preferred: preferred,
+                                        defaultApplication: defaultOption, defaultIsEditor: defaultIsEditor,
+                                        recent: recents, compatible: compatible, editors: editors)
     }
 
     /// Text and source-code editors installed on this Mac, for Settings ▸ Editor. The list is only

@@ -76,7 +76,7 @@ private struct SettingsSearchResults: View {
         .init(target: .tab(.sessions), title: "Session persistence and reconnect", detail: "tmux, screen, history, retries, keep-alives and timeouts"),
         .init(target: .tab(.recordings), title: "Recordings", detail: "record terminal output, storage limit, compression, retention and free space"),
         .init(target: .tab(.transfers), title: "Transfers", detail: "upload destination, download location, archive mode, compression and parallelism"),
-        .init(target: .tab(.editor), title: "Editor for Edit with", detail: "preferred editor, always use this application and editor list"),
+        .init(target: .tab(.editor), title: "Editor for Edit with", detail: "preferred editor, Edit with menu filter, always use this application and editor list"),
         .init(target: .tab(.monitoring), title: "Host monitoring", detail: "host panel, background monitoring, status bar, processes, history, traffic and logs"),
         .init(target: .tab(.security), title: "Security and app lock", detail: "encryption, lock, privacy and protected app access"),
         .init(target: .tab(.passwords), title: "Passwords and sign-in memory", detail: "Keychain, password prompts, remembered sign-ins and lock behavior"),
@@ -608,6 +608,11 @@ private struct EditorSettings: View {
                 }
                 Toggle("Always use this application", isOn: $store.settings.alwaysUseEditor)
                     .disabled(!editorIsValid)
+                Picker("Edit with menu", selection: $store.settings.editWithMenuMode) {
+                    ForEach(EditWithMenuMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
                 if let editorURL, !editorIsValid {
                     Text("“\(editorURL.lastPathComponent)” is no longer available. Choose another application, or clear the selection. If it is on an external disk, mount the disk again.")
                         .font(.caption).foregroundStyle(.orange)
@@ -615,7 +620,7 @@ private struct EditorSettings: View {
             } header: {
                 Text("Edit with")
             } footer: {
-                Text("Edit with opens a local copy of a remote file in the chosen application and updates the server when you save. The menu lists editors that support the file's type; viewers and browsers are left out. Always use this application leaves only the selected editor and Other Application… in the menu, without changing Quick Look or double-click.")
+                Text("Edit with opens a local copy of a remote file in the chosen application and updates the server when you save. Editors Only lists applications that support the file's type as editors, leaving out viewers and browsers. System Default lists every application macOS offers for the file's type and the default handler, as before. Always use this application leaves only the selected editor and Other Application… in the menu and takes precedence over this choice, without changing Quick Look or double-click.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

@@ -15,7 +15,8 @@ struct EditWithMenu: View {
         let edits = model.remoteEdits
         let settings = model.settingsStore.settings
         let plan = edits.editorMenu(for: file.name, preferredEditorPath: settings.editorAppPath,
-                                    alwaysUseEditor: settings.alwaysUseEditor)
+                                    alwaysUseEditor: settings.alwaysUseEditor,
+                                    menuMode: settings.editWithMenuMode)
         let defaultApp = edits.defaultEditor(for: file.name)
         let unsafeDefault = edits.isUnsafeDefaultOpen(fileName: file.name, defaultApp: defaultApp)
         let onlyPreferred = settings.alwaysUseEditor && plan.preferred != nil

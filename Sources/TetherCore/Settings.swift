@@ -292,6 +292,22 @@ public enum AppLockMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// What the file manager's "Edit with" menu lists.
+public enum EditWithMenuMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Only applications that declare an editor role for the file's type (viewers and browsers are left out).
+    case editorsOnly
+    /// Every application macOS offers for the file's type, and the default handler, as before.
+    case systemDefault
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .editorsOnly: "Editors Only"
+        case .systemDefault: "System Default (All Applications)"
+        }
+    }
+}
+
 /// All user preferences. Persisted as JSON in UserDefaults.
 public struct AppSettings: Codable, Equatable, Sendable {
     // General
@@ -521,6 +537,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// Offer only `editorAppPath` in "Edit with" (plus Other Application…); off shows the other
     /// editors and the default handler when it is an editor too.
     public var alwaysUseEditor = false
+    /// Which applications the "Edit with" menu lists when "Always use this application" is off.
+    public var editWithMenuMode: EditWithMenuMode = .editorsOnly
 
     // Updates
     /// At launch (and once a day), ask GitHub whether a newer release exists (one request to api.github.com).
@@ -754,6 +772,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         d(.askWhereToDownload, &askWhereToDownload)
         d(.editorAppPath, &editorAppPath)
         d(.alwaysUseEditor, &alwaysUseEditor)
+        d(.editWithMenuMode, &editWithMenuMode)
         d(.checkForUpdates, &checkForUpdates)
         d(.installUpdatesAutomatically, &installUpdatesAutomatically)
         d(.appLockMode, &appLockMode)
